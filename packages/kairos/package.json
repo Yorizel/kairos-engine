@@ -10,7 +10,20 @@
     "./protocol/volume": "./src/protocol/volume.ts",
     "./protocol/intent": "./src/protocol/intent.ts",
     "./protocol/cue": "./src/protocol/cue.ts",
-    "./protocol/snapshot": "./src/protocol/snapshot.ts"
+    "./protocol/snapshot": "./src/protocol/snapshot.ts",
+    "./sim/columns": "./src/sim/columns.ts",
+    "./sim/clock": "./src/sim/clock.ts",
+    "./sim/spatial": "./src/sim/spatial.ts",
+    "./sim/tags": "./src/sim/tags.ts",
+    "./sim/stats": "./src/sim/stats.ts",
+    "./sim/actions": "./src/sim/actions.ts",
+    "./sim/intents": "./src/sim/intents.ts",
+    "./sim/world": "./src/sim/world.ts",
+    "./sim/plugin": "./src/sim/plugin.ts",
+    "./sim/room": "./src/sim/room.ts",
+    "./testing/scenario": "./src/testing/scenario.ts",
+    "./testing/shuffle": "./src/testing/shuffle.ts",
+    "./testing/invariant": "./src/testing/invariant.ts"
   },
   "dependencies": {
     "effect": "catalog:"
