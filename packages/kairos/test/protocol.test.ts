@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cueBinding } from "kairos/protocol/cue";
+import { cueBinding, emitCue, type ContactConfirmed } from "kairos/protocol/cue";
 import {
   controllerId,
   entityId,
@@ -232,6 +232,26 @@ describe("kairos/protocol/intent and cue", () => {
 
     expect(() => cueBinding("on_event", "  ", "sfx.impact")).toThrow(RangeError);
     expect(() => cueBinding("on_event", "contact", "")).toThrow(RangeError);
+
+    const contact: ContactConfirmed = {
+      source: entityId(1),
+      target: entityId(2),
+      targets: [entityId(2), entityId(3)],
+      point: { x: 3, y: 0, z: 4 },
+      normal: { x: 0.6, y: 0, z: 0.8 },
+      key: "contact",
+      tick: simTick(9),
+    };
+    const emission = emitCue(withSocket, contact);
+    expect(emission.cueId).toBe("sfx.impact");
+    expect(emission.socket).toBe(socketId("tip"));
+    expect(emission.payload.source).toBe(entityId(1));
+    expect(emission.payload.target).toBe(entityId(2));
+    expect(emission.payload.targets).toEqual([entityId(2), entityId(3)]);
+    expect(emission.payload.normal?.x).toBeCloseTo(0.6, 6);
+    expect(() => emitCue(noSocket, { ...contact, key: "  " })).toThrow(RangeError);
+    expect(() => emitCue({ trigger: "on_event", key: "k", cueId: " " }, contact)).toThrow(RangeError);
+    expect(() => emitCue(noSocket, { ...contact, point: { x: Number.NaN, y: 0, z: 0 } })).toThrow(RangeError);
   });
 });
 

@@ -7,6 +7,7 @@
 > 4. **Começa pelo Sistema Livre Sem Classe (`I01`–`I07`):** **3 Paths iniciais** (`Soul Path`, `Killing Path`, `Artifice Path`) + **Sistema de Armas** (tudo via `ActionPatch`, 100% misturável).
 > 5. **100% Solo primeiro; Online / Co-op / MMO fica estritamente por último (`I41`–`I48`).**
 > 6. **Blood WASM entra só quando a escala pedir (`I32`)** — antes disso, `KernelPorts` em TypeScript puro SoA.
+> 7. **Assets 3D 100% novos via Meshy:** nenhum modelo `.glb` antigo do `seita-viva` entra no novo `pathless-heaven`; tudo 3D será gerado/baixado novo no Meshy (sempre com teto de créditos aprovado pelo dono antes de gastar).
 
 ---
 

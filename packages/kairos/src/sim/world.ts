@@ -1,18 +1,24 @@
 // kairos/sim/world — 1 synchronous World holding all 7 SoA primitives with zero per-tick allocations.
 
+import type { CueBinding, CueEmission, CueTrigger } from "../protocol/cue.ts";
 import {
   entityId,
   isControllerId,
+  simTick,
   type ControllerId,
   type EntityId,
+  type SimTick,
+  type SocketId,
 } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
+import type { PhaseMask } from "../protocol/phase.ts";
 import {
   hashSnapshotViews,
   readonlyNumericView,
   type ReadonlyNumericView,
   type ReadonlySnapshot,
 } from "../protocol/snapshot.ts";
+import type { SpatialVolume } from "../protocol/volume.ts";
 import {
   compileActionGraph,
   defineAction,
@@ -40,7 +46,13 @@ import {
   makeIntentScheduler,
   type IntentScheduler,
 } from "./intents.ts";
-import { makeSpatialFrame, type SpatialFrame } from "./spatial.ts";
+import {
+  makeSpatialFrame,
+  validateContactBufferCount,
+  type ContactBuffer,
+  type ContactFilter,
+  type SpatialFrame,
+} from "./spatial.ts";
 import {
   compileStatGraph,
   makeStatStore,
@@ -142,6 +154,32 @@ export interface Outbox {
   clear(): void;
 }
 
+export interface CueQueue {
+  readonly count: number;
+  emit(
+    binding: CueBinding,
+    source: EntityId,
+    target: EntityId | 0,
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    tick: SimTick,
+    key?: string,
+  ): void;
+  emitFromContacts(
+    binding: CueBinding,
+    source: EntityId,
+    tick: SimTick,
+    contacts: ContactBuffer,
+    key?: string,
+  ): number;
+  read(index: number): CueEmission;
+  clear(): void;
+}
+
 interface ColumnStore extends LiveColumnBacking {
   readonly qualifiedName: string;
   readonly view: WriteNumericColumn;
@@ -175,6 +213,7 @@ export interface World {
   readonly intents: IntentScheduler;
   readonly events: TickEvents;
   readonly outbox: Outbox;
+  readonly cues: CueQueue;
   readonly entityCount: number;
   readonly capacity: number;
   spawn(): EntityId;
@@ -183,6 +222,12 @@ export interface World {
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
   column(component: string, column: string): WriteNumericColumn;
+  queryContacts(
+    volume: SpatialVolume,
+    phaseMask: PhaseMask,
+    out: ContactBuffer,
+    filter?: ContactFilter,
+  ): number;
   hasComponent(name: string): boolean;
   hasSystem(id: string): boolean;
   addComponent(def: ComponentDef): void;
@@ -212,6 +257,220 @@ function growU32(source: Uint32Array<ArrayBuffer>, next: number): Uint32Array<Ar
   return out;
 }
 
+function growF64(source: Float64Array<ArrayBuffer>, next: number): Float64Array<ArrayBuffer> {
+  const out = new Float64Array(next);
+  out.set(source);
+  return out;
+}
+
+function makeCueQueue(initialCapacity = 64): CueQueue {
+  let cap = Math.max(16, initialCapacity);
+  let count = 0;
+  const cueIds: string[] = new Array<string>(cap).fill("");
+  const triggers: CueTrigger[] = new Array<CueTrigger>(cap).fill("on_event");
+  const sockets: Array<SocketId | undefined> = new Array<SocketId | undefined>(cap).fill(undefined);
+  const keys: string[] = new Array<string>(cap).fill("");
+  let sources: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+  let targets: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+  let ticks: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let pxArr: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let pyArr: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let pzArr: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let nxArr: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let nyArr: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let nzArr: Float64Array<ArrayBuffer> = new Float64Array(cap);
+  let batchStarts: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+  let batchCounts: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+
+  function grow(): void {
+    const prev = cap;
+    const next = cap * 2;
+    for (let i = prev; i < next; i += 1) {
+      cueIds.push("");
+      triggers.push("on_event");
+      sockets.push(undefined);
+      keys.push("");
+    }
+    sources = growU32(sources, next);
+    targets = growU32(targets, next);
+    ticks = growF64(ticks, next);
+    pxArr = growF64(pxArr, next);
+    pyArr = growF64(pyArr, next);
+    pzArr = growF64(pzArr, next);
+    nxArr = growF64(nxArr, next);
+    nyArr = growF64(nyArr, next);
+    nzArr = growF64(nzArr, next);
+    batchStarts = growU32(batchStarts, next);
+    batchCounts = growU32(batchCounts, next);
+    cap = next;
+  }
+
+  function validateCueArgs(
+    binding: CueBinding,
+    resolvedKey: string,
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+  ): void {
+    if (binding.cueId.trim().length === 0) {
+      throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
+    }
+    if (resolvedKey.trim().length === 0) {
+      throw new RangeError(`Invalid Cue key: "${resolvedKey}"`);
+    }
+    if (
+      !Number.isFinite(px) ||
+      !Number.isFinite(py) ||
+      !Number.isFinite(pz) ||
+      !Number.isFinite(nx) ||
+      !Number.isFinite(ny) ||
+      !Number.isFinite(nz)
+    ) {
+      throw new RangeError("Cue coordinates and normal must be finite");
+    }
+  }
+
+  function pushRaw(
+    binding: CueBinding,
+    source: EntityId,
+    target: EntityId | 0,
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    key: string,
+    tick: SimTick,
+    batchStart: number,
+    batchCount: number,
+  ): void {
+    if (count >= cap) {
+      grow();
+    }
+    cueIds[count] = binding.cueId;
+    triggers[count] = binding.trigger;
+    sockets[count] = binding.socket;
+    keys[count] = key;
+    sources[count] = source;
+    targets[count] = target;
+    ticks[count] = tick;
+    pxArr[count] = Object.is(px, -0) ? 0 : px;
+    pyArr[count] = Object.is(py, -0) ? 0 : py;
+    pzArr[count] = Object.is(pz, -0) ? 0 : pz;
+    nxArr[count] = Object.is(nx, -0) ? 0 : nx;
+    nyArr[count] = Object.is(ny, -0) ? 0 : ny;
+    nzArr[count] = Object.is(nz, -0) ? 0 : nz;
+    batchStarts[count] = batchStart;
+    batchCounts[count] = batchCount;
+    count += 1;
+  }
+
+  return {
+    get count(): number {
+      return count;
+    },
+    emit(binding, source, target, px, py, pz, nx, ny, nz, tick, key = binding.key): void {
+      validateCueArgs(binding, key, px, py, pz, nx, ny, nz);
+      pushRaw(binding, source, target, px, py, pz, nx, ny, nz, key, tick, count, target === 0 ? 0 : 1);
+    },
+    emitFromContacts(binding, source, tick, contacts, key = binding.key): number {
+      if (binding.cueId.trim().length === 0) {
+        throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
+      }
+      if (key.trim().length === 0) {
+        throw new RangeError(`Invalid Cue key: "${key}"`);
+      }
+      const n = validateContactBufferCount(contacts);
+      if (n === 0) {
+        return 0;
+      }
+      // Validate upfront before mutating count so a bad entry never leaves a partial batch
+      for (let i = 0; i < n; i += 1) {
+        if ((contacts.targets[i] ?? 0) === 0) {
+          continue;
+        }
+        validateCueArgs(
+          binding,
+          key,
+          contacts.pointX[i] ?? 0,
+          contacts.pointY[i] ?? 0,
+          contacts.pointZ[i] ?? 0,
+          contacts.normalX[i] ?? 0,
+          contacts.normalY[i] ?? 1,
+          contacts.normalZ[i] ?? 0,
+        );
+      }
+      const start = count;
+      for (let i = 0; i < n; i += 1) {
+        const rawTarget = contacts.targets[i] ?? 0;
+        if (rawTarget === 0) {
+          continue;
+        }
+        pushRaw(
+          binding,
+          source,
+          entityId(rawTarget),
+          contacts.pointX[i] ?? 0,
+          contacts.pointY[i] ?? 0,
+          contacts.pointZ[i] ?? 0,
+          contacts.normalX[i] ?? 0,
+          contacts.normalY[i] ?? 1,
+          contacts.normalZ[i] ?? 0,
+          key,
+          tick,
+          start,
+          0,
+        );
+      }
+      const emitted = count - start;
+      for (let i = start; i < count; i += 1) {
+        batchCounts[i] = emitted;
+      }
+      return emitted;
+    },
+    read(index: number): CueEmission {
+      if (!Number.isInteger(index) || index < 0 || index >= count) {
+        throw new RangeError(`CueQueue index out of bounds: ${String(index)} (count ${String(count)})`);
+      }
+      const cueId = cueIds[index] ?? "";
+      const trigger = triggers[index] ?? "on_event";
+      const socket = sockets[index];
+      const key = keys[index] ?? "";
+      const source = entityId(sources[index] ?? 0);
+      const rawTarget = targets[index] ?? 0;
+      const tick = simTick(ticks[index] ?? 0);
+      const bStart = batchStarts[index] ?? index;
+      const bCount = batchCounts[index] ?? 0;
+      const batchTargets: EntityId[] = [];
+      for (let i = 0; i < bCount; i += 1) {
+        const t = targets[bStart + i] ?? 0;
+        if (t !== 0) {
+          batchTargets.push(entityId(t));
+        }
+      }
+      const payload = {
+        source,
+        ...(rawTarget === 0 ? {} : { target: entityId(rawTarget) }),
+        ...(batchTargets.length === 0 ? {} : { targets: batchTargets }),
+        point: { x: pxArr[index] ?? 0, y: pyArr[index] ?? 0, z: pzArr[index] ?? 0 },
+        normal: { x: nxArr[index] ?? 0, y: nyArr[index] ?? 1, z: nzArr[index] ?? 0 },
+        key,
+        tick,
+      };
+      return socket === undefined
+        ? { cueId, trigger, payload }
+        : { cueId, trigger, socket, payload };
+    },
+    clear(): void {
+      count = 0;
+    },
+  };
+}
+
 export function makeWorld(options: WorldOptions = {}): World {
   let capacity = options.capacity ?? 64;
   if (!Number.isInteger(capacity) || capacity <= 0) {
@@ -228,7 +487,10 @@ export function makeWorld(options: WorldOptions = {}): World {
     maxEntities: Math.max(capacity, 256),
     ...(options.rewindTicks === undefined ? {} : { rewindTicks: options.rewindTicks }),
   });
-  const tagGraph = compileTagGraph(options.tags ?? DEFAULT_TAGS, options.tagEdges ?? [["bound", "active"]]);
+  const tagGraph = compileTagGraph(
+    options.tags ?? DEFAULT_TAGS,
+    options.tagEdges ?? (options.tags === undefined ? [["bound", "active"]] : []),
+  );
   const tags = makeRefTagSet(tagGraph);
   const statDefs = options.stats ?? DEFAULT_STATS;
   const statGraph = compileStatGraph(statDefs, options.statEdges ?? []);
@@ -238,7 +500,10 @@ export function makeWorld(options: WorldOptions = {}): World {
   }
   const actionGraph = compileActionGraph(options.actions ?? DEFAULT_ACTIONS, options.actionEdges ?? []);
   const intents = makeIntentScheduler(
-    compileSequenceGraph(options.sequences ?? ["root", "follow"], options.sequenceEdges ?? [["root", "follow"]]),
+    compileSequenceGraph(
+      options.sequences ?? ["root", "follow"],
+      options.sequenceEdges ?? (options.sequences === undefined ? [["root", "follow"]] : []),
+    ),
   );
   const rules = options.interactionRules ?? [];
 
@@ -303,6 +568,7 @@ export function makeWorld(options: WorldOptions = {}): World {
       outbox.push(exitKey, entity);
     },
   };
+  const cues = makeCueQueue(capacity);
   const actions = makeActionRuntime(actionGraph, hooks, capacity);
 
   const applyIntent = (envelope: IntentEnvelope): void => {
@@ -380,6 +646,7 @@ export function makeWorld(options: WorldOptions = {}): World {
     intents,
     events,
     outbox,
+    cues,
     get entityCount(): number {
       return entityCount;
     },
@@ -466,6 +733,14 @@ export function makeWorld(options: WorldOptions = {}): World {
       }
       return store.view;
     },
+    queryContacts(
+      volume: SpatialVolume,
+      phaseMask: PhaseMask,
+      out: ContactBuffer,
+      filter?: ContactFilter,
+    ): number {
+      return spatial.queryContacts(volume, phaseMask, out, filter, tags);
+    },
     hasComponent(name: string): boolean {
       return components.has(name);
     },
@@ -531,6 +806,7 @@ export function makeWorld(options: WorldOptions = {}): World {
       events.despawnedCount = 0;
       events.wokenCount = clock.wakes.drainDue(clock.tick, events.woken);
       outbox.clear();
+      cues.clear();
       intents.lanes.drainDue(clock.tick, applyIntent);
       actions.advance(clock.tick);
       stats.evaluateAll(entities, entityCount);

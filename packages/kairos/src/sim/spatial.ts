@@ -1,6 +1,7 @@
 // kairos/sim/spatial — True SoA SpatialFrame: 512 m SectorCoord, right-handed FrameHierarchy, PhaseMask queries, 32 B/entity RewindLog.
 
-import { entityId, type EntityId, type SocketId } from "../protocol/ids.ts";
+import type { ContactConfirmed } from "../protocol/cue.ts";
+import { entityId, type EntityId, type SimTick, type SocketId } from "../protocol/ids.ts";
 import { PHASE_ALL_64, type PhaseMask } from "../protocol/phase.ts";
 import {
   isValidVolume,
@@ -8,6 +9,7 @@ import {
   type SpatialVolume,
   type VolumeAnchor,
 } from "../protocol/volume.ts";
+import type { RefTagSet, TagQuery } from "./tags.ts";
 
 export const SECTOR_SIZE = 512;
 export const REWIND_BYTES_PER_ENTITY = 32;
@@ -76,6 +78,132 @@ export interface RewindLog {
   readEntity(tick: number, index: number, out: DataView): void;
 }
 
+export interface ContactFilter {
+  readonly excludeSource?: EntityId;
+  readonly requiredTags?: TagQuery;
+  readonly include?: (target: EntityId) => boolean;
+}
+
+export interface ContactBuffer {
+  readonly capacity: number;
+  count: number;
+  readonly targets: Uint32Array<ArrayBuffer>;
+  readonly pointX: Float64Array<ArrayBuffer>;
+  readonly pointY: Float64Array<ArrayBuffer>;
+  readonly pointZ: Float64Array<ArrayBuffer>;
+  readonly normalX: Float64Array<ArrayBuffer>;
+  readonly normalY: Float64Array<ArrayBuffer>;
+  readonly normalZ: Float64Array<ArrayBuffer>;
+  clear(): void;
+}
+
+export function makeContactBuffer(capacity: number): ContactBuffer {
+  if (!Number.isInteger(capacity) || capacity <= 0) {
+    throw new RangeError(`Invalid ContactBuffer capacity: ${String(capacity)}`);
+  }
+  const buffer: ContactBuffer = {
+    capacity,
+    count: 0,
+    targets: new Uint32Array(capacity),
+    pointX: new Float64Array(capacity),
+    pointY: new Float64Array(capacity),
+    pointZ: new Float64Array(capacity),
+    normalX: new Float64Array(capacity),
+    normalY: new Float64Array(capacity),
+    normalZ: new Float64Array(capacity),
+    clear(): void {
+      buffer.count = 0;
+    },
+  };
+  return buffer;
+}
+
+export function validateContactBufferCount(buffer: ContactBuffer): number {
+  const n = buffer.count;
+  if (!Number.isInteger(n) || n < 0 || n > buffer.capacity) {
+    throw new RangeError(`Invalid ContactBuffer count: ${String(n)} (capacity ${String(buffer.capacity)})`);
+  }
+  if (
+    buffer.targets.length < n ||
+    buffer.pointX.length < n ||
+    buffer.pointY.length < n ||
+    buffer.pointZ.length < n ||
+    buffer.normalX.length < n ||
+    buffer.normalY.length < n ||
+    buffer.normalZ.length < n
+  ) {
+    throw new RangeError("ContactBuffer backing array shorter than count");
+  }
+  return n;
+}
+
+export function materializeContacts(
+  source: EntityId,
+  key: string,
+  tick: SimTick,
+  buffer: ContactBuffer,
+): ReadonlyArray<ContactConfirmed> {
+  if (key.trim().length === 0) {
+    throw new RangeError(`Invalid contact key: "${key}"`);
+  }
+  const count = validateContactBufferCount(buffer);
+  if (count === 0) {
+    return [];
+  }
+  const validIndices: number[] = [];
+  const targets: EntityId[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const rawTarget = buffer.targets[i] ?? 0;
+    if (rawTarget === 0) {
+      continue;
+    }
+    const px = buffer.pointX[i] ?? 0;
+    const py = buffer.pointY[i] ?? 0;
+    const pz = buffer.pointZ[i] ?? 0;
+    const nx = buffer.normalX[i] ?? 0;
+    const ny = buffer.normalY[i] ?? 1;
+    const nz = buffer.normalZ[i] ?? 0;
+    if (
+      !Number.isFinite(px) ||
+      !Number.isFinite(py) ||
+      !Number.isFinite(pz) ||
+      !Number.isFinite(nx) ||
+      !Number.isFinite(ny) ||
+      !Number.isFinite(nz)
+    ) {
+      throw new RangeError(`Non-finite contact geometry at index ${String(i)}`);
+    }
+    validIndices.push(i);
+    targets.push(entityId(rawTarget));
+  }
+  const out: ContactConfirmed[] = [];
+  for (let k = 0; k < validIndices.length; k += 1) {
+    const i = validIndices[k] ?? 0;
+    const target = targets[k];
+    if (target === undefined) {
+      continue;
+    }
+    out.push({
+      source,
+      target,
+      point: {
+        x: buffer.pointX[i] ?? 0,
+        y: buffer.pointY[i] ?? 0,
+        z: buffer.pointZ[i] ?? 0,
+      },
+      normal: {
+        x: buffer.normalX[i] ?? 0,
+        y: buffer.normalY[i] ?? 1,
+        z: buffer.normalZ[i] ?? 0,
+      },
+      targets,
+      key,
+      tick,
+    });
+  }
+  return out;
+}
+
 export interface SpatialFrame {
   readonly hierarchy: FrameHierarchy;
   readonly rewind: RewindLog | undefined;
@@ -86,6 +214,13 @@ export interface SpatialFrame {
   setPhase(entity: EntityId, mask: PhaseMask): void;
   phaseOf(entity: EntityId): PhaseMask;
   queryVolume(volume: SpatialVolume, phaseMask: PhaseMask, outEntities: Uint32Array): number;
+  queryContacts(
+    volume: SpatialVolume,
+    phaseMask: PhaseMask,
+    out: ContactBuffer,
+    filter?: ContactFilter,
+    tags?: RefTagSet,
+  ): number;
   recordRewind(tick: number): void;
 }
 
@@ -564,6 +699,94 @@ export function makeSpatialFrame(options: SpatialFrameOptions = {}): SpatialFram
           written += 1;
         }
       }
+      return written;
+    },
+    queryContacts(
+      volume: SpatialVolume,
+      phaseMask: PhaseMask,
+      out: ContactBuffer,
+      filter?: ContactFilter,
+      tags?: RefTagSet,
+    ): number {
+      const requiredTags = filter?.requiredTags;
+      if (requiredTags !== undefined && tags === undefined) {
+        throw new RangeError("queryContacts with requiredTags requires a RefTagSet");
+      }
+      out.count = 0;
+      if (!isValidVolume(volume)) {
+        return 0;
+      }
+      resolveAnchor(volume.anchor, anchorScratch);
+      const ox = anchorScratch[0] ?? 0;
+      const oy = anchorScratch[1] ?? 0;
+      const oz = anchorScratch[2] ?? 0;
+
+      const excludeSource = filter?.excludeSource;
+      const include = filter?.include;
+      const maxOut = Math.min(
+        out.capacity,
+        out.targets.length,
+        out.pointX.length,
+        out.pointY.length,
+        out.pointZ.length,
+        out.normalX.length,
+        out.normalY.length,
+        out.normalZ.length,
+      );
+
+      let written = 0;
+      for (let slot = 0; slot < count; slot += 1) {
+        const rawTarget = entityIds[slot] ?? 0;
+        if (rawTarget === 0) {
+          continue;
+        }
+        if (excludeSource !== undefined && rawTarget === excludeSource) {
+          continue;
+        }
+        if (!phaseMatchesSlot(slot, phaseMask)) {
+          continue;
+        }
+        resolveWorldWithYaw(slot, queryScratch);
+        const px = queryScratch[0] ?? 0;
+        const py = queryScratch[1] ?? 0;
+        const pz = queryScratch[2] ?? 0;
+        if (!volumeContainsPoint(volume, ox, oy, oz, px, py, pz)) {
+          continue;
+        }
+        const target = entityId(rawTarget);
+        if (requiredTags !== undefined && tags !== undefined && !tags.matches(target, requiredTags)) {
+          continue;
+        }
+        if (include !== undefined && !include(target)) {
+          continue;
+        }
+        if (written >= maxOut) {
+          throw new RangeError(`ContactBuffer capacity exceeded: ${String(maxOut)}`);
+        }
+        const dx = px - ox;
+        const dy = py - oy;
+        const dz = pz - oz;
+        const dist = Math.hypot(dx, dy, dz);
+        out.targets[written] = rawTarget;
+        out.pointX[written] = Object.is(px, -0) ? 0 : px;
+        out.pointY[written] = Object.is(py, -0) ? 0 : py;
+        out.pointZ[written] = Object.is(pz, -0) ? 0 : pz;
+        if (Number.isFinite(dist) && dist > 1e-9) {
+          const inv = 1 / dist;
+          const nx = dx * inv;
+          const ny = dy * inv;
+          const nz = dz * inv;
+          out.normalX[written] = Object.is(nx, -0) ? 0 : nx;
+          out.normalY[written] = Object.is(ny, -0) ? 0 : ny;
+          out.normalZ[written] = Object.is(nz, -0) ? 0 : nz;
+        } else {
+          out.normalX[written] = 0;
+          out.normalY[written] = 1;
+          out.normalZ[written] = 0;
+        }
+        written += 1;
+      }
+      out.count = written;
       return written;
     },
     recordRewind(tick: number): void {

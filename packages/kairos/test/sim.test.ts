@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Effect } from "effect";
+import { cueBinding } from "kairos/protocol/cue";
 import {
   controllerId,
   entityId,
@@ -27,7 +28,9 @@ import {
 import { makePluginRegistry, Plugin } from "kairos/sim/plugin";
 import { Room, RoomSpawnError, RoomStepError } from "kairos/sim/room";
 import {
+  makeContactBuffer,
   makeSpatialFrame,
+  materializeContacts,
   normalizeSector,
   REWIND_BYTES_PER_ENTITY,
   SECTOR_SIZE,
@@ -224,6 +227,110 @@ describe("kairos/sim/spatial", () => {
     // Overwrite ring slot 0 with tick 2; reading tick 0 must throw!
     spatial.recordRewind(2);
     expect(() => spatial.rewind?.readEntity(0, 0, sample)).toThrow(RangeError);
+  });
+
+  test("confirms unified contacts across actors and lightweight entities with CueEmission payloads and zero duplicates", () => {
+    const world = makeWorld({ tags: ["solid", "light", "blocked"] });
+    const source = world.spawn();
+    const actor = world.spawn();
+    const lightPiece = world.spawn();
+    const filteredOut = world.spawn();
+
+    const p0 = phaseMask(0);
+    world.spatial.setPhase(source, p0);
+    world.spatial.setPhase(actor, p0);
+    world.spatial.setPhase(lightPiece, p0);
+    world.spatial.setPhase(filteredOut, p0);
+
+    world.spatial.hierarchy.setLocal(source, 0, 0, 0, 0);
+    world.spatial.hierarchy.setLocal(actor, 3, 0, 4, 0); // dist 5, normal (0.6, 0, 0.8)
+    world.spatial.hierarchy.setLocal(lightPiece, 0, 0, 0, 0); // coincident -> fallback normal (0, 1, 0)
+    world.spatial.hierarchy.setLocal(filteredOut, 1, 0, 0, 0);
+
+    world.addTag(actor, "solid");
+    world.addTag(lightPiece, "light");
+    world.addTag(filteredOut, "blocked");
+
+    const contacts = makeContactBuffer(16);
+    const vol = lit({
+      shape: "sphere",
+      anchor: { kind: "entity", entity: source, offsetX: 0, offsetY: 0, offsetZ: 0 },
+      radius: 6,
+    });
+    const count = world.queryContacts(vol, p0, contacts, {
+      excludeSource: source,
+      requiredTags: { all: [], any: ["solid", "light"], none: ["blocked"] },
+    });
+
+    expect(count).toBe(2);
+    const materialized = materializeContacts(source, "arc_contact", world.clock.tick, contacts);
+    expect(materialized.length).toBe(2);
+    expect(materialized[0]?.target).toBe(actor);
+    expect(materialized[0]?.normal.x).toBeCloseTo(0.6, 6);
+    expect(materialized[0]?.normal.z).toBeCloseTo(0.8, 6);
+    expect(materialized[1]?.target).toBe(lightPiece);
+    expect(materialized[1]?.normal).toEqual({ x: 0, y: 1, z: 0 });
+    expect(materialized[0]?.targets).toEqual([actor, lightPiece]);
+
+    const binding = cueBinding("on_event", "arc_contact", "vfx.contact");
+    const emitted = world.cues.emitFromContacts(binding, source, world.clock.tick, contacts);
+    expect(emitted).toBe(2);
+    expect(world.cues.count).toBe(2);
+    const e0 = world.cues.read(0);
+    expect(e0.cueId).toBe("vfx.contact");
+    expect(e0.payload.target).toBe(actor);
+    expect(e0.payload.targets).toEqual([actor, lightPiece]);
+
+    // Interleaved direct emit() + second batch + grow past initial capacity (16)
+    world.cues.emit(binding, source, 0, 1, 2, 3, 0, 1, 0, world.clock.tick);
+    expect(world.cues.read(2).payload.target).toBeUndefined();
+    for (let i = 0; i < 10; i += 1) {
+      world.cues.emitFromContacts(binding, source, world.clock.tick, contacts);
+    }
+    expect(world.cues.count).toBe(23);
+    expect(world.cues.read(22).payload.targets).toEqual([actor, lightPiece]);
+
+    // Filter include predicate + buffer reuse resets count with zero duplicates
+    const onlyActor = world.queryContacts(vol, p0, contacts, {
+      excludeSource: source,
+      include: (t) => t === actor,
+    });
+    expect(onlyActor).toBe(1);
+    expect(contacts.count).toBe(1);
+    expect(contacts.targets[0]).toBe(actor);
+
+    // Edge cases: missing RefTagSet upfront (even on empty spatial), overflow, invalid count, non-finite cue, OOB read
+    const emptySpatial = makeSpatialFrame();
+    expect(() =>
+      emptySpatial.queryContacts(
+        { shape: "sphere", anchor: { kind: "world", x: 0, y: 0, z: 0 }, radius: 5 },
+        p0,
+        contacts,
+        { requiredTags: { all: ["solid"], any: [], none: [] } },
+      ),
+    ).toThrow(RangeError);
+    expect(() => makeContactBuffer(0)).toThrow(RangeError);
+    const tinyBuf = makeContactBuffer(1);
+    expect(() => world.queryContacts(vol, p0, tinyBuf, { excludeSource: source })).toThrow(RangeError);
+
+    tinyBuf.count = 5;
+    expect(() => materializeContacts(source, "k", world.clock.tick, tinyBuf)).toThrow(RangeError);
+    expect(() => world.cues.emitFromContacts(binding, source, world.clock.tick, tinyBuf)).toThrow(RangeError);
+    tinyBuf.count = 0;
+
+    expect(() => world.cues.emit(binding, source, 0, Number.NaN, 0, 0, 0, 1, 0, world.clock.tick)).toThrow(RangeError);
+    expect(() => world.cues.emit(binding, source, 0, 0, 0, 0, 0, 1, 0, world.clock.tick, "  ")).toThrow(RangeError);
+    expect(() => world.cues.read(-1)).toThrow(RangeError);
+    expect(() => world.cues.read(world.cues.count)).toThrow(RangeError);
+    expect(() => world.cues.read(0.5)).toThrow(RangeError);
+
+    // Custom sequences without sequenceEdges works cleanly
+    const customSeqWorld = makeWorld({ sequences: ["custom_only"] });
+    expect(customSeqWorld.intents.sequences.nodes).toEqual(["custom_only"]);
+
+    // Cleared deterministically at tick boundary
+    world.step();
+    expect(world.cues.count).toBe(0);
   });
 });
 
