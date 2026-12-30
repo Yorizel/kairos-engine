@@ -14,10 +14,7 @@
       "name": "kairos",
       "version": "0.1.0",
       "dependencies": {
-        "effect": "catalog:",
-      },
-      "devDependencies": {
-        "@types/bun": "catalog:",
+        "effect": "4.2.1",
       },
     },
     "packages/oxlint": {

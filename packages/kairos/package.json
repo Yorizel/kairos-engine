@@ -2,8 +2,18 @@
   "name": "kairos",
   "version": "0.1.0",
   "private": false,
+  "description": "Data-oriented, Effect v4-native, agent-first 3D & MMO game engine (SoA ECS + deterministic simulation + testing).",
   "license": "MIT",
+  "homepage": "https://github.com/Yorizel/kairos-engine",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yorizel/kairos-engine.git",
+    "directory": "packages/kairos"
+  },
   "type": "module",
+  "files": [
+    "src"
+  ],
   "exports": {
     "./protocol/ids": "./src/protocol/ids.ts",
     "./protocol/phase": "./src/protocol/phase.ts",
@@ -26,9 +36,6 @@
     "./testing/invariant": "./src/testing/invariant.ts"
   },
   "dependencies": {
-    "effect": "catalog:"
-  },
-  "devDependencies": {
-    "@types/bun": "catalog:"
+    "effect": "4.2.1"
   }
 }
