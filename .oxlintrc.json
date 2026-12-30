@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "import", "oxc"],
+  "jsPlugins": [
+    {
+      "name": "kairos",
+      "specifier": "./packages/oxlint/src/plugin.ts"
+    }
+  ],
+  "ignorePatterns": ["node_modules", "dist"],
+  "rules": {
+    "typescript/consistent-type-assertions": ["error", { "assertionStyle": "never" }],
+    "typescript/no-non-null-assertion": "error",
+    "typescript/no-explicit-any": "error",
+    "import/no-cycle": "error",
+    "kairos/no-nondeterministic-sim": "error",
+    "kairos/no-module-state-in-sim": "error",
+    "kairos/no-nonfinite-in-sim": "error",
+    "kairos/no-effect-in-hot-loop": "error",
+    "kairos/no-domain-jargon": "error"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "kairos",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./protocol/ids": "./src/protocol/ids.ts",
+    "./protocol/phase": "./src/protocol/phase.ts",
+    "./protocol/volume": "./src/protocol/volume.ts",
+    "./protocol/intent": "./src/protocol/intent.ts",
+    "./protocol/cue": "./src/protocol/cue.ts",
+    "./protocol/snapshot": "./src/protocol/snapshot.ts"
+  },
+  "dependencies": {
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:"
+  }
+}

@@ -56,5 +56,10 @@ Além dos built-ins Rust do `oxlint` (`typescript/consistent-type-assertions: ne
   - `packages/oxlint` (5 regras + testes reais).
   - `packages/kairos`: `protocol/*` + `sim/*` (1 `World` síncrono + `Room` Effect v4) + `testing/*` (`scenario`, `shuffle`, `invariant`, prova determinística `< 100 ms`).
 - **v0.2 — Runtime Worker & Alchemy Durability:** transporte Worker (`effect/workers/*`), durabilidade em fatos raros via `Domain.Command` + host `Layer` do `@alchemy.run/domain`, `KernelPorts` TS puro, `.kcrash`.
-- **v0.3 — Client WebGPU/TSL & Devtools:** `three/webgpu` (`WebGPURenderer`, `RenderPipeline`, 4 Uber-Shaders TSL, VFX, Anim, Camera, Audio, Input, HUD) + `McpServer` (14 tools) + `PerfGate`.
+- **v0.3 — Client WebGPU/TSL (Fatia 3B) & Devtools:**
+  - `three/webgpu` (`WebGPURenderer`, `RenderPipeline`, 4 Uber-Shaders TSL, VFX, Anim, Camera, Audio, Input, HUD) + `McpServer` (14 tools) + `PerfGate`.
+  - **Requisito obrigatório de VFX Flipbook (Fatia 3B):**
+    - Pipeline offline **vídeo em fundo preto (câmera parada) → `FlipbookAsset` KTX2** (cor + alpha descontaminado + `lumaCurve` por quadro + `fps` + `groundPivot` + `worldSize` + `impactFrame` + `motionVecUri` opcional; caminho direto 100% CPU/AMD local por padrão; re-ângulo via Gaussian Splats 3D [Apache-2.0 `gsplat`/`Gaussian-Splat-Lite`] estritamente opcional).
+    - Runtime (`VfxCue` sobre `CueBinding`): combina o miolo flipbook (`on_event` confirmado) com camadas ao vivo parametrizáveis (`tint`, `scale`, `durationScale`): malha/ribbon em socket (`on_window` corta no cancel), partículas/brasas soltas, `LightFlash` guiado por `lumaCurve` e marca no chão.
+    - Preview com câmera de encontro amplo, 4 instâncias simultâneas, comparação lado a lado com vídeo de referência e tempo real do passe transparente via `GPUTimer`.
 - **M2–M5 — 18 Plugins Oficiais (0 cross-import), Asset Pipeline, Skills Verificadas, Studio, Shells, Z3 Proofs (Node) & Blood WASM SIMD128.**
