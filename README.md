@@ -1,27 +1,26 @@
 # Kairos Engine
 
 **Data-oriented, Effect v4-native, agent-first 3D & MMO game engine.**
-Built directly on `effect@4.2.1`, SoA ECS, TypeScript 7.1 (`tsrs`), `oxlint`, Three.js WebGPU/TSL (`r188`), and `@alchemy.run/domain` — with zero adapters, zero glue, zero codegen, and strict mechanical gates.
+Built directly on `effect@4.2.1`, SoA ECS, TypeScript 7.1 (`tsrs`), and `oxlint` — zero adapters, zero barrel `index.ts`, zero codegen, zero escape hatches.
 
-## Core Design
+## Packages (POC v0.1)
 
-- **100% Native Effect v4.2.1:** direct imports of `effect/*` (`Graph`, `Arbitrary`, `Schema`, `Layer`, `Context.Service`, etc.) — no `adapters/` or wrapper layers.
-- **Zero Escape Hatches:** `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, zero `as` (not even `as const`), zero `any`, zero `!`, zero mocks.
-- **7 Irreducible Simulation Primitives (`@kairos/sim`, pure ES2023):** `World`, `SimClock`, `SpatialFrame`, `TagSystem`, `StatGraph`, `ActionRuntime`, `IntentScheduler`.
-- **Genre-Agnostic Core:** zero game-domain vocabulary inside `@kairos/*`.
-- **Deterministic by Construction:** pure synchronous SoA hot ticks (0 allocs/tick), `RngStream`, `ScheduleShuffle`, and `Arbitrary.checkEffect`.
+- `packages/kairos` (`kairos`) — single consolidated package with explicit file subpaths in `package.json` `exports` (zero barrel files):
+  - `kairos/protocol/*` — 0 runtime deps (`lit`, `ids`, `phase`, `volume`, `intent`, `cue`, `snapshot`).
+  - `kairos/sim/*` — 1 synchronous `World` holding the 7 irreducible SoA primitives (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `plugin`) + `Room` Effect v4 `Context.Service`.
+  - `kairos/testing/*` — `scenario`, `shuffle`, `invariant` (`TestClock`, `Random`, `Arbitrary`).
+- `packages/oxlint` (`@kairos/oxlint`) — 5 lean ESTree rules (`kairos/*`) on top of `oxlint`'s Rust built-ins (zero `as`, zero `!`, zero `any`, `import/no-cycle`).
 
-## Documentation
+## Docs
 
-- [`AGENTS.md`](./AGENTS.md) — Engineering constitution and strict rules
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Package DAG, 7 primitives, boundaries, and lint/arch gates
-- [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Piece-by-piece POC plan and milestones M1–M5
+- [`AGENTS.md`](./AGENTS.md) — Engineering constitution & 10-point anti-bloat checklist
+- [`docs/DESIGN.md`](./docs/DESIGN.md) — Consolidated design, 7 primitives, and roadmap
 
 ## Commands
 
 ```sh
 bun install          # Bun workspaces (isolated linker + catalog)
-bun run check        # tsrs + oxlint (@kairos/oxlint-plugin + import/no-cycle)
+bun run check        # tsrs + oxlint (@kairos/oxlint + import/no-cycle)
 bun run test         # Real headless tests (zero mocks)
 ```
 
