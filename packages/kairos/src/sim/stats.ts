@@ -2,6 +2,7 @@
 
 import type { EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
+import type { SavedEntityStats, SavedStatConversion, SavedStatModifier, SavedStatsState } from "../protocol/state.ts";
 import { compileDag } from "./_dag.ts";
 import {
   runStatPipeline,
@@ -47,6 +48,8 @@ export interface StatStore {
   get(entity: EntityId, stat: string): number;
   getByIndex(entity: EntityId, statIndex: number): number;
   explain(entity: EntityId, stat: string, topN: number): ReadonlyArray<StatExplainEntry>;
+  save(): SavedStatsState;
+  load(saved: SavedStatsState): void;
   hashState(h: number, entities: Uint32Array, count: number, scratch: DataView): number;
 }
 
@@ -236,6 +239,46 @@ export function makeStatStore(
       const entries: StatExplainEntry[] = [];
       evalState(stateOf(entity), graph.indexOf(stat), entries);
       return entries.toSorted(compareExplain).slice(0, topN);
+    },
+    save(): SavedStatsState {
+      const savedEntities: SavedEntityStats[] = [];
+      for (const [ent, st] of entities) {
+        const mods: SavedStatModifier[] = [];
+        for (const list of st.modsByStat) {
+          for (const m of list) {
+            mods.push({ source: m.source, kind: m.kind, statIdx: m.statIdx, toIdx: m.toIdx, value: m.value, owner: m.owner });
+          }
+        }
+        savedEntities.push({ entity: ent, base: Array.from(st.base), mods });
+      }
+      const conversions: SavedStatConversion[] = [];
+      for (const list of convsByStat) {
+        for (const c of list) conversions.push({ source: c.source, fromIdx: c.fromIdx, toIdx: c.toIdx, ratio: c.ratio });
+      }
+      return { entities: savedEntities, conversions };
+    },
+    load(saved): void {
+      entities.clear();
+      for (const list of convsByStat) list.length = 0;
+      for (const c of saved.conversions) {
+        if (c.fromIdx >= statCount || c.toIdx >= statCount) throw new RangeError("Corrupt SavedStatConversion index");
+        convsByStat[c.fromIdx]?.push({ ...c });
+      }
+      for (const item of saved.entities) {
+        if (item.base.length !== statCount) throw new RangeError("Corrupt SavedEntityStats base length");
+        const st: EntityStats = {
+          base: new Float64Array(statCount),
+          values: new Float64Array(statCount),
+          modsByStat: Array.from({ length: statCount }, () => []),
+          dirty: true,
+        };
+        for (let i = 0; i < statCount; i += 1) st.base[i] = item.base[i] ?? 0;
+        for (const m of item.mods) {
+          if (m.statIdx >= statCount || m.toIdx >= statCount) throw new RangeError("Corrupt SavedStatModifier index");
+          st.modsByStat[m.statIdx]?.push({ ...m });
+        }
+        entities.set(item.entity, st);
+      }
     },
     hashState(h, entityIds, count, scratch): number {
       for (let i = 0, acc = hashConversions(h, convsByStat, scratch); ; i += 1) {

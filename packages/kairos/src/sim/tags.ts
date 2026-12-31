@@ -3,6 +3,7 @@
 import { Graph } from "effect";
 import type { EntityId } from "../protocol/ids.ts";
 import { fnvMixU32 } from "../protocol/snapshot.ts";
+import type { SavedTagEntityState } from "../protocol/state.ts";
 import { compileDag } from "./_dag.ts";
 
 export interface TagLease {
@@ -47,6 +48,8 @@ export interface RefTagSet {
   matchesWithExtraBits(entity: EntityId, query: TagQuery, extraBits: ReadonlyArray<number>): boolean;
   applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>, onCancelBit?: (targetBit: number) => void): void;
   remove(entity: EntityId): void;
+  save(): ReadonlyArray<SavedTagEntityState>;
+  load(entries: ReadonlyArray<SavedTagEntityState>): void;
   hashState(h: number, entities: Uint32Array, entityCount: number): number;
 }
 
@@ -299,6 +302,27 @@ export function makeRefTagSet(
     },
     remove(entity): void {
       entities.delete(entity);
+    },
+    save(): ReadonlyArray<SavedTagEntityState> {
+      const out: SavedTagEntityState[] = [];
+      for (const [ent, state] of entities) {
+        out.push({ entity: ent, counts: Array.from(state.counts), generations: Array.from(state.generations) });
+      }
+      return out;
+    },
+    load(entries): void {
+      entities.clear();
+      for (const item of entries) {
+        const counts = new Uint16Array(tagCount);
+        const generations = new Uint32Array(tagCount);
+        for (let i = 0; i < tagCount; i += 1) {
+          counts[i] = item.counts[i] ?? 0;
+          generations[i] = item.generations[i] ?? 0;
+        }
+        const state: EntityTags = { counts, generations, bits: new Uint32Array(wordCount) };
+        rebuildBits(graph, state);
+        entities.set(item.entity, state);
+      }
     },
     hashState(h, entityIds, entityCount): number {
       for (let i = 0, acc = fnvMixU32(h, tagCount); ; i += 1) {

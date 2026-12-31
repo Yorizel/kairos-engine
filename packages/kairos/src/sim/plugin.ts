@@ -1,6 +1,6 @@
 // kairos/sim/plugin — Declarative PluginDef (tags, stats, actions, prefabs, cues, tables, inputs, events, fsms, components, systems).
 
-import type { ActionDef } from "./actions.ts";
+import type { ActionDef, CompiledProfile } from "./actions.ts";
 import type { AnyComponentDef, FieldHandle, TableKey } from "./columns.ts";
 import type { AnyEventDef } from "./events.ts";
 import type { StateMachineDef } from "./fsm.ts";
@@ -66,6 +66,8 @@ export interface PluginDef {
   readonly statEdges?: ReadonlyArray<StatEdge>;
   readonly conversions?: ReadonlyArray<Conversion>;
   readonly actions?: ReadonlyArray<ActionDef>;
+  /** Optional CompiledProfiles registered for deterministic `world.save()` / `world.restore()` lookup. */
+  readonly profiles?: ReadonlyArray<CompiledProfile>;
   readonly prefabs?: ReadonlyArray<PrefabDef>;
   readonly cues?: ReadonlyArray<PluginCueRule>;
   readonly tables?: ReadonlyArray<TableEntry>;

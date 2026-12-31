@@ -2,6 +2,7 @@
 
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
+import type { SavedActionsState, SavedActiveAction, SavedDedupEntry } from "../protocol/state.ts";
 import { hashActionDef, type ActionDef, type ActiveWindow, type CompiledProfile } from "./_action_patch.ts";
 import { growF64, growI32, growU32 } from "./_storage.ts";
 
@@ -17,6 +18,8 @@ interface TargetLimitPool {
   record(entity: EntityId, winIdx: number, target: EntityId, maxCount: number): boolean;
   clearWindow(entity: EntityId, winIdx: number): void;
   clearEntity(entity: EntityId): void;
+  save(): ReadonlyArray<SavedDedupEntry>;
+  load(entries: ReadonlyArray<SavedDedupEntry>): void;
   hashState(h: number): number;
 }
 
@@ -99,6 +102,30 @@ function makeTargetLimitPool(initialCap = 64): TargetLimitPool {
       for (let cur = head, nxt = -1; cur !== -1; cur = nxt) {
         nxt = st.nextIdx[cur] ?? -1;
         freeNode(cur);
+      }
+    },
+    save(): ReadonlyArray<SavedDedupEntry> {
+      const out: SavedDedupEntry[] = [];
+      for (const head of headByEntity.values()) {
+        for (let cur = head; cur !== -1; cur = st.nextIdx[cur] ?? -1) {
+          out.push({ entity: st.entities[cur] ?? 0, winIdx: st.winIdxArr[cur] ?? 0, target: st.targets[cur] ?? 0, count: st.counts[cur] ?? 0 });
+        }
+      }
+      return out;
+    },
+    load(entries): void {
+      st.allocated = 0;
+      st.freeHead = -1;
+      headByEntity.clear();
+      for (const e of entries) {
+        const idx = allocNode();
+        st.entities[idx] = e.entity;
+        st.winIdxArr[idx] = e.winIdx;
+        st.targets[idx] = e.target;
+        st.counts[idx] = e.count;
+        const head = headByEntity.get(e.entity);
+        st.nextIdx[idx] = head === undefined ? -1 : head;
+        headByEntity.set(e.entity, idx);
       }
     },
     hashState(h: number): number {
@@ -328,6 +355,74 @@ function hashEntitySlot(p: ActivePool, id: number, h: number, scratch: DataView)
   const def = action === undefined ? fnvMixU32(base, 0) : hashActionDef(base, action, scratch);
   const timing = fnvMixU32(fnvMixF64(def, p.startTickArr[slot] ?? 0, scratch), p.durationArr[slot] ?? 0);
   return fnvMixU32(fnvMixU32(timing, p.enteredMaskArr[slot] ?? 0), p.exitedMaskArr[slot] ?? 0);
+}
+
+export function saveActivePool(
+  p: ActivePool,
+  profiles: ReadonlyMap<number, CompiledProfile>,
+  scratch: DataView,
+): SavedActionsState {
+  const active: SavedActiveAction[] = [];
+  for (let i = 0; i < p.count; i += 1) {
+    const action = p.actionRefs[i];
+    if (action === undefined) continue;
+    active.push({
+      entity: p.entityArr[i] ?? 0,
+      actionId: action.id,
+      actionHash: hashActionDef(FNV_OFFSET_BASIS, action, scratch),
+      startTick: p.startTickArr[i] ?? 0,
+      enteredMask: p.enteredMaskArr[i] ?? 0,
+      exitedMask: p.exitedMaskArr[i] ?? 0,
+      gen: p.genArr[i] ?? 1,
+    });
+  }
+  const savedProfiles: Array<readonly [number, number]> = [];
+  for (const [ent, prof] of profiles) savedProfiles.push([ent, prof.contentHash]);
+  return {
+    nextGen: p.nextGen,
+    lastAdvancedTick: p.lastAdvancedTick,
+    active,
+    dedup: p.dedup.save(),
+    profiles: savedProfiles,
+  };
+}
+
+export function loadActivePool(
+  p: ActivePool,
+  profiles: Map<number, CompiledProfile>,
+  saved: SavedActionsState,
+  resolveProfile: (contentHash: number) => CompiledProfile | undefined,
+  resolveAction: (actionId: string, actionHash: number) => ActionDef | undefined,
+): void {
+  profiles.clear();
+  for (const [ent, ch] of saved.profiles) {
+    const prof = resolveProfile(ch);
+    if (prof === undefined) throw new RangeError(`Cannot restore unregistered CompiledProfile (hash ${String(ch)})`);
+    profiles.set(ent, prof);
+  }
+  p.count = 0;
+  p.closing = 0;
+  p.slotByEntity.clear();
+  p.nextGen = saved.nextGen;
+  p.lastAdvancedTick = saved.lastAdvancedTick;
+  for (const item of saved.active) {
+    const action = resolveAction(item.actionId, item.actionHash);
+    if (action === undefined) {
+      throw new RangeError(`Cannot restore unregistered active action "${item.actionId}" (hash ${String(item.actionHash)})`);
+    }
+    if (p.count >= p.capacity) growActivePool(p);
+    const slot = p.count;
+    p.entityArr[slot] = item.entity;
+    p.startTickArr[slot] = item.startTick;
+    p.durationArr[slot] = action.duration;
+    p.enteredMaskArr[slot] = item.enteredMask;
+    p.exitedMaskArr[slot] = item.exitedMask;
+    p.genArr[slot] = item.gen;
+    p.actionRefs[slot] = action;
+    p.slotByEntity.set(item.entity, slot);
+    p.count += 1;
+  }
+  p.dedup.load(saved.dedup);
 }
 
 export function hashActivePool(

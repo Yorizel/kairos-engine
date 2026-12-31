@@ -23,6 +23,7 @@ export interface MergedPluginConfig {
   readonly statEdges: StatEdge[];
   readonly conversions: Conversion[];
   readonly actions: ActionDef[];
+  readonly profiles: CompiledProfile[];
   readonly prefabs: PrefabDef[];
   readonly cues: PluginCueRule[];
   readonly tables: TableEntry[];
@@ -42,6 +43,7 @@ function appendPluginData(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.statEdges !== undefined) cfg.statEdges.push(...p.statEdges);
   if (p.conversions !== undefined) cfg.conversions.push(...p.conversions);
   if (p.actions !== undefined) cfg.actions.push(...p.actions);
+  if (p.profiles !== undefined) cfg.profiles.push(...p.profiles);
   if (p.prefabs !== undefined) cfg.prefabs.push(...p.prefabs);
 }
 
@@ -63,7 +65,7 @@ function appendPluginRuntime(cfg: MergedPluginConfig, p: PluginDef): void {
 export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginConfig {
   const cfg: MergedPluginConfig = {
     tags: [], tagEdges: [], rules: [], stats: [], statEdges: [], conversions: [],
-    actions: [], prefabs: [], cues: [], tables: [], holds: [], axes: [], events: [], fsms: [], components: [], systems: [],
+    actions: [], profiles: [], prefabs: [], cues: [], tables: [], holds: [], axes: [], events: [], fsms: [], components: [], systems: [],
   };
   const seen = new Set<string>();
   for (const p of plugins) {

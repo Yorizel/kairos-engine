@@ -3,6 +3,7 @@
 
 import { entityId, type EntityId, type SimTick, type StateHash } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
+import type { SavedEcsState } from "../protocol/state.ts";
 import {
   FNV_OFFSET_BASIS,
   fnvMixU32,
@@ -57,6 +58,7 @@ export interface EcsStore {
   count: number;
   nextEntity: number;
   stepping: boolean;
+  poisoned: boolean;
   entities: Uint32Array<ArrayBuffer>;
   presenceLo: Uint32Array<ArrayBuffer>;
   presenceHi: Uint32Array<ArrayBuffer>;
@@ -138,6 +140,7 @@ export function makeEcsStore(capacity: number): EcsStore {
     count: 0,
     nextEntity: 1,
     stepping: false,
+    poisoned: false,
     entities: new Uint32Array(capacity),
     presenceLo: new Uint32Array(capacity),
     presenceHi: new Uint32Array(capacity),
@@ -192,18 +195,76 @@ function componentBitIndex(s: EcsStore, def: AnyComponentDef): number {
   return bit;
 }
 
-export function spawnEcsEntity(s: EcsStore, stats: StatStore, withTransform = true): EntityId {
-  if (s.count >= s.capacity) {
-    const grown = s.capacity * 2;
-    s.entities = growU32(s.entities, grown);
-    s.presenceLo = growU32(s.presenceLo, grown);
-    s.presenceHi = growU32(s.presenceHi, grown);
-    for (const entry of s.allColumns) {
-      entry.backing.data = growNumericArray(entry.backing.data, grown);
-    }
-    s.capacity = grown;
-    refreshTransformRefs(s);
+function growEcsStoreTo(s: EcsStore, minCap: number): void {
+  if (minCap <= s.capacity) return;
+  const target = { cap: s.capacity };
+  while (target.cap < minCap) target.cap *= 2;
+  s.entities = growU32(s.entities, target.cap);
+  s.presenceLo = growU32(s.presenceLo, target.cap);
+  s.presenceHi = growU32(s.presenceHi, target.cap);
+  for (const entry of s.allColumns) {
+    entry.backing.data = growNumericArray(entry.backing.data, target.cap);
   }
+  s.capacity = target.cap;
+  refreshTransformRefs(s);
+}
+
+export function saveEcsStore(s: EcsStore): SavedEcsState {
+  const columns: Record<string, number[]> = {};
+  for (const entry of s.allColumns) {
+    columns[entry.backing.field.key] = Array.from(entry.backing.data.subarray(0, s.count));
+  }
+  return {
+    nextEntity: s.nextEntity,
+    entities: Array.from(s.entities.subarray(0, s.count)),
+    presenceLo: Array.from(s.presenceLo.subarray(0, s.count)),
+    presenceHi: Array.from(s.presenceHi.subarray(0, s.count)),
+    columns,
+  };
+}
+
+function validateSavedEcs(s: EcsStore, saved: SavedEcsState): void {
+  const n = saved.entities.length;
+  if (saved.presenceLo.length !== n || saved.presenceHi.length !== n) {
+    throw new RangeError("Corrupt SavedEcsState presence lengths");
+  }
+  for (const entry of s.allColumns) {
+    const vals = saved.columns[entry.backing.field.key];
+    if (vals === undefined || vals.length !== n) {
+      throw new RangeError(`Missing or mismatched ECS column "${entry.backing.field.key}" in WorldState`);
+    }
+  }
+}
+
+export function loadEcsStore(s: EcsStore, saved: SavedEcsState): void {
+  validateSavedEcs(s, saved);
+  const n = saved.entities.length;
+  growEcsStoreTo(s, n);
+  const oldCount = s.count;
+  s.slotByEntity.clear();
+  for (let i = 0; i < n; i += 1) {
+    const ent = saved.entities[i] ?? 0;
+    s.entities[i] = ent;
+    s.presenceLo[i] = saved.presenceLo[i] ?? 0;
+    s.presenceHi[i] = saved.presenceHi[i] ?? 0;
+    s.slotByEntity.set(ent, i);
+  }
+  for (const entry of s.allColumns) {
+    const vals = saved.columns[entry.backing.field.key];
+    if (vals === undefined) continue;
+    for (let i = 0; i < n; i += 1) entry.backing.data[i] = vals[i] ?? 0;
+    for (let i = n; i < oldCount; i += 1) clearSlot(entry.backing.data, denseSlot(i));
+  }
+  for (let i = n; i < oldCount; i += 1) { s.entities[i] = 0; s.presenceLo[i] = 0; s.presenceHi[i] = 0; }
+  s.count = n;
+  s.nextEntity = saved.nextEntity;
+  s.queryTop = 0;
+  s.queryEpoch = (s.queryEpoch + 1) >>> 0;
+  refreshTransformRefs(s);
+}
+
+export function spawnEcsEntity(s: EcsStore, stats: StatStore, withTransform = true): EntityId {
+  if (s.count >= s.capacity) growEcsStoreTo(s, s.capacity * 2);
   const id = entityId(s.nextEntity);
   s.nextEntity += 1;
   const slot = s.count;

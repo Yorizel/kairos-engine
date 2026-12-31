@@ -1,6 +1,7 @@
 // kairos/sim/actions — Minimal 100% genre-agnostic ActionDef, pure typed ActionPatch, and zero-alloc SoA ActionRuntime.
 
 import type { EntityId, SimTick } from "../protocol/ids.ts";
+import type { SavedActionsState } from "../protocol/state.ts";
 import {
   compileProfile,
   validateActionDef,
@@ -20,7 +21,9 @@ import {
   expireActivePool,
   growActivePool,
   hashActivePool,
+  loadActivePool,
   makeActivePool,
+  saveActivePool,
   type WindowHooks,
 } from "./_action_pool.ts";
 import type { EffectOp } from "./effects.ts";
@@ -65,6 +68,12 @@ export interface ActionRuntime {
   activeGen(entity: EntityId): number;
   localTick(entity: EntityId): number | undefined;
   recordWindowTarget(entity: EntityId, windowIndex: number, target: EntityId): boolean;
+  save(scratch: DataView): SavedActionsState;
+  load(
+    saved: SavedActionsState,
+    resolveProfile: (contentHash: number) => CompiledProfile | undefined,
+    resolveAction: (actionId: string, actionHash: number) => ActionDef | undefined,
+  ): void;
   hashState(h: number, entities: Uint32Array, scratch: DataView): number;
 }
 
@@ -188,6 +197,10 @@ export function makeActionRuntime(
       const bit = (1 << windowIndex) >>> 0;
       const isOpen = ((pool.enteredMaskArr[slot] ?? 0) & bit) !== 0 && ((pool.exitedMaskArr[slot] ?? 0) & bit) === 0;
       return isOpen && pool.dedup.record(entity, windowIndex, target, win.limitPerTarget);
+    },
+    save: (scratch) => saveActivePool(pool, profiles, scratch),
+    load(saved, resolveProfile, lookupAction): void {
+      loadActivePool(pool, profiles, saved, resolveProfile, lookupAction);
     },
     hashState: (h, entities, scratch) => hashActivePool(pool, profiles, entities, h, scratch),
   };

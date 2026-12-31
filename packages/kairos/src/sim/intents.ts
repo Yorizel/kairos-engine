@@ -11,6 +11,7 @@ import {
 } from "../protocol/ids.ts";
 import { compareIntentEnvelope, type IntentEnvelope } from "../protocol/intent.ts";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53, mixUnordered } from "../protocol/snapshot.ts";
+import type { SavedIntentsState } from "../protocol/state.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 
 export interface Possession {
@@ -18,6 +19,8 @@ export interface Possession {
   release(controller: ControllerId): void;
   entityOf(controller: ControllerId): EntityId | 0;
   controllerOf(entity: EntityId): ControllerId | 0;
+  save(): ReadonlyArray<readonly [controller: ControllerId, entity: EntityId]>;
+  load(entries: ReadonlyArray<readonly [controller: ControllerId, entity: EntityId]>): void;
   hashState(h: number): number;
 }
 
@@ -35,6 +38,8 @@ export interface IntentScheduler {
   clearBuffer(controller: ControllerId): void;
   drainBuffered(tick: SimTick, tryStart: (envelope: IntentEnvelope) => boolean): void;
   drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): void;
+  save(): SavedIntentsState;
+  load(saved: SavedIntentsState): void;
   hashState(h: number, scratch: DataView): number;
 }
 
@@ -79,6 +84,20 @@ function makePossession(
     controllerOf(entity: EntityId): ControllerId | 0 {
       const controller = entityToController.get(entity);
       return controller === undefined ? 0 : controllerId(controller);
+    },
+    save(): ReadonlyArray<readonly [ControllerId, EntityId]> {
+      const out: Array<readonly [ControllerId, EntityId]> = [];
+      for (const [c, e] of controllerToEntity) out.push([controllerId(c), entityId(e)]);
+      return out;
+    },
+    load(entries): void {
+      // Bypass possess() domain API so load never fires onChange or drops restored holds!
+      controllerToEntity.clear();
+      entityToController.clear();
+      for (const [c, e] of entries) {
+        controllerToEntity.set(c, e);
+        entityToController.set(e, c);
+      }
     },
     hashState(h: number): number {
       const acc = { sum: 0 };
@@ -188,6 +207,22 @@ export function makeIntentScheduler(
       items.sort(compareIntentEnvelope);
       const firstFuture = items.findIndex((item) => item.tick > tick);
       for (const item of items.splice(0, firstFuture === -1 ? items.length : firstFuture)) visit(item);
+    },
+    save(): SavedIntentsState {
+      const queued: IntentEnvelope[] = [];
+      for (const e of items.toSorted(compareIntentEnvelope)) queued.push({ ...e });
+      const savedBuf: Array<{ readonly envelope: IntentEnvelope; readonly expiresAtTick: number }> = [];
+      for (const b of buffered.toSorted((a, c) => compareIntentEnvelope(a.envelope, c.envelope))) {
+        savedBuf.push({ envelope: { ...b.envelope }, expiresAtTick: b.expiresAtTick });
+      }
+      return { queued, buffered: savedBuf, possession: possession.save() };
+    },
+    load(saved): void {
+      items.length = 0;
+      buffered.length = 0;
+      for (const env of saved.queued) items.push({ ...env });
+      for (const b of saved.buffered) buffered.push({ envelope: { ...b.envelope }, expiresAtTick: b.expiresAtTick });
+      possession.load(saved.possession);
     },
     hashState(h, scratch): number {
       const queued = items

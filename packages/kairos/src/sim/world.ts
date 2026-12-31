@@ -6,6 +6,7 @@ import type { IntentEnvelope } from "../protocol/intent.ts";
 import { detCos, detSin } from "../protocol/math.ts";
 import type { PhaseMask } from "../protocol/phase.ts";
 import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
+import type { WorldState } from "../protocol/state.ts";
 import type { VolumeShape } from "../protocol/volume.ts";
 import { makeCueQueue, type CueEmitSpec, type CueQueue } from "./_cues.ts";
 import { saturateColumnValue } from "./_storage.ts";
@@ -22,8 +23,10 @@ import {
 import {
   bindStaticTables, compileCueIndex, mergePlugins, registerSystems, validateOrderedSystems,
   validateProfileRefs, validateSpawnPartsForStore, validateWorldDefinitions,
-  type CompiledCueIndex, type TriggerCueIndex, type WorldRefEnv,
+  type CompiledCueIndex, type WorldRefEnv,
 } from "./_world_merge.ts";
+import { buildProfileRegistry, computeWorldFingerprint, restoreWorldState, saveWorldState, type ProfileRegistry } from "./_world_state.ts";
+import { acquireTag, addTag, emitContactCues, emitDeclarativeCues, leaseTag, readEntityPointOrZero } from "./_world_tags.ts";
 import { makeActionRuntime, type ActionDef, type ActionRuntime, type ActiveWindow, type CompiledProfile, type WindowHooks } from "./actions.ts";
 import { makeSimClock, type SimClock } from "./clock.ts";
 import {
@@ -38,7 +41,7 @@ import { makeCommandQueue, validateSpawnOptions, type CommandQueue, type PrefabD
 import { makeSpatialIndex, type ContactFilter, type ContactView, type SpatialIndex } from "./spatial.ts";
 import { compileStatGraph, makeStatStore, type StatStore } from "./stats.ts";
 import type { AddTagOptions, EntityQuerySpec, EntityQueryView, SystemDef, SystemView, TickIntentView } from "./system.ts";
-import { canAddTag, compileTagGraph, makeRefTagSet, type InteractionRule, type RefTagSet, type TagGraph, type TagLease } from "./tags.ts";
+import { compileTagGraph, makeRefTagSet, type InteractionRule, type RefTagSet, type TagGraph, type TagLease } from "./tags.ts";
 
 export type { CueEmitSpec, CueQueue, WindowEventPhase, WindowEventView };
 
@@ -58,6 +61,8 @@ export interface World {
   readonly cues: CueQueue;
   readonly entityCount: number;
   readonly capacity: number;
+  /** Deterministic schema fingerprint for validating `restore(state)` and network protocol compatibility. */
+  readonly fingerprint: number;
   spawn(opts?: { readonly transform?: boolean }): EntityId;
   spawnPrefab(prefabId: string, opts?: SpawnOptions): EntityId;
   despawn(entity: EntityId): void;
@@ -88,6 +93,10 @@ export interface World {
   possess(controller: ControllerId, entity: EntityId): void;
   step(): void;
   snapshot(): ReadonlySnapshot;
+  /** Captures full JSON-serializable deterministic world state (between ticks; throws if stepping or commands pending). */
+  save(): WorldState;
+  /** Restores full world state in place (validates fingerprint & verifies exact post-restore StateHash). */
+  restore(state: WorldState): void;
 }
 
 const ACTION_SCOPE = -1;
@@ -95,6 +104,8 @@ const PROFILE_SCOPE = -2;
 const EXTERNAL_EVENT_PHASE = -0x7fff_ffff;
 
 interface WorldInternals {
+  readonly fingerprint: number;
+  readonly profileRegistry: ProfileRegistry;
   readonly rules: ReadonlyArray<InteractionRule>;
   readonly cueIndex: CompiledCueIndex;
   readonly prefabsById: ReadonlyMap<string, PrefabDef>;
@@ -127,96 +138,8 @@ interface WorldInternals {
   readonly runCommand: (cmd: WorldCommand) => void;
   readonly onCancelBit: (targetBit: number) => void;
   cancelEntity: EntityId;
+  restoreEpoch: number;
   currentScope: AccessScope | undefined;
-}
-
-function readEntityPointOrZero(w: WorldInternals, entity: EntityId): void {
-  if (!hasEcsComponent(w.store, entity, Transform)) {
-    w.cuePoint.x = 0; w.cuePoint.y = 0; w.cuePoint.z = 0;
-    return;
-  }
-  w.spatial.worldPosition(entity, w.posBuf);
-  w.cuePoint.x = w.posBuf[0] ?? 0; w.cuePoint.y = w.posBuf[1] ?? 0; w.cuePoint.z = w.posBuf[2] ?? 0;
-}
-
-function emitDeclarativeCues(w: WorldInternals, index: TriggerCueIndex, matchKey: string, source: EntityId): void {
-  const exact = index.byKey.get(matchKey);
-  const wild = index.wildcard;
-  if (exact === undefined && wild.length === 0) return;
-  readEntityPointOrZero(w, source);
-  if (exact !== undefined) {
-    for (const binding of exact) w.cues.emit({ binding, source, point: w.cuePoint });
-  }
-  for (const binding of wild) w.cues.emit({ binding, source, point: w.cuePoint, key: matchKey });
-}
-
-function emitContactCues(
-  w: WorldInternals,
-  ids: { readonly actionId: string; readonly winKey: string; readonly source: EntityId },
-  contacts: ContactView,
-  contactIndex: number,
-): void {
-  const index = w.cueIndex.onContact;
-  const byAction = index.byKey.get(ids.actionId);
-  const byWin = ids.winKey === ids.actionId ? undefined : index.byKey.get(ids.winKey);
-  if (byAction !== undefined) {
-    for (const binding of byAction) w.cues.emitContactAt(binding, ids.source, contacts, contactIndex);
-  }
-  if (byWin !== undefined) {
-    for (const binding of byWin) w.cues.emitContactAt(binding, ids.source, contacts, contactIndex, ids.actionId);
-  }
-  for (const binding of index.wildcard) w.cues.emitContactAt(binding, ids.source, contacts, contactIndex, ids.actionId);
-}
-
-function runCancelRules(w: WorldInternals, entity: EntityId): void {
-  if (w.rules.length === 0) return;
-  const prev = w.cancelEntity;
-  w.cancelEntity = entity;
-  try {
-    w.tags.applyRules(entity, w.rules, w.onCancelBit);
-  } finally {
-    w.cancelEntity = prev;
-  }
-}
-
-function acquireTag(w: WorldInternals, entity: EntityId, tag: string): number {
-  if (!canAddTag(w.tags, w.tagGraph, entity, tag, w.rules)) return -1;
-  const wasPresent = w.tags.has(entity, tag);
-  const bit = w.tagGraph.bitOf(tag);
-  const gen = w.tags.acquireBit(entity, bit);
-  runCancelRules(w, entity);
-  if (!wasPresent && w.tags.has(entity, tag)) emitDeclarativeCues(w, w.cueIndex.onTagEnter, tag, entity);
-  return w.tags.isGenerationCurrent(entity, bit, gen) ? gen : -1;
-}
-
-function requireTagTicks(ticks: number | undefined): void {
-  if (ticks !== undefined && (!Number.isInteger(ticks) || ticks <= 0)) throw new RangeError(`Invalid tag ticks: ${String(ticks)}`);
-}
-
-function addTag(w: WorldInternals, entity: EntityId, tag: string, ticks: number | undefined): void {
-  requireTagTicks(ticks);
-  const gen = acquireTag(w, entity, tag);
-  if (gen !== -1 && ticks !== undefined) w.timedTags.schedule(entity, w.tagGraph.bitOf(tag), gen, w.clock.tick + ticks);
-}
-
-function leaseTag(w: WorldInternals, entity: EntityId, tag: string, ticks: number | undefined): TagLease | undefined {
-  requireTagTicks(ticks);
-  const gen = acquireTag(w, entity, tag);
-  if (gen === -1) return undefined;
-  const bit = w.tagGraph.bitOf(tag);
-  const state = { released: false };
-  const timerId = ticks === undefined ? 0 : w.timedTags.schedule(entity, bit, gen, w.clock.tick + ticks, () => { state.released = true; });
-  return {
-    entity,
-    tag,
-    get revoked(): boolean { return state.released || !w.tags.isGenerationCurrent(entity, bit, gen); },
-    revoke(): void {
-      if (state.released) return;
-      state.released = true;
-      if (timerId !== 0) w.timedTags.cancel(timerId);
-      w.tags.releaseBit(entity, bit, gen);
-    },
-  };
 }
 
 function applyProfileToEntity(w: WorldInternals, entity: EntityId, profile: CompiledProfile | undefined): void {
@@ -684,6 +607,7 @@ function assembleWorld(w: WorldInternals): World {
     tickIntents: w.intentBuf.view, cues: w.cues,
     get entityCount(): number { return w.store.count; },
     get capacity(): number { return w.store.capacity; },
+    get fingerprint(): number { return w.fingerprint; },
     spawn: (opts) => spawnEcsEntity(w.store, w.stats, opts?.transform !== false),
     spawnPrefab: (prefabId, opts) => spawnFromPrefab(w, prefabId, opts),
     despawn(entity): void { despawnFromWorld(w, entity); },
@@ -725,30 +649,37 @@ function assembleWorld(w: WorldInternals): World {
       w.intents.possession.possess(controller, entity);
     },
     step(): void {
-      if (w.store.stepping) throw new RangeError("World.step() cannot be called while stepping or after an unhandled step error");
+      if (w.store.stepping || w.store.poisoned) {
+        throw new RangeError("World.step() cannot be called while stepping or after an unhandled step error");
+      }
       w.store.stepping = true;
-      resetEcsQueryArena(w.store);
-      w.spatial.resetContacts();
-      w.winBuf.clear();
-      w.intentBuf.clear();
-      w.cues.clear();
-      w.timedTags.expireDue(w.clock.tick, w.tags);
-      flushCommands(w);
-      w.actions.expire(w.clock.tick);
-      dueBatch.length = 0;
-      w.intents.drainDue(w.clock.tick, collectDue);
-      // Apply declarative holds & axes BEFORE action gates & buffered retries (0-tick latency)!
-      for (const env of dueBatch) applyDeclarativeInput(w, env);
-      w.intents.drainBuffered(w.clock.tick, retryBuffered);
-      for (const env of dueBatch) applyWorldIntent(w, env);
-      dueBatch.length = 0;
-      w.actions.advance(w.clock.tick);
-      flushCommands(w);
-      w.winBuf.freezeForSystems();
-      runPhasedSystems(w);
-      w.events.clearPhase(EXTERNAL_EVENT_PHASE);
-      w.clock.advance();
-      w.store.stepping = false;
+      try {
+        resetEcsQueryArena(w.store);
+        w.spatial.resetContacts();
+        w.winBuf.clear();
+        w.intentBuf.clear();
+        w.cues.clear();
+        w.timedTags.expireDue(w.clock.tick, w.tags);
+        flushCommands(w);
+        w.actions.expire(w.clock.tick);
+        dueBatch.length = 0;
+        w.intents.drainDue(w.clock.tick, collectDue);
+        for (const env of dueBatch) applyDeclarativeInput(w, env);
+        w.intents.drainBuffered(w.clock.tick, retryBuffered);
+        for (const env of dueBatch) applyWorldIntent(w, env);
+        dueBatch.length = 0;
+        w.actions.advance(w.clock.tick);
+        flushCommands(w);
+        w.winBuf.freezeForSystems();
+        runPhasedSystems(w);
+        w.events.clearPhase(EXTERNAL_EVENT_PHASE);
+        w.clock.advance();
+      } catch (err: unknown) {
+        w.store.poisoned = true;
+        throw err;
+      } finally {
+        w.store.stepping = false;
+      }
     },
     snapshot: () =>
       buildEcsSnapshot({
@@ -757,6 +688,23 @@ function assembleWorld(w: WorldInternals): World {
         commands: w.commands, windowEvents: w.winBuf, events: w.events,
         extraHash: (h) => w.holds.hashState(h, w.tags),
       }),
+    save(): WorldState {
+      return saveWorldState({ ...w, snapshot: () => world.snapshot() });
+    },
+    restore(state: WorldState): void {
+      restoreWorldState(
+        {
+          fingerprint: w.fingerprint, profileRegistry: w.profileRegistry, store: w.store, clock: w.clock,
+          spatial: w.spatial, tags: w.tags, leasePool: w.leasePool, timedTags: w.timedTags, holds: w.holds,
+          stats: w.stats, actions: w.actions, intents: w.intents, commands: w.commands, winBuf: w.winBuf,
+          intentBuf: w.intentBuf, cues: w.cues, events: w.events,
+          get restoreEpoch(): number { return w.restoreEpoch; },
+          set restoreEpoch(v: number) { w.restoreEpoch = v; },
+          snapshot: () => world.snapshot(),
+        },
+        state,
+      );
+    },
   };
   return attachInternalSystemSetter(world, (ordered) => {
     validateOrderedSystems(w.systems, w.systemsById, ordered);
@@ -810,7 +758,10 @@ export function makeWorld(options: WorldOptions = {}): World {
     if (oldEntity !== 0 && isAlive(oldEntity) && ref.internals !== undefined) zeroEntityAxes(ref.internals, oldEntity);
   });
 
+  const profileRegistry = buildProfileRegistry(actions.defaultProfile, cfg, store.hashScratch);
+  const fingerprint = computeWorldFingerprint(store, cfg, profileRegistry, defaultBufferTicks);
   const internals: WorldInternals = {
+    fingerprint, profileRegistry,
     rules: cfg.rules, cueIndex: compileCueIndex(cfg.cues), prefabsById, tableToken, refEnv, defaultBufferTicks,
     inputs, holds, events,
     store, clock, spatial, tagGraph, tags, stats, intents,
@@ -833,7 +784,7 @@ export function makeWorld(options: WorldOptions = {}): World {
       if (ctrl !== 0) w.intents.clearBuffer(ctrl);
       if (w.leasePool.hasImplied(entity, targetBit, tagImplies, ACTION_SCOPE)) w.actions.cancel(entity, w.clock.tick);
     },
-    cancelEntity: entityId(1), currentScope: undefined,
+    cancelEntity: entityId(1), restoreEpoch: 0, currentScope: undefined,
   };
   ref.internals = internals;
   const viewHost = makeScopedViewHost(internals);

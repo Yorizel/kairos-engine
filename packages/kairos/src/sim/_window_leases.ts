@@ -3,6 +3,7 @@
 
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixString, fnvMixU32, fnvMixU53, mixUnordered } from "../protocol/snapshot.ts";
+import type { SavedLeaseEntry, SavedTimedTagEntry, SavedWindowEvent, SavedWindowEventsState } from "../protocol/state.ts";
 import { growF64, growI32, growU32 } from "./_storage.ts";
 import type { RefTagSet } from "./tags.ts";
 
@@ -22,6 +23,8 @@ export interface WindowEventBuffer {
   push(entity: EntityId, actionId: string, windowKey: string, windowIndex: number, phase: WindowEventPhase): void;
   freezeForSystems(): void;
   clear(): void;
+  save(): SavedWindowEventsState;
+  load(saved: SavedWindowEventsState): void;
   hashState(h: number): number;
 }
 
@@ -121,9 +124,36 @@ export function makeWindowEventBuffer(initialCap = 64): WindowEventBuffer {
         st.visibleCount = 0;
       }
     },
+    save(): SavedWindowEventsState {
+      const pending: SavedWindowEvent[] = [];
+      for (let i = 0; i < st.pending.count; i += 1) {
+        pending.push({
+          entity: st.pending.entities[i] ?? 0,
+          actionId: st.pending.actionIds[i] ?? "",
+          windowKey: st.pending.windowKeys[i] ?? "",
+          windowIndex: st.pending.windowIndices[i] ?? 0,
+          phase: st.pending.phases[i] ?? "exit",
+        });
+      }
+      return { frozen: st.frozen, pending };
+    },
+    load(saved): void {
+      st.active.count = 0;
+      st.pending.count = 0;
+      st.visibleCount = 0;
+      st.frozen = saved.frozen;
+      for (const item of saved.pending) {
+        const idx = allocWinSlot(st.pending);
+        st.pending.entities[idx] = item.entity;
+        st.pending.windowIndices[idx] = item.windowIndex;
+        st.pending.actionIds[idx] = item.actionId;
+        st.pending.windowKeys[idx] = item.windowKey;
+        st.pending.phases[idx] = item.phase;
+      }
+    },
     hashState(h): number {
       const { count, entities, actionIds, windowKeys, windowIndices, phases } = st.pending;
-      const acc = { h: fnvMixU32(h, count) };
+      const acc = { h: fnvMixU32(fnvMixU32(h, st.frozen ? 1 : 0), count) };
       for (let i = 0; i < count; i += 1) {
         const ids = fnvMixString(fnvMixString(fnvMixU32(acc.h, entities[i] ?? 0), actionIds[i] ?? ""), windowKeys[i] ?? "");
         acc.h = fnvMixString(fnvMixU32(ids, windowIndices[i] ?? 0), phases[i] ?? "exit");
@@ -143,6 +173,8 @@ export interface TagLeasePool {
     implies: (tagBit: number, targetBit: number) => boolean,
     minScope?: number,
   ): boolean;
+  save(): ReadonlyArray<SavedLeaseEntry>;
+  load(entries: ReadonlyArray<SavedLeaseEntry>): void;
   hashState(h: number, tags: RefTagSet): number;
 }
 
@@ -230,14 +262,38 @@ export function makeTagLeasePool(initialCap = 64): TagLeasePool {
       }
       return false;
     },
+    save(): ReadonlyArray<SavedLeaseEntry> {
+      const out: SavedLeaseEntry[] = [];
+      for (const head of headByEntity.values()) {
+        const chain: SavedLeaseEntry[] = [];
+        for (let cur = head; cur !== -1; cur = st.next[cur] ?? -1) {
+          chain.push({ entity: st.entities[cur] ?? 0, scope: st.scopes[cur] ?? 0, bit: st.tagBits[cur] ?? 0, gen: st.gens[cur] ?? 0 });
+        }
+        // Save tail-to-head so push on load restores identical intrusive order!
+        for (let i = chain.length - 1; i >= 0; i -= 1) {
+          const item = chain[i];
+          if (item !== undefined) out.push(item);
+        }
+      }
+      return out;
+    },
+    load(entries): void {
+      st.used = 0;
+      st.freeHead = -1;
+      headByEntity.clear();
+      for (const e of entries) this.push(entityId(e.entity), e.scope, e.bit, e.gen);
+    },
     hashState(h, tags): number {
-      for (let i = 0, sum = 0, live = 0; ; i += 1) {
-        if (i === st.used) return fnvMixU32(fnvMixU32(h, live), sum);
+      // Hash EVERY lease (including stale ones that still affect `hasImplied` cancel checks!) with its `current` flag!
+      for (let i = 0, sum = 0, total = 0; ; i += 1) {
+        if (i === st.used) return fnvMixU32(fnvMixU32(h, total), sum);
         const raw = st.entities[i] ?? 0;
+        if (raw === 0) continue;
         const bit = st.tagBits[i] ?? 0;
-        if (raw === 0 || !tags.isGenerationCurrent(entityId(raw), bit, st.gens[i] ?? 0)) continue;
-        live += 1;
-        sum = mixUnordered(sum, fnvMixU32(fnvMixU32(fnvMixU32(FNV_OFFSET_BASIS, raw), (st.scopes[i] ?? 0) >>> 0), bit));
+        const current = tags.isGenerationCurrent(entityId(raw), bit, st.gens[i] ?? 0) ? 1 : 0;
+        total += 1;
+        const itemH = fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU32(FNV_OFFSET_BASIS, raw), (st.scopes[i] ?? 0) >>> 0), bit), current);
+        sum = mixUnordered(sum, itemH);
       }
     },
   };
@@ -255,6 +311,8 @@ export interface TimedTagPool {
   ): number;
   expireDue(tick: SimTick, tags: RefTagSet): void;
   clearEntity(entity: EntityId): void;
+  save(): ReadonlyArray<SavedTimedTagEntry>;
+  load(entries: ReadonlyArray<SavedTimedTagEntry>): void;
   hashState(h: number, tags: RefTagSet): number;
 }
 
@@ -350,6 +408,19 @@ export function makeTimedTagPool(initialCap = 64): TimedTagPool {
       for (let i = st.count - 1; i >= 0; i -= 1) {
         if (st.entities[i] === entity) swapRemove(i);
       }
+    },
+    save(): ReadonlyArray<SavedTimedTagEntry> {
+      const out: SavedTimedTagEntry[] = [];
+      for (let i = 0; i < st.count; i += 1) {
+        out.push({ entity: st.entities[i] ?? 0, bit: st.tagBits[i] ?? 0, gen: st.gens[i] ?? 0, expireTick: st.expireTicks[i] ?? 0 });
+      }
+      return out;
+    },
+    load(entries): void {
+      st.count = 0;
+      st.nextTimerId = 1;
+      callbacks.fill(undefined);
+      for (const e of entries) this.schedule(entityId(e.entity), e.bit, e.gen, e.expireTick);
     },
     hashState(h, tags): number {
       for (let i = 0, sum = 0, live = 0; ; i += 1) {

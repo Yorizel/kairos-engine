@@ -2,6 +2,7 @@
 
 import { entityId, type EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32, type NumericTypedArray } from "../protocol/snapshot.ts";
+import type { SavedEventChannel } from "../protocol/state.ts";
 import { allocateTypedArray, growNumericArray, validateColumnValue } from "./_storage.ts";
 import type { ColumnKind, ComponentShape } from "./columns.ts";
 
@@ -114,6 +115,8 @@ export interface EventStore {
   emit(def: AnyEventDef, payload: Readonly<Record<string, number>>, phase: number): void;
   read(def: AnyEventDef): EventView;
   clearPhase(phase: number): void;
+  save(): ReadonlyArray<SavedEventChannel>;
+  load(channels: ReadonlyArray<SavedEventChannel>): void;
   hashState(h: number, scratch: DataView): number;
 }
 
@@ -171,6 +174,32 @@ export function makeEventStore(initialCap = 32): EventStore {
     },
     clearPhase(phase): void {
       for (const ch of ordered) compactChannelPhase(ch, phase);
+    },
+    save(): ReadonlyArray<SavedEventChannel> {
+      const out: SavedEventChannel[] = [];
+      for (const ch of ordered) {
+        if (ch.count === 0) continue;
+        const columns: Record<string, number[]> = {};
+        for (const col of ch.columns) columns[col.name] = Array.from(col.data.subarray(0, ch.count));
+        out.push({ name: ch.def.name, phases: Array.from(ch.phases.subarray(0, ch.count)), columns });
+      }
+      return out;
+    },
+    load(channels): void {
+      for (const ch of ordered) ch.count = 0;
+      for (const saved of channels) {
+        const ch = byName.get(saved.name);
+        if (ch === undefined) throw new RangeError(`Cannot restore unknown event channel "${saved.name}"`);
+        const n = saved.phases.length;
+        while (ch.cap < n) growChannel(ch);
+        for (let i = 0; i < n; i += 1) ch.phases[i] = saved.phases[i] ?? 0;
+        for (const col of ch.columns) {
+          const vals = saved.columns[col.name];
+          if (vals === undefined || vals.length !== n) throw new RangeError(`Corrupt event column "${col.name}" on "${saved.name}"`);
+          for (let i = 0; i < n; i += 1) col.data[i] = vals[i] ?? 0;
+        }
+        ch.count = n;
+      }
     },
     hashState(h, scratch): number {
       const acc = { h: fnvMixU32(h, ordered.length) };

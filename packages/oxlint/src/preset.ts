@@ -77,8 +77,8 @@ export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}
               paths: ["three", "pixi.js", "vite", "fs", "path", "os", "crypto"],
               patterns: [
                 "node:*", "three/*", "pixi.js/*",
-                "../sim/*", "../client/*", "../client-2d/*", "../cli/*",
-                "kairos/sim/*", "kairos/client/*", "kairos/client-2d/*", "kairos/cli/*",
+                "../sim/*", "../net/*", "../client/*", "../client-2d/*", "../cli/*",
+                "kairos/sim/*", "kairos/net/*", "kairos/client/*", "kairos/client-2d/*", "kairos/cli/*",
               ],
             },
           ],
@@ -95,8 +95,8 @@ export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}
               paths: ["three", "pixi.js", "vite", "fs", "path", "os", "crypto"],
               patterns: [
                 "node:*", "three/*", "pixi.js/*",
-                "../client/*", "../client-2d/*", "../cli/*",
-                "kairos/client/*", "kairos/client-2d/*", "kairos/cli/*",
+                "../net/*", "../client/*", "../client-2d/*", "../cli/*",
+                "kairos/net/*", "kairos/client/*", "kairos/client-2d/*", "kairos/cli/*",
               ],
             },
           ],

@@ -65,6 +65,8 @@ export interface SpatialIndex {
     tags?: RefTagSet,
   ): ContactView;
   filterView(source: ContactView, accept: (target: EntityId, index: number) => boolean): ContactView;
+  save(): ReadonlyArray<readonly [entity: number, mask: number]>;
+  load(entries: ReadonlyArray<readonly [entity: number, mask: number]>): void;
   hashState(h: number): number;
 }
 
@@ -328,7 +330,7 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
     },
     setPhase(entity, mask): void {
       requireSlot(source, entity);
-      st.phases.set(entity, mask);
+      st.phases.set(entity, mask >>> 0);
     },
     phaseOf: (entity) => st.phases.get(entity) ?? PHASE_ALL,
     remove(entity): void {
@@ -343,7 +345,7 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
       const arena = source.stepping ? st.arena : makeContactArena(0);
       return new GuardedContactView(st, arena, arena.top, 0);
     },
-    queryEntityContacts(originEntity, shape, phaseMask, filter, tags): ContactView {
+    queryEntityContacts(originEntity, shape, mask, filter, tags): ContactView {
       if (!isValidVolumeShape(shape)) throw new RangeError(`Invalid VolumeShape: "${shape.shape}"`);
       requireTagsFor(filter, tags);
       const slot = requireTransformSlot(source, originEntity);
@@ -353,7 +355,7 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
       st.ctx.oy = tx.y[slot] ?? 0;
       st.ctx.oz = tx.z[slot] ?? 0;
       fillVolumeContext(st.ctx, shape, yaw);
-      return scanContacts(st, shape, phaseMask, filter, tags);
+      return scanContacts(st, shape, mask, filter, tags);
     },
     filterView(src, accept): ContactView {
       const n = src.count;
@@ -381,6 +383,17 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
         arena.top = k + 1;
       }
       return new GuardedContactView(st, arena, start, arena.top - start);
+    },
+    save(): ReadonlyArray<readonly [number, number]> {
+      const out: Array<readonly [number, number]> = [];
+      for (const [ent, mask] of st.phases) out.push([ent, mask >>> 0]);
+      return out;
+    },
+    load(entries): void {
+      st.phases.clear();
+      for (const [ent, mask] of entries) st.phases.set(ent, mask >>> 0);
+      st.arena.top = 0;
+      st.epoch = (st.epoch + 1) >>> 0;
     },
     hashState: (h) => hashSpatialEntries(st, h),
   };

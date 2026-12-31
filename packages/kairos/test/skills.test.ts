@@ -20,6 +20,7 @@ const EXPECTED_SKILLS = [
   "kairos-anim",
   "kairos-vfx",
   "kairos-2d",
+  "kairos-net",
 ] as const;
 
 const PackageExportsSchema = Schema.Struct({
@@ -123,7 +124,7 @@ function parseFrontmatter(markdown: string): { readonly name?: string; readonly 
 
 describe("Official Kairos Skills anti-drift verification (exports + symbols + rules + tsrs + oxlint + runtime)", () => {
   test(
-    "all 8 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
+    "all 9 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
     async () => {
       const pkgJson = decodePackageExports(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
       const exportMap = pkgJson.exports;
@@ -264,6 +265,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `import { model as buildTurret } from "./src/client/kairos-anim-0.ts";`,
           `import { verifyVfxAndAudio } from "./src/client/kairos-vfx-0.ts";`,
           `import { verify2dHeadless } from "./src/client/kairos-2d-0.ts";`,
+          `import { verifyNetHeadless } from "./src/client/kairos-net-0.ts";`,
           `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
           `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
           ``,
@@ -279,6 +281,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `expect(buildTurret().animations.length).toBe(1);`,
           `verifyVfxAndAudio();`,
           `verify2dHeadless();`,
+          `verifyNetHeadless();`,
           `await verifySimulation();`,
           `await verifyClientHeadless();`,
         ].join("\n");

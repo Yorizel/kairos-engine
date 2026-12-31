@@ -3,6 +3,7 @@
 
 import { entityId, type ControllerId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixString, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
+import type { SavedHoldEntry } from "../protocol/state.ts";
 import type { ActionDef, ActionRuntime } from "./actions.ts";
 import type { SimClock } from "./clock.ts";
 import type { CueQueue } from "./_cues.ts";
@@ -98,6 +99,8 @@ export interface HoldTracker {
   release(controller: ControllerId, action: string, tags: RefTagSet): void;
   releaseController(controller: ControllerId, tags: RefTagSet): void;
   releaseEntity(entity: EntityId, tags: RefTagSet): void;
+  save(): ReadonlyArray<SavedHoldEntry>;
+  load(entries: ReadonlyArray<SavedHoldEntry>): void;
   hashState(h: number, tags: RefTagSet): number;
 }
 
@@ -138,6 +141,15 @@ export function makeHoldTracker(): HoldTracker {
       for (const [k, item] of Array.from(active.entries())) {
         if (item.entity === entity) drop(k, item, tags);
       }
+    },
+    save(): ReadonlyArray<SavedHoldEntry> {
+      return Array.from(active.values()).map((item) => ({
+        controller: item.controller, key: item.key, entity: item.entity, bit: item.bit, gen: item.gen,
+      }));
+    },
+    load(entries): void {
+      active.clear();
+      for (const item of entries) active.set(holdKey(item.controller, item.key, item.bit), { ...item });
     },
     hashState(h, tags): number {
       const acc = { sum: 0, count: 0 };
