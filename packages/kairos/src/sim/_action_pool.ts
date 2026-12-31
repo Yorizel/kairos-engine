@@ -176,12 +176,36 @@ export function detachPoolAction(p: ActivePool, dedup: HitDedupPool, hooks: Wind
     const w = action.windows[i];
     if (w !== undefined) hooks.onExit(entity, action.id, w, i, tick);
   }
-  hooks.onActionEnd(entity, action, tick);
+  // Only revoke action-level leases if onExit did NOT re-entrantly start a replacement action!
+  if (!p.slotByEntity.has(entity)) {
+    hooks.onActionEnd(entity, action, tick);
+  }
 }
 
 function isSameGen(p: ActivePool, entity: EntityId, expectedGen: number): number | undefined {
   const slot = p.slotByEntity.get(entity);
   return slot !== undefined && p.genArr[slot] === expectedGen ? slot : undefined;
+}
+
+function maybeEnterWindow(
+  p: ActivePool,
+  dedup: HitDedupPool,
+  hooks: WindowHooks,
+  entity: EntityId,
+  expectedGen: number,
+  action: CompiledAction,
+  w: NonNullable<CompiledAction["windows"][number]>,
+  bit: number,
+  i: number,
+  local: number,
+  tick: SimTick,
+  slot: number,
+): number | undefined {
+  if (local < w.fromTick || ((p.enteredMaskArr[slot] ?? 0) & bit) !== 0) return slot;
+  p.enteredMaskArr[slot] = ((p.enteredMaskArr[slot] ?? 0) | bit) >>> 0;
+  dedup.clearWindow(entity, i);
+  hooks.onEnter(entity, action.id, w, i, tick);
+  return isSameGen(p, entity, expectedGen);
 }
 
 function stepSingleWindow(
@@ -201,16 +225,20 @@ function stepSingleWindow(
   let slot = isSameGen(p, entity, expectedGen);
   if (slot === undefined) return false;
 
-  if (local >= w.fromTick && ((p.enteredMaskArr[slot] ?? 0) & bit) === 0) {
-    p.enteredMaskArr[slot] = ((p.enteredMaskArr[slot] ?? 0) | bit) >>> 0;
-    dedup.clearWindow(entity, i);
-    hooks.onEnter(entity, action.id, w, i, tick);
+  slot = maybeEnterWindow(p, dedup, hooks, entity, expectedGen, action, w, bit, i, local, tick, slot);
+  if (slot === undefined) return false;
+
+  const isOpen = ((p.enteredMaskArr[slot] ?? 0) & bit) !== 0 && ((p.exitedMaskArr[slot] ?? 0) & bit) === 0;
+  if (!isOpen) return true;
+
+  // For zero-length windows (fromTick === toTick), stay open during tick === toTick so systems can record hits & see grantTags, exiting at local > toTick!
+  const exitThreshold = w.fromTick === w.toTick ? w.toTick + 1 : w.toTick;
+  if (local < exitThreshold) {
+    hooks.onActive(entity, action.id, w, i, tick);
     slot = isSameGen(p, entity, expectedGen);
     if (slot === undefined) return false;
   }
-  const entered = ((p.enteredMaskArr[slot] ?? 0) & bit) !== 0;
-  const exited = ((p.exitedMaskArr[slot] ?? 0) & bit) !== 0;
-  if (local >= w.toTick && entered && !exited) {
+  if (local >= exitThreshold) {
     p.exitedMaskArr[slot] = ((p.exitedMaskArr[slot] ?? 0) | bit) >>> 0;
     dedup.clearWindow(entity, i);
     hooks.onExit(entity, action.id, w, i, tick);

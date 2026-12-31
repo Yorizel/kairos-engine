@@ -2,6 +2,7 @@
 // Right-handed Y-up convention across ALL shapes: local +Z rotates to (sin(yaw), 0, cos(yaw)).
 
 import type { EntityId, SocketId } from "./ids.ts";
+import { detCos, detHypot2, detHypot3, detSin } from "./math.ts";
 
 export interface Vec3 {
   readonly x: number;
@@ -118,15 +119,15 @@ export function volumeBoundingRadius(volume: VolumeShape): number {
     case "capsule":
       return volume.halfHeight + volume.radius;
     case "obb":
-      return Math.hypot(volume.halfX, volume.halfY, volume.halfZ);
+      return detHypot3(volume.halfX, volume.halfY, volume.halfZ);
     case "cylinder":
-      return Math.hypot(volume.radius, volume.halfHeight);
+      return detHypot2(volume.radius, volume.halfHeight);
     case "annulus":
-      return Math.hypot(volume.outerRadius, volume.halfHeight);
+      return detHypot2(volume.outerRadius, volume.halfHeight);
     case "cone":
-      return Math.hypot(volume.radius, volume.halfHeight);
+      return detHypot2(volume.radius, volume.halfHeight);
     case "corridor":
-      return Math.hypot(volume.length, volume.halfWidth, volume.halfHeight);
+      return detHypot3(volume.length, volume.halfWidth, volume.halfHeight);
   }
 }
 
@@ -140,11 +141,11 @@ export interface VolumeTrig {
 
 export function prepareVolumeTrig(shape: VolumeShape, yaw: number): VolumeTrig {
   return {
-    cosYaw: Math.cos(yaw),
-    sinYaw: Math.sin(yaw),
-    cosHalfAngle: shape.shape === "cone" ? Math.cos(shape.halfAngleRad) : 0,
-    sinPitch: shape.shape === "capsule" ? Math.sin(shape.pitch) : 0,
-    cosPitch: shape.shape === "capsule" ? Math.cos(shape.pitch) : 1,
+    cosYaw: detCos(yaw),
+    sinYaw: detSin(yaw),
+    cosHalfAngle: shape.shape === "cone" ? detCos(shape.halfAngleRad) : 0,
+    sinPitch: shape.shape === "capsule" ? detSin(shape.pitch) : 0,
+    cosPitch: shape.shape === "capsule" ? detCos(shape.pitch) : 1,
   };
 }
 

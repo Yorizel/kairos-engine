@@ -1,6 +1,7 @@
 // Internal spatial body storage and canonical hashing helpers (not exported publicly).
 
 import { entityId, type EntityId } from "../protocol/ids.ts";
+import { detCos, detSin } from "../protocol/math.ts";
 import { PHASE_ALL_64, type PhaseMask } from "../protocol/phase.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import { growF64, growI32, growU32 } from "./_storage.ts";
@@ -101,8 +102,8 @@ export function resolveSpatialWorld(s: SpatialStorage, slot: number, out: Float6
     const k = s.chainSlots[i] ?? 0;
     const lx = localCoordX(s, k);
     const lz = localCoordZ(s, k);
-    const c = Math.cos(wyaw);
-    const sn = Math.sin(wyaw);
+    const c = detCos(wyaw);
+    const sn = detSin(wyaw);
     wx += lx * c + lz * sn;
     wy += s.yArr[k] ?? 0;
     wz += -lx * sn + lz * c;

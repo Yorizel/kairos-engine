@@ -10,7 +10,8 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 - **Hardware local:** GPU **AMD** (nunca assuma NVIDIA/CUDA).
 - **Isolamento:** nunca toque arquivos fora de `/home/yorizel/Documents/kairos-engine`.
 
-## Checklist-Guilhotina (Aplicar em Todo Código e Toda Revisão Adversarial Neon ↔ Neon)
+## Checklist-Guilhotina (Aplicar em Todo Código e Toda Revisão Adversarial Neon ↔ Claude Opus 5.6)
+- **Swarm padrão obrigatório:** Implementação com **Gemini 4 Neon** (`opencode` / `google-vertex/gemini-4-neon`, `variant: "high"`) ↔ Revisão Adversarial e Auditoria Zero-Base **sempre** com **Claude Opus 5.6** (`claudeAgent` / `claude-opus-5-6`, `effort: "high"`).
 1. **Imports diretos:** importa `effect/*`, `three/webgpu` e `@alchemy.run/domain` diretamente — **ZERO `adapters/`**, fachadas, wrappers ou `createX` redundante.
 2. **Estilo declarativo puro, zero indireção & zero retrocompatibilidade:** prefira dados/specs declarativos a funções helper que só adicionam indireção; nenhuma função que só embrulha `Effect.gen` de 1 linha, passthrough de 1 linha ou `Effect.fn` em volta de `sync`. Ao melhorar uma API, **apague a forma antiga na hora** — zero alias, zero shim, zero `@deprecated`.
 3. **Sem guards manuais:** zero `isRecord`/`isString` escritos na mão — use `Schema` na borda e `Predicate.*` do `effect/Predicate` no resto.

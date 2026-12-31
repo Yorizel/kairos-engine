@@ -1,6 +1,7 @@
 // kairos/sim/spatial — Flat SoA SpatialFrame: 512 m sectors (0-alloc inline), right-handed hierarchy, PhaseMask contacts with internal scratch.
 
 import { entityId, type EntityId, type SocketId } from "../protocol/ids.ts";
+import { detCos, detHypot3, detSin } from "../protocol/math.ts";
 import { PHASE_ALL_64, phaseMaskIntersects, type PhaseMask } from "../protocol/phase.ts";
 import {
   isValidVolume,
@@ -146,7 +147,7 @@ function pushContact(c: ContactScratch, rawTarget: number, px: number, py: numbe
   const dx = px - ox;
   const dy = py - oy;
   const dz = pz - oz;
-  const dist = Math.hypot(dx, dy, dz);
+  const dist = detHypot3(dx, dy, dz);
   const k = c.count;
   c.targets[k] = rawTarget;
   c.px[k] = Object.is(px, -0) ? 0 : px;
@@ -188,8 +189,8 @@ function resolveSocket(s: SpatialStorage, entity: EntityId, socket: SocketId, ou
   const worldYaw = resolveSpatialWorld(s, slot, out);
   const offset = s.socketsArr[slot]?.get(socket);
   if (offset === undefined) throw new RangeError(`Unknown SocketId "${socket}" on entity ${String(entity)}`);
-  const c = Math.cos(worldYaw);
-  const sn = Math.sin(worldYaw);
+  const c = detCos(worldYaw);
+  const sn = detSin(worldYaw);
   out[0] = (out[0] ?? 0) + offset.x * c + offset.z * sn;
   out[1] = (out[1] ?? 0) + offset.y;
   out[2] = (out[2] ?? 0) - offset.x * sn + offset.z * c;

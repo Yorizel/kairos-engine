@@ -17,6 +17,7 @@ import {
   stateHash,
 } from "kairos/protocol/ids";
 import { compareIntentEnvelope, type IntentEnvelope } from "kairos/protocol/intent";
+import { detCos, detHypot2, detHypot3, detSin } from "kairos/protocol/math";
 import {
   MAX_PHASE_BIT,
   PHASE_ALL_64,
@@ -252,5 +253,32 @@ describe("kairos/protocol/snapshot", () => {
     expect(hKeyA).not.toBe(hKeyB);
 
     expect(() => hashSnapshotViews(simTick(1), -1, entView, { posX: xView })).toThrow(RangeError);
+  });
+});
+
+describe("kairos/protocol/math (cross-engine Bun JSC === Node V8 determinism)", () => {
+  test("produces bit-identical trig and hypot outputs in Bun and Node", () => {
+    const angles = [-7.3, -Math.PI, -Math.PI / 4, 0, 0.123456789, 1.23456789, Math.PI, 12.345];
+    const bunValues = [
+      ...angles.map((a) => detSin(a)),
+      ...angles.map((a) => detCos(a)),
+      detHypot2(3.5, 2.25),
+      detHypot3(1e100, 2e100, 3e100),
+    ];
+    for (const a of angles) {
+      expect(Math.abs(detSin(a) - Math.sin(a))).toBeLessThan(1e-12);
+      expect(Math.abs(detCos(a) - Math.cos(a))).toBeLessThan(1e-12);
+    }
+
+    const script = [
+      `import { detSin, detCos, detHypot2, detHypot3 } from "${import.meta.dir}/../src/protocol/math.ts";`,
+      `const angles = ${JSON.stringify(angles)};`,
+      "const out = [...angles.map(detSin), ...angles.map(detCos), detHypot2(3.5, 2.25), detHypot3(1e100, 2e100, 3e100)];",
+      "console.log(JSON.stringify(out));",
+    ].join("\n");
+    const proc = Bun.spawnSync(["node", "--input-type=module", "-e", script], { stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode).toBe(0);
+    const nodeValues: unknown = JSON.parse(new TextDecoder().decode(proc.stdout));
+    expect(nodeValues).toEqual(bunValues);
   });
 });

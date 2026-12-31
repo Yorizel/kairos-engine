@@ -123,6 +123,23 @@ describe("kairos/sim/clock", () => {
     expect(clock.wakes.drainDue(simTick(2), out)).toBe(2);
     expect(out[0]).toBe(5);
     expect(out[1]).toBe(highId);
+
+    // Full-period Mulberry32: 100,000 steps NEVER return to initial state (kills 8,398-step cycle bug!)
+    const rng = clock.stream("period_check");
+    const initialState = rng.state();
+    for (let i = 0; i < 100_000; i += 1) {
+      rng.nextU32();
+      expect(rng.state()).not.toBe(initialState);
+    }
+
+    // WakeHeap grows dynamically past initial capacity (e.g. 16 -> 500)
+    const smallClock = makeSimClock({ fixedDt: 1 / 60, seed: 1, wakeCapacity: 16 });
+    for (let i = 1; i <= 500; i += 1) smallClock.wakes.schedule(i, simTick(i));
+    expect(smallClock.wakes.size).toBe(500);
+    const bigOut = new Uint32Array(500);
+    expect(smallClock.wakes.drainDue(simTick(500), bigOut)).toBe(500);
+    expect(bigOut[0]).toBe(1);
+    expect(bigOut[499]).toBe(500);
   });
 });
 
@@ -345,10 +362,30 @@ describe("kairos/sim/actions (I02 phased ActionPatch + per-window dedup #12 + gr
     expect(world.tags.has(actor, "acting")).toBe(true);
     expect(world.cooldownRemaining(actor, "sweep")).toBe(7);
 
-    // Before window `arc` opens (fromTick=1), hit recording at tick 0 would be rejected; at tick 1 window is open!
-    world.step(); // tick 1: enters `arc` window
+    world.step(); // tick 1: enters `arc` window (emits both "enter" and "active")
+    expect(world.windowEvents.count).toBe(2);
+    expect(world.windowEvents.phaseAt(0)).toBe("enter");
+    expect(world.windowEvents.phaseAt(1)).toBe("active");
     expect(world.actions.recordWindowHit(actor, 0, target)).toBe(true);
     expect(world.actions.recordWindowHit(actor, 0, target)).toBe(false);
+
+    world.step(); // tick 2: still inside [1, 5) -> emits "active" without re-entering!
+    expect(world.windowEvents.count).toBe(1);
+    expect(world.windowEvents.phaseAt(0)).toBe("active");
+
+    // Zero-length window (fromTick === toTick) stays open during tick === toTick so recordWindowHit succeeds!
+    const wZero = makeWorld({
+      actions: [defineAction({ id: "snap", duration: 3, windows: [{ key: "instant", fromTick: 1, toTick: 1 }] })],
+    });
+    const zActor = wZero.spawn();
+    const zTarget = wZero.spawn();
+    wZero.actions.start(zActor, "snap", simTick(0));
+    wZero.step(); // tick 0
+    wZero.step(); // tick 1 === fromTick === toTick
+    expect(wZero.actions.recordWindowHit(zActor, 0, zTarget)).toBe(true);
+    expect(wZero.actions.recordWindowHit(zActor, 0, zTarget)).toBe(false);
+    wZero.step(); // tick 2: window exited -> hits rejected
+    expect(wZero.actions.recordWindowHit(zActor, 0, zTarget)).toBe(false);
 
     // Per-entity setLoadout swaps compiled actions in O(1) and updates StateHash!
     const hBefore = world.snapshot().stateHash;
@@ -376,6 +413,7 @@ describe("kairos/sim/actions (I02 phased ActionPatch + per-window dedup #12 + gr
       {
         onActionStart(): void {},
         onActionEnd(): void {},
+        onActive(): void {},
         onEnter(ent, _aid, _win, _idx, tick): void {
           enteredIds.push(ent);
           if (ent === entityId(1)) {

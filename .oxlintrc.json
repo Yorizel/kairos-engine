@@ -41,14 +41,24 @@
     "unicorn/prefer-code-point": "off",
     "unicorn/prefer-math-trunc": "off",
     "unicorn/prefer-number-properties": "off",
-    "oxc/no-accumulating-spread": "error",
-    "kairos/no-nondeterministic-sim": "error",
-    "kairos/no-module-state-in-sim": "error",
-    "kairos/no-nonfinite-in-sim": "error",
-    "kairos/no-effect-in-hot-loop": "error",
-    "kairos/no-domain-jargon": "error"
+    "oxc/no-accumulating-spread": "error"
   },
   "overrides": [
+    {
+      "files": ["**/src/sim/**/*.ts"],
+      "rules": {
+        "kairos/no-nondeterministic-sim": "error",
+        "kairos/no-module-state-in-sim": "error",
+        "kairos/no-nonfinite-in-sim": "error",
+        "kairos/no-effect-in-hot-loop": "error"
+      }
+    },
+    {
+      "files": ["**/packages/kairos/src/**/*.ts"],
+      "rules": {
+        "kairos/no-domain-jargon": "error"
+      }
+    },
     {
       "files": ["**/*.test.ts"],
       "rules": {

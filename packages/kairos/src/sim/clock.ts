@@ -1,7 +1,8 @@
-// kairos/sim/clock — SimClock (immutable fixedDt + seed), deterministic RngStream, zero-alloc u32 WakeHeap.
+// kairos/sim/clock — SimClock (immutable fixedDt + seed), full-period Mulberry32 RngStream, auto-growing u32 WakeHeap.
 
 import { isSimTick, nextTick, simTick, type SimTick } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53 } from "../protocol/snapshot.ts";
+import { growF64, growU32 } from "./_storage.ts";
 
 export interface RngStream {
   readonly name: string;
@@ -40,44 +41,39 @@ function mixSeed(seed: number, name: string): number {
   return h === 0 ? 0x9e3779b9 : h;
 }
 
-function mulberry32(state: number): number {
-  let t = (state + 0x6d2b79f5) >>> 0;
-  t = Math.imul(t ^ (t >>> 15), t | 1);
+// True full-period (2^32) Mulberry32: state advances by Weyl constant 0x6d2b79f5; output mixes local copy!
+function mixMulberry32(counter: number): number {
+  let t = Math.imul(counter ^ (counter >>> 15), counter | 1);
   t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
   return (t ^ (t >>> 14)) >>> 0;
 }
 
 export function makeRngStream(name: string, seed: number): RngStream {
-  if (name.trim().length === 0) {
-    throw new RangeError(`Invalid RngStream name: "${name}"`);
-  }
-  if (!Number.isInteger(seed)) {
-    throw new RangeError(`Invalid RngStream seed: ${String(seed)}`);
-  }
+  if (name.trim().length === 0) throw new RangeError(`Invalid RngStream name: "${name}"`);
+  if (!Number.isInteger(seed)) throw new RangeError(`Invalid RngStream seed: ${String(seed)}`);
   let state = mixSeed(seed >>> 0, name);
   return {
     name,
     seed: seed >>> 0,
     nextU32(): number {
-      state = mulberry32(state);
-      return state;
+      state = (state + 0x6d2b79f5) >>> 0;
+      return mixMulberry32(state);
     },
     nextFloat(): number {
-      state = mulberry32(state);
-      return (state >>> 8) / 0x1_000000;
+      state = (state + 0x6d2b79f5) >>> 0;
+      return (mixMulberry32(state) >>> 8) / 0x1_000000;
     },
-    state(): number {
-      return state >>> 0;
-    },
+    state: () => state >>> 0,
   };
 }
 
-export function makeWakeHeap(capacity: number): WakeHeap {
-  if (!Number.isInteger(capacity) || capacity <= 0) {
-    throw new RangeError(`Invalid WakeHeap capacity: ${String(capacity)}`);
+export function makeWakeHeap(initialCapacity: number): WakeHeap {
+  if (!Number.isInteger(initialCapacity) || initialCapacity <= 0) {
+    throw new RangeError(`Invalid WakeHeap capacity: ${String(initialCapacity)}`);
   }
-  const ids = new Uint32Array(capacity);
-  const ticks = new Float64Array(capacity);
+  let cap = initialCapacity;
+  let ids: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+  let ticks: Float64Array<ArrayBuffer> = new Float64Array(cap);
   let size = 0;
 
   function swap(i: number, j: number): void {
@@ -124,14 +120,12 @@ export function makeWakeHeap(capacity: number): WakeHeap {
       return size;
     },
     schedule(id: number, tick: SimTick): void {
-      if (!Number.isInteger(id) || id < 0 || id > MAX_U32) {
-        throw new RangeError(`Invalid wake id: ${String(id)}`);
-      }
-      if (!isSimTick(tick)) {
-        throw new RangeError(`Invalid wake tick: ${String(tick)}`);
-      }
-      if (size >= capacity) {
-        throw new RangeError(`WakeHeap capacity exceeded: ${String(capacity)}`);
+      if (!Number.isInteger(id) || id < 0 || id > MAX_U32) throw new RangeError(`Invalid wake id: ${String(id)}`);
+      if (!isSimTick(tick)) throw new RangeError(`Invalid wake tick: ${String(tick)}`);
+      if (size >= cap) {
+        cap *= 2;
+        ids = growU32(ids, cap);
+        ticks = growF64(ticks, cap);
       }
       ids[size] = id;
       ticks[size] = tick;
@@ -141,9 +135,7 @@ export function makeWakeHeap(capacity: number): WakeHeap {
     drainDue(now: SimTick, outIds: Uint32Array): number {
       let written = 0;
       while (size > 0 && (ticks[0] ?? 0) <= now) {
-        if (written >= outIds.length) {
-          throw new RangeError(`WakeHeap drain buffer too small: ${String(outIds.length)}`);
-        }
+        if (written >= outIds.length) throw new RangeError(`WakeHeap drain buffer too small: ${String(outIds.length)}`);
         outIds[written] = ids[0] ?? 0;
         written += 1;
         size -= 1;
@@ -163,8 +155,7 @@ export function makeWakeHeap(capacity: number): WakeHeap {
       order.sort((a, b) => {
         const ta = ticks[a] ?? 0;
         const tb = ticks[b] ?? 0;
-        if (ta !== tb) return ta - tb;
-        return (ids[a] ?? 0) - (ids[b] ?? 0);
+        return ta === tb ? (ids[a] ?? 0) - (ids[b] ?? 0) : ta - tb;
       });
       for (const idx of order) {
         acc = fnvMixU32(acc, ids[idx] ?? 0);
@@ -185,9 +176,7 @@ export function makeSimClock(options: SimClockOptions): SimClock {
   if (!Number.isFinite(options.fixedDt) || options.fixedDt <= 0) {
     throw new RangeError(`Invalid fixedDt: ${String(options.fixedDt)}`);
   }
-  if (!Number.isInteger(options.seed)) {
-    throw new RangeError(`Invalid SimClock seed: ${String(options.seed)}`);
-  }
+  if (!Number.isInteger(options.seed)) throw new RangeError(`Invalid SimClock seed: ${String(options.seed)}`);
   const normalizedSeed = options.seed >>> 0;
   const streams = new Map<string, RngStream>();
   const wakes = makeWakeHeap(options.wakeCapacity ?? 256);
@@ -201,9 +190,7 @@ export function makeSimClock(options: SimClockOptions): SimClock {
       return scale;
     },
     set timeScale(value: number) {
-      if (!Number.isFinite(value) || value <= 0) {
-        throw new RangeError(`Invalid timeScale: ${String(value)}`);
-      }
+      if (!Number.isFinite(value) || value <= 0) throw new RangeError(`Invalid timeScale: ${String(value)}`);
       scale = value;
     },
     get effectiveDt(): number {

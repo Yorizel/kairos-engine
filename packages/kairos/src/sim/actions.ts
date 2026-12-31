@@ -96,6 +96,7 @@ export interface WindowHooks {
   onActionStart(entity: EntityId, action: CompiledAction, tick: SimTick): void;
   onActionEnd(entity: EntityId, action: CompiledAction, tick: SimTick): void;
   onEnter(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
+  onActive(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
   onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
 }
 

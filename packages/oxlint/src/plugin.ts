@@ -1,5 +1,5 @@
-// @kairos/oxlint — 5 lean ESTree rules for Kairos Engine.
-// Zero TypeChecker dependency. Rust built-ins enforce zero `as`, `!`, `any`, and `import/no-cycle`.
+// @kairos/oxlint — 5 lean, path-agnostic ESTree rules for Kairos Engine & consumer games.
+// Scope each rule per repo via `.oxlintrc.json` `overrides[].files` (zero hardcoded paths inside plugin!).
 
 interface AstNode {
   readonly type: string;
@@ -33,12 +33,7 @@ interface LintRule {
   create(context: RuleContext): RuleVisitor;
 }
 
-const SIM_PATH_RE = /(^|\/)src\/sim\//u;
-const ENGINE_CORE_PATH_RE = /(^|\/)packages\/kairos\/src\/(sim|protocol)\//u;
 const GLOBAL_ROOTS = new Set<string>(["globalThis", "self", "window"]);
-
-const isSimSource = (f: string): boolean => SIM_PATH_RE.test(f.replaceAll("\\", "/"));
-const isEngineCore = (f: string): boolean => ENGINE_CORE_PATH_RE.test(f.replaceAll("\\", "/"));
 
 function propName(node: AstNode | undefined, computed: boolean | undefined): string | undefined {
   if (!node) return undefined;
@@ -85,24 +80,23 @@ const NONDET_PROPS: Readonly<Record<string, ReadonlySet<string>>> = {
 };
 
 export const noNondeterministicSim: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow nondeterministic APIs inside sim/." } },
+  meta: { type: "problem", docs: { description: "Disallow nondeterministic APIs in simulation files." } },
   create(context): RuleVisitor {
-    if (!isSimSource(context.filename)) return {};
     return {
       MemberExpression(node): void {
         const path = memberPath(node);
         if (path !== undefined && NONDET_MEMBERS.has(path)) {
-          context.report({ node, message: `Nondeterministic API '${path}' is forbidden in sim/.` });
+          context.report({ node, message: `Nondeterministic API '${path}' is forbidden in simulation code.` });
         }
       },
       NewExpression(node): void {
         if (unwrapGlobal(node.callee) === "Date") {
-          context.report({ node, message: "Nondeterministic 'new Date()' is forbidden in sim/." });
+          context.report({ node, message: "Nondeterministic 'new Date()' is forbidden in simulation code." });
         }
       },
       CallExpression(node): void {
         if (unwrapGlobal(node.callee) === "Date") {
-          context.report({ node, message: "Nondeterministic 'Date()' is forbidden in sim/." });
+          context.report({ node, message: "Nondeterministic 'Date()' is forbidden in simulation code." });
         }
       },
       VariableDeclarator(node): void {
@@ -113,13 +107,13 @@ export const noNondeterministicSim: LintRule = {
         for (const prop of node.id.properties ?? []) {
           const name = propName(prop.key, prop.computed);
           if (name !== undefined && banned.has(name)) {
-            context.report({ node: prop, message: `Destructuring nondeterministic '${src}.${name}' is forbidden in sim/.` });
+            context.report({ node: prop, message: `Destructuring nondeterministic '${src}.${name}' is forbidden in simulation code.` });
           }
         }
       },
       ImportDeclaration(node): void {
         if (node.source?.type === "Literal" && (node.source.value === "node:crypto" || node.source.value === "crypto")) {
-          context.report({ node, message: "Importing crypto in sim/ is forbidden. Use RngStream." });
+          context.report({ node, message: "Importing crypto in simulation code is forbidden. Use RngStream." });
         }
       },
     };
@@ -160,15 +154,14 @@ function isPureNamespaceObject(node: AstNode): boolean {
 }
 
 export const noModuleStateInSim: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow mutable module-level state or containers in sim/." } },
+  meta: { type: "problem", docs: { description: "Disallow mutable module-level state or containers in simulation code." } },
   create(context): RuleVisitor {
-    if (!isSimSource(context.filename)) return {};
     return {
       VariableDeclaration(node): void {
         if (node.kind === "var" && !isInsideFn(node)) {
-          context.report({ node, message: "Module-scoped 'var' is forbidden in sim/. Store state in World." });
+          context.report({ node, message: "Module-scoped 'var' is forbidden in simulation code. Store state in World." });
         } else if (node.kind === "let" && isTopLevelDecl(node)) {
-          context.report({ node, message: "Mutable module-level 'let' is forbidden in sim/. Store state in World." });
+          context.report({ node, message: "Mutable module-level 'let' is forbidden in simulation code. Store state in World." });
         }
       },
       VariableDeclarator(node): void {
@@ -179,17 +172,17 @@ export const noModuleStateInSim: LintRule = {
         if (init.type === "NewExpression") {
           const ctor = unwrapGlobal(init.callee);
           if (ctor !== undefined && MUTABLE_CTORS.has(ctor)) {
-            context.report({ node, message: `Module-level mutable container 'new ${ctor}()' is forbidden in sim/.` });
+            context.report({ node, message: `Module-level mutable container 'new ${ctor}()' is forbidden in simulation code.` });
           }
         } else if (init.type === "ArrayExpression") {
-          context.report({ node, message: "Module-level mutable array literal is forbidden in sim/. Use lit() or store in World." });
+          context.report({ node, message: "Module-level mutable array literal is forbidden in simulation code. Use lit() or store in World." });
         } else if (init.type === "ObjectExpression" && !isPureNamespaceObject(init)) {
-          context.report({ node, message: "Module-level mutable object literal is forbidden in sim/. Store state in World." });
+          context.report({ node, message: "Module-level mutable object literal is forbidden in simulation code. Store state in World." });
         }
       },
       PropertyDefinition(node): void {
         if (node.static === true && node.readonly !== true) {
-          context.report({ node, message: "Mutable static class field is forbidden in sim/." });
+          context.report({ node, message: "Mutable static class field is forbidden in simulation code." });
         }
       },
     };
@@ -203,9 +196,8 @@ const NONFINITE_PROPS = new Set([
 ]);
 
 export const noNonfiniteInSim: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow NaN, Infinity, and overflow numeric literals in sim/." } },
+  meta: { type: "problem", docs: { description: "Disallow NaN, Infinity, and overflow numeric literals in simulation code." } },
   create(context): RuleVisitor {
-    if (!isSimSource(context.filename)) return {};
     return {
       Identifier(node): void {
         if (typeof node.name !== "string" || !NONFINITE_IDS.has(node.name)) return;
@@ -213,18 +205,18 @@ export const noNonfiniteInSim: LintRule = {
         if (p && p.computed !== true && ((p.type === "MemberExpression" && p.property === node) || (p.type === "Property" && p.key === node))) {
           return;
         }
-        context.report({ node, message: `Non-finite value '${node.name}' is forbidden in sim/.` });
+        context.report({ node, message: `Non-finite value '${node.name}' is forbidden in simulation code.` });
       },
       Literal(node): void {
         if (typeof node.value === "number" && !Number.isFinite(node.value)) {
-          context.report({ node, message: "Non-finite numeric literal is forbidden in sim/." });
+          context.report({ node, message: "Non-finite numeric literal is forbidden in simulation code." });
         }
       },
       MemberExpression(node): void {
         const obj = node.object?.type === "Identifier" ? node.object.name : unwrapGlobal(node.object);
         const prop = propName(node.property, node.computed);
         if (obj !== undefined && prop !== undefined && NONFINITE_PROPS.has(`${obj}.${prop}`)) {
-          context.report({ node, message: `Non-finite constant '${obj}.${prop}' is forbidden in sim/.` });
+          context.report({ node, message: `Non-finite constant '${obj}.${prop}' is forbidden in simulation code.` });
         }
       },
       VariableDeclarator(node): void {
@@ -234,7 +226,7 @@ export const noNonfiniteInSim: LintRule = {
         for (const prop of node.id.properties ?? []) {
           const name = propName(prop.key, prop.computed);
           if (name === "NaN" || name === "Infinity" || name === "POSITIVE_INFINITY" || name === "NEGATIVE_INFINITY") {
-            context.report({ node: prop, message: `Destructuring non-finite '${src}.${name}' is forbidden in sim/.` });
+            context.report({ node: prop, message: `Destructuring non-finite '${src}.${name}' is forbidden in simulation code.` });
           }
         }
       },
@@ -242,7 +234,7 @@ export const noNonfiniteInSim: LintRule = {
   },
 };
 
-const HOT_LOOP_NAMES = new Set(["tick", "step", "onFrame", "run"]);
+const HOT_LOOP_NAMES = new Set(["tick", "step", "onFrame", "run", "advance"]);
 
 function fnNameFromParent(p: AstNode): string | undefined {
   if (p.type === "MethodDefinition" || p.type === "Property" || p.type === "PropertyDefinition") {
@@ -264,9 +256,8 @@ function fnName(node: AstNode): string | undefined {
 }
 
 export const noEffectInHotLoop: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow Effect/Fiber/Schema.decode inside tick/step/onFrame/run." } },
+  meta: { type: "problem", docs: { description: "Disallow Effect/Fiber/Schema.decode inside tick/step/onFrame/run/advance." } },
   create(context): RuleVisitor {
-    if (!isSimSource(context.filename)) return {};
     let depth = 0;
     const enter = (node: AstNode): void => {
       const name = fnName(node);
@@ -287,7 +278,7 @@ export const noEffectInHotLoop: LintRule = {
         if (depth <= 0) return;
         const path = memberPath(node.callee);
         if (path !== undefined && (path.startsWith("Effect.") || path.startsWith("Fiber.") || path.startsWith("Schema.decode"))) {
-          context.report({ node, message: `'${path}' is forbidden inside hot loop functions (tick/step/onFrame/run).` });
+          context.report({ node, message: `'${path}' is forbidden inside hot loop functions (tick/step/onFrame/run/advance).` });
         }
       },
     };
@@ -314,9 +305,8 @@ function findJargon(raw: string): string | undefined {
 }
 
 export const noDomainJargon: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow game-genre jargon inside kairos engine core (protocol/sim)." } },
+  meta: { type: "problem", docs: { description: "Disallow game-genre jargon inside genre-agnostic engine core." } },
   create(context): RuleVisitor {
-    if (!isEngineCore(context.filename)) return {};
     return {
       Identifier(node): void {
         if (typeof node.name !== "string") return;

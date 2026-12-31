@@ -136,6 +136,13 @@ describe("@kairos/oxlint", () => {
     expect(bad.exitCode).not.toBe(0);
     expect(bad.output).toContain("no-domain-jargon");
 
+    const badClient = lintSnippet(
+      "packages/kairos/src/client/bad.ts",
+      "export const bossHp = 100;\n",
+    );
+    expect(badClient.exitCode).not.toBe(0);
+    expect(badClient.output).toContain("no-domain-jargon");
+
     const gameCode = lintSnippet(
       "games/pathless-heaven/src/sim/fighter.ts",
       'export const maxHp = 100;\nexport const bossPhase = "phase_1";\n',

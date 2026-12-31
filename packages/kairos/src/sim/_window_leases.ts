@@ -4,7 +4,7 @@ import { entityId, type EntityId } from "../protocol/ids.ts";
 import { growI32, growU32 } from "./_storage.ts";
 import type { RefTagSet } from "./tags.ts";
 
-export type WindowEventPhase = "enter" | "exit";
+export type WindowEventPhase = "enter" | "active" | "exit";
 
 export interface WindowEventView {
   readonly count: number;

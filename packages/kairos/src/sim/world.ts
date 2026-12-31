@@ -199,6 +199,9 @@ function makeWorldHooks(
       grantScoped(entity, windowIndex, window.grantTags);
       winBuf.push(entity, actionId, window.key, windowIndex, "enter");
     },
+    onActive(entity, actionId, window: ActiveWindow, windowIndex): void {
+      winBuf.push(entity, actionId, window.key, windowIndex, "active");
+    },
     onExit(entity, actionId, window: ActiveWindow, windowIndex): void {
       leasePool.revokeScope(entity, windowIndex, tags);
       winBuf.push(entity, actionId, window.key, windowIndex, "exit");
