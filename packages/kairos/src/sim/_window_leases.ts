@@ -246,6 +246,13 @@ export function makeTagLeasePool(initialCap = 64): TagLeasePool {
 export interface TimedTagPool {
   schedule(entity: EntityId, tagBit: number, gen: number, expireTick: number, onExpire?: () => void): number;
   cancel(timerId: number): void;
+  ticksLeft(
+    entity: EntityId,
+    tagBit: number,
+    nowTick: SimTick,
+    tags: RefTagSet,
+    implies?: (bit: number, targetBit: number) => boolean,
+  ): number;
   expireDue(tick: SimTick, tags: RefTagSet): void;
   clearEntity(entity: EntityId): void;
   hashState(h: number, tags: RefTagSet): number;
@@ -308,6 +315,17 @@ export function makeTimedTagPool(initialCap = 64): TimedTagPool {
           swapRemove(i);
           return;
         }
+      }
+    },
+    ticksLeft(entity, tagBit, nowTick, tags, implies): number {
+      for (let i = 0, best = 0; ; i += 1) {
+        if (i === st.count) return best;
+        if (st.entities[i] !== entity) continue;
+        const bit = st.tagBits[i] ?? 0;
+        if (implies === undefined ? bit !== tagBit : !implies(bit, tagBit)) continue;
+        if (!tags.isGenerationCurrent(entity, bit, st.gens[i] ?? 0)) continue;
+        const left = Math.max(0, (st.expireTicks[i] ?? 0) - nowTick);
+        if (left > best) best = left;
       }
     },
     expireDue(tick, tags): void {

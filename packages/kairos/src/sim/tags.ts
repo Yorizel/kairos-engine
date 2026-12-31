@@ -41,6 +41,8 @@ export interface RefTagSet {
   isGenerationCurrent(entity: EntityId, bit: number, generation: number): boolean;
   count(entity: EntityId, tag: string): number;
   has(entity: EntityId, tag: string): boolean;
+  /** Longest live timed lease remaining for `tag` (including implied child tags); 0 if absent, permanent, or due on the next step. */
+  ticksLeft(entity: EntityId, tag: string): number;
   matches(entity: EntityId, query: TagQuery): boolean;
   applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>, onCancelBit?: (targetBit: number) => void): void;
   remove(entity: EntityId): void;
@@ -183,7 +185,11 @@ function applyRulesToEntity(
   }
 }
 
-export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => boolean): RefTagSet {
+export function makeRefTagSet(
+  graph: TagGraph,
+  isAlive?: (entity: EntityId) => boolean,
+  getTicksLeft?: (entity: EntityId, bit: number) => number,
+): RefTagSet {
   const entities = new Map<number, EntityTags>();
   const tagCount = graph.tags.length;
   const wordCount = graph.wordCount;
@@ -241,6 +247,10 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
     },
     count: (entity, tag) => entities.get(entity)?.counts[graph.bitOf(tag)] ?? 0,
     has: (entity, tag) => hasBit(entities.get(entity), graph.bitOf(tag)),
+    ticksLeft: (entity, tag) => {
+      const bit = graph.bitOf(tag);
+      return getTicksLeft === undefined ? 0 : getTicksLeft(entity, bit);
+    },
     matches: (entity, query) => matchesQuery(graph, entities.get(entity), query),
     applyRules(entity, rules, onCancelBit): void {
       if (rules.length === 0) return;

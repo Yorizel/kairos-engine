@@ -513,6 +513,7 @@ function makeSharedSystemFacades(w: WorldInternals): SharedSystemFacades {
     },
     tags: {
       has: (entity, tag) => w.tags.has(entity, tag),
+      ticksLeft: (entity, tag) => w.tags.ticksLeft(entity, tag),
       matches: (entity, query) => w.tags.matches(entity, query),
       count: (entity, tag) => w.tags.count(entity, tag),
     },
@@ -803,7 +804,9 @@ export function makeWorld(options: WorldOptions = {}): World {
   const clock = makeSimClock({ fixedDt: options.fixedDt ?? 1 / 60, seed: options.seed ?? 1 });
   const spatial = makeSpatialIndex(store);
   const tagGraph = compileTagGraph(cfg.tags, cfg.tagEdges);
-  const tags = makeRefTagSet(tagGraph, isAlive);
+  const timedTags = makeTimedTagPool(64);
+  const tagImplies = (b: number, t: number): boolean => tagGraph.implies(b, t);
+  const tags = makeRefTagSet(tagGraph, isAlive, (entity, bit) => timedTags.ticksLeft(entity, bit, clock.tick, tags, tagImplies));
   const stats = makeStatStore(compileStatGraph(cfg.stats, cfg.statEdges), cfg.stats, isAlive);
   for (const conv of cfg.conversions) stats.addConversion(conv);
 
@@ -818,7 +821,6 @@ export function makeWorld(options: WorldOptions = {}): World {
   };
   const actions = makeActionRuntime(cfg.actions, makeWorldHooks(getInternals), capacity, isAlive, () => clock.tick);
   const { systemsById, systems } = registerSystems(cfg.systems, new Set(store.columnsByKey.keys()));
-  const tagImplies = (b: number, t: number): boolean => tagGraph.implies(b, t);
 
   const internals: WorldInternals = {
     rules: cfg.rules, cueIndex: compileCueIndex(cfg.cues), prefabsById, refEnv, defaultBufferTicks,
@@ -831,7 +833,7 @@ export function makeWorld(options: WorldOptions = {}): World {
       },
     ), actions,
     systemsById, systems, runtimes: new Map<string, { readonly scope: AccessScope; readonly view: SystemView }>(),
-    winBuf: makeWindowEventBuffer(64), leasePool: makeTagLeasePool(64), timedTags: makeTimedTagPool(64),
+    winBuf: makeWindowEventBuffer(64), leasePool: makeTagLeasePool(64), timedTags,
     intentBuf: makeTickIntentBuffer(), cues: makeCueQueue(() => clock.tick, capacity),
     posBuf: new Float64Array(3), cuePoint: { x: 0, y: 0, z: 0 }, isAlive,
     runCommand: (cmd) => { executeCommand(getInternals(), cmd); },

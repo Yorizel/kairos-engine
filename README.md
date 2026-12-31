@@ -8,7 +8,7 @@ Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embuti
 - `packages/kairos` (`kairos`) — subpaths explícitos em `package.json` `exports`:
   - `kairos/protocol/*` — tipos de protocolo e matemática determinística (`0` deps runtime).
   - `kairos/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `plugin`) + `Room` (`Context.Service` + `Layer.sync`).
-  - `kairos/client/*` — primitivas WebGPU agnósticas (`renderer`, `camera`, `input`, `scene`, `fx-clock`).
+  - `kairos/client/*` — primitivas WebGPU agnósticas (`renderer`, `camera`, `input`, `scene`, `vfx`, `ui`, `fx-clock`).
   - `kairos/cli/*` — `kairos dev` e `kairos build --target web` (`kairos.config.ts`).
   - `kairos/testing/*` — `scenario`, `shuffle`, `invariant`.
 - `packages/oxlint` (`@kairos/oxlint`) — regras ESTree `kairos/*` escopadas via `overrides.files`.

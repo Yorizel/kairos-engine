@@ -55,6 +55,7 @@ export interface SystemClockView {
 
 export interface SystemTagsView {
   has(entity: EntityId, tag: string): boolean;
+  ticksLeft(entity: EntityId, tag: string): number;
   matches(entity: EntityId, query: TagQuery): boolean;
   count(entity: EntityId, tag: string): number;
 }
