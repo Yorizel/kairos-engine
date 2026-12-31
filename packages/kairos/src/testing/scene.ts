@@ -23,7 +23,16 @@ export type SceneAuditCode =
   | "blown_emissive"
   | "vfx_too_close"
   | "focus_offscreen"
-  | "focus_occluded";
+  | "focus_occluded"
+  | "budget_draws"
+  | "budget_lights"
+  | "budget_texture_size";
+
+export interface SceneBudgetOptions {
+  readonly maxDraws?: number;
+  readonly maxLights?: number;
+  readonly maxTextureSize?: number;
+}
 
 export interface SceneAuditIssue {
   readonly code: SceneAuditCode;
@@ -36,11 +45,19 @@ export interface SceneAuditOptions {
   readonly maxEmissive?: number;
   readonly minCameraDist?: number;
   readonly ignoreOccluders?: ReadonlyArray<Object3D>;
+  readonly budget?: SceneBudgetOptions;
+}
+
+export interface SceneAuditMetrics {
+  readonly drawCalls: number;
+  readonly pointLights: number;
+  readonly maxTextureDim: number;
 }
 
 export interface SceneAuditReport {
   readonly ok: boolean;
   readonly issues: ReadonlyArray<SceneAuditIssue>;
+  readonly metrics: SceneAuditMetrics;
 }
 
 const isMeshLike = (v: unknown): v is Mesh => Predicate.isObject(v) && v.isMesh === true && Predicate.isObject(v.geometry) && v.material !== undefined;
@@ -200,6 +217,20 @@ function checkFocusVisibility(ctx: FocusAuditCtx, issues: SceneAuditIssue[]): vo
   }
 }
 
+function maxTextureDimension(mat: Material): number {
+  const keys = ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap"];
+  const best = { dim: 0 };
+  for (const k of keys) {
+    if (!Predicate.isObject(mat) || !(k in mat)) continue;
+    const tex: unknown = Reflect.get(mat, k);
+    if (!Predicate.isObject(tex) || !Predicate.isObject(tex.image)) continue;
+    const w = typeof tex.image.width === "number" ? tex.image.width : 0;
+    const h = typeof tex.image.height === "number" ? tex.image.height : 0;
+    best.dim = Math.max(best.dim, w, h);
+  }
+  return best.dim;
+}
+
 export function auditScene(scene: Scene, camera: PerspectiveCamera, opts: SceneAuditOptions = {}): SceneAuditReport {
   const issues: SceneAuditIssue[] = [];
   const maxEmissive = opts.maxEmissive ?? 8.0;
@@ -210,11 +241,14 @@ export function auditScene(scene: Scene, camera: PerspectiveCamera, opts: SceneA
   camera.updateProjectionMatrix();
   const camWorldPos = camera.getWorldPosition(new Vector3());
 
-  const lightState = { active: scene.environment !== null };
+  const lightState = { active: scene.environment !== null, pointLights: 0 };
   scene.traverse((obj) => {
-    if (isLightLike(obj) && isVisibleInTree(obj) && obj.intensity > 0) lightState.active = true;
+    if (!isLightLike(obj) || !isVisibleInTree(obj)) return;
+    if (obj.intensity > 0) lightState.active = true;
+    if ("isPointLight" in obj && obj.isPointLight === true && obj.intensity > 0) lightState.pointLights += 1;
   });
 
+  const stats = { draws: 0, maxTex: 0 };
   scene.traverse((obj) => {
     if (!isVisibleInTree(obj)) return;
     const label = labelOf(obj);
@@ -223,17 +257,33 @@ export function auditScene(scene: Scene, camera: PerspectiveCamera, opts: SceneA
       return;
     }
     if (!isMeshLike(obj)) return;
+    const instCount = isInstancedLike(obj) ? obj.count : 1;
+    if (instCount > 0) stats.draws += 1;
     if (isEmptyGeometry(obj.geometry)) {
       issues.push({ code: "empty_geometry", object: label, message: "Mesh has empty or non-finite position geometry" });
     }
     const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-    for (const mat of mats) checkMaterialIssues(mat, label, lightState.active, maxEmissive, issues);
+    for (const mat of mats) {
+      checkMaterialIssues(mat, label, lightState.active, maxEmissive, issues);
+      const texDim = maxTextureDimension(mat);
+      if (texDim > stats.maxTex) stats.maxTex = texDim;
+      if (opts.budget?.maxTextureSize !== undefined && texDim > opts.budget.maxTextureSize) {
+        issues.push({ code: "budget_texture_size", object: label, message: `Texture ${String(texDim)}px exceeds budget ${String(opts.budget.maxTextureSize)}px` });
+      }
+    }
     if (isInstancedLike(obj)) checkInstancedMesh(obj, label, camWorldPos, minCameraDist, issues);
   });
+
+  if (opts.budget?.maxDraws !== undefined && stats.draws > opts.budget.maxDraws) {
+    issues.push({ code: "budget_draws", object: "Scene", message: `Visible draw calls (${String(stats.draws)}) exceed budget (${String(opts.budget.maxDraws)})` });
+  }
+  if (opts.budget?.maxLights !== undefined && lightState.pointLights > opts.budget.maxLights) {
+    issues.push({ code: "budget_lights", object: "Scene", message: `Active PointLights (${String(lightState.pointLights)}) exceed budget (${String(opts.budget.maxLights)})` });
+  }
 
   if (opts.focus !== undefined) {
     checkFocusVisibility({ scene, camera, camWorldPos, focus: opts.focus, ignoreOccluders: opts.ignoreOccluders ?? [] }, issues);
   }
 
-  return { ok: issues.length === 0, issues };
+  return { ok: issues.length === 0, issues, metrics: { drawCalls: stats.draws, pointLights: lightState.pointLights, maxTextureDim: stats.maxTex } };
 }

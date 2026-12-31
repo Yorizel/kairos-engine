@@ -11,7 +11,9 @@ All client modules live under `kairos/client/*` and import `three/webgpu` (`peer
 - `kairos/client/renderer`: `createKairosRenderer`, `createFixedLoop`
 - `kairos/client/light`: `makeLightRig`
 - `kairos/client/sound`: `makeSoundBank`, `renderSoundPcm`, `encodeWav`
-- `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `makeVolumeOverlay`
+- `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `makeVolumeOverlay`, `instanceStatic`
+- `kairos/client/model`: `buildModel`, `buildPartGeometries`, `buildSurfaceMaterial`
+- `kairos/client/anim`: `defineRig`, `defineClip`
 - `kairos/client/vfx`: `makeVfx`
 - `kairos/client/camera`: `makeCameraStack`, `syncThreeCamera`
 - `kairos/client/input`: `makeInputRouter`, `intersectHorizontalPlane`

@@ -1,198 +1,120 @@
-// kairos/cli/shot — Optional headless PNG capture via Dawn (`bun-webgpu`) — ZERO Chrome, separate from `bun test`.
+// kairos/cli/shot — Headless WebGPU PNG or .mp4 film capture via Dawn (`bun-webgpu` + `ffmpeg` + optional padded WAV) — ZERO Chrome, clean exit!
 
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { deflateSync } from "node:zlib";
 import { Predicate } from "effect";
+import { awaitNextFrame, encodePng, openDawnHost, stripRowPaddingRgb } from "./_dawn.ts";
 
-function crc32(buf: Uint8Array): number {
-  const state = { c: 0xffff_ffff };
-  for (let i = 0; i < buf.length; i += 1) {
-    state.c = (state.c ^ (buf[i] ?? 0)) >>> 0;
-    for (let k = 0; k < 8; k += 1) {
-      state.c = (state.c & 1) !== 0 ? ((state.c >>> 1) ^ 0xedb8_8320) >>> 0 : state.c >>> 1;
-    }
-  }
-  return (~state.c) >>> 0;
-}
-
-function pngChunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, data.length, false);
-  for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
-  out.set(data, 8);
-  dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
-  return out;
-}
-
-export function encodePng(pixels: Uint8Array, width: number, height: number, bgra = false, bytesPerRow = width * 4): Uint8Array {
-  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
-    throw new RangeError(`Invalid PNG size: ${String(width)}x${String(height)}`);
-  }
-  const raw = new Uint8Array((width * 3 + 1) * height);
-  const rOff = bgra ? 2 : 0;
-  const bOff = bgra ? 0 : 2;
-  for (let y = 0; y < height; y += 1) {
-    const rowBase = y * (width * 3 + 1);
-    raw[rowBase] = 0;
-    for (let x = 0; x < width; x += 1) {
-      const src = y * bytesPerRow + x * 4;
-      const dst = rowBase + 1 + x * 3;
-      raw[dst] = pixels[src + rOff] ?? 0;
-      raw[dst + 1] = pixels[src + 1] ?? 0;
-      raw[dst + 2] = pixels[src + bOff] ?? 0;
-    }
-  }
-  const ihdr = new Uint8Array(13);
-  const dv = new DataView(ihdr.buffer);
-  dv.setUint32(0, width, false);
-  dv.setUint32(4, height, false);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  const c1 = pngChunk("IHDR", ihdr);
-  const c2 = pngChunk("IDAT", new Uint8Array(deflateSync(raw)));
-  const c3 = pngChunk("IEND", new Uint8Array(0));
-  const total = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
-  total.set(sig, 0);
-  total.set(c1, sig.length);
-  total.set(c2, sig.length + c1.length);
-  total.set(c3, sig.length + c1.length + c2.length);
-  return total;
-}
+export { encodePng };
 
 export interface DawnShotOptions {
   readonly entry: string;
-  readonly outDir: string;
+  readonly out: string;
   readonly width: number;
   readonly height: number;
+  readonly fps?: number;
+  readonly wav?: string;
 }
 
-interface DawnDeviceLike {
-  createTexture(desc: { readonly size: readonly [number, number]; readonly format: string; readonly usage: number }): unknown;
-  createBuffer(desc: { readonly size: number; readonly usage: number }): unknown;
-  createCommandEncoder(): unknown;
-  readonly queue: { submit(cmds: ReadonlyArray<unknown>): void };
+export interface FfmpegMuxer {
+  writeRgb(rgb: Uint8Array): Promise<void>;
+  finish(): Promise<void>;
 }
 
-function isDawnDevice(v: unknown): v is DawnDeviceLike {
-  return (
-    Predicate.isObject(v) &&
-    typeof v.createTexture === "function" &&
-    typeof v.createBuffer === "function" &&
-    typeof v.createCommandEncoder === "function" &&
-    Predicate.isObject(v.queue) &&
-    typeof v.queue.submit === "function"
-  );
-}
+export function startFfmpegMuxer(outMp4: string, width: number, height: number, fps: number, wavPath: string | undefined): FfmpegMuxer {
+  if (width % 2 !== 0 || height % 2 !== 0) throw new RangeError("MP4 film mode requires even width and height");
+  mkdirSync(dirname(resolve(outMp4)), { recursive: true });
+  // Pad audio with silence (`-af apad`) before `-shortest` so short WAVs never abort ffmpeg early with EPIPE!
+  const args = [
+    "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+    "-video_size", `${String(width)}x${String(height)}`, "-framerate", String(fps), "-i", "pipe:0",
+    ...(wavPath === undefined ? [] : ["-i", resolve(wavPath), "-af", "apad", "-c:a", "aac", "-shortest"]),
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", resolve(outMp4),
+  ];
+  const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+  const errChunks: Uint8Array[] = [];
+  const stderrText = (): string => Buffer.concat(errChunks).toString("utf8").slice(-500).trim();
+  proc.stderr.on("data", (chunk: Uint8Array) => { errChunks.push(chunk); });
 
-function resolveDawnPath(entryPath: string): string | undefined {
-  const pkgName = "bun-webgpu";
-  for (const base of [resolve(entryPath), join(process.cwd(), "package.json")]) {
-    try {
-      return createRequire(base).resolve(pkgName);
-    } catch {
-      // try next resolution root
-    }
-  }
-  return undefined;
-}
+  const state: { closed: boolean; exitCode: number | null; stdinErr?: Error } = { closed: false, exitCode: null };
+  // Keep a permanent stdin error listener so broken pipes never become unhandled errors!
+  proc.stdin.on("error", (err: Error) => { state.stdinErr = err; });
 
-async function loadBunWebGpu(entryPath: string): Promise<unknown> {
-  const resolved = resolveDawnPath(entryPath);
-  if (resolved !== undefined) return import(pathToFileURL(resolved).href);
-  const pkgName = "bun-webgpu";
-  return import(pkgName).catch(() => {
-    throw new RangeError('kairos shot requires optional "bun-webgpu" (install in consumer project or scratch dir; never needed for bun test)');
+  const closed = new Promise<number | null>((ok, fail) => {
+    proc.once("error", fail);
+    proc.once("close", (code) => {
+      state.closed = true;
+      state.exitCode = code;
+      ok(code);
+    });
   });
-}
 
-function setGlobalIfMissing(key: string, value: unknown): void {
-  if (!(key in globalThis)) Reflect.set(globalThis, key, value);
-}
+  const makeFailure = (fallback: string): Error => {
+    const detail = stderrText();
+    return new Error(detail.length > 0 ? `ffmpeg failed: ${detail}` : fallback);
+  };
 
-function installDawnHeadlessGlobals(): void {
-  setGlobalIfMissing("self", globalThis);
-  setGlobalIfMissing("window", globalThis);
-  setGlobalIfMissing("GPURenderBundleEncoder", function GPURenderBundleEncoder() {});
-  setGlobalIfMissing("requestAnimationFrame", (cb: (now: number) => void) => setTimeout(() => { cb(performance.now()); }, 16));
-  setGlobalIfMissing("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => { clearTimeout(id); });
+  return {
+    async writeRgb(rgb: Uint8Array): Promise<void> {
+      if (state.closed || proc.stdin.destroyed) {
+        await closed;
+        throw makeFailure(`ffmpeg exited early with code ${String(state.exitCode)}`);
+      }
+      const drained = new Promise<string>((ok, fail) => {
+        const onErr = (err: Error): void => { fail(makeFailure(err.message)); };
+        proc.stdin.once("error", onErr);
+        if (proc.stdin.write(rgb)) { proc.stdin.off("error", onErr); ok("drained"); return; }
+        proc.stdin.once("drain", () => { proc.stdin.off("error", onErr); ok("drained"); });
+      });
+      const outcome = await Promise.race([drained, closed.then(() => "closed")]);
+      if (outcome === "closed") {
+        throw makeFailure(`ffmpeg exited early with code ${String(state.exitCode)}`);
+      }
+      if (state.stdinErr !== undefined) throw makeFailure(state.stdinErr.message);
+    },
+    async finish(): Promise<void> {
+      if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.end();
+      const code = await closed;
+      if (code !== 0) throw makeFailure(`ffmpeg exited with code ${String(code)}`);
+    },
+  };
 }
 
 export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<string>> {
-  const dawnMod = await loadBunWebGpu(opts.entry);
-  if (!Predicate.isObject(dawnMod) || typeof dawnMod.setupGlobals !== "function") {
-    throw new RangeError("bun-webgpu module does not export setupGlobals()");
-  }
-  await dawnMod.setupGlobals();
-  installDawnHeadlessGlobals();
-
-  const gpuNav = globalThis.navigator;
-  if (!Predicate.isObject(gpuNav) || !Predicate.isObject(gpuNav.gpu) || typeof gpuNav.gpu.requestAdapter !== "function") {
-    throw new RangeError("Dawn WebGPU adapter unavailable on this host");
-  }
-  const adapter: unknown = await gpuNav.gpu.requestAdapter();
-  if (!Predicate.isObject(adapter) || typeof adapter.requestDevice !== "function") {
-    throw new RangeError("No WebGPU adapter returned by Dawn");
-  }
-  const rawDevice: unknown = await adapter.requestDevice();
-  if (!isDawnDevice(rawDevice)) throw new RangeError("Invalid GPUDevice returned by Dawn");
-  const device = rawDevice;
-
-  const state: { texture: unknown; format: string } = { texture: undefined, format: "bgra8unorm" };
-  const ctx = {
-    configure(cfg: { readonly format?: string }): void {
-      state.format = cfg.format ?? "bgra8unorm";
-      state.texture = device.createTexture({ size: [opts.width, opts.height], format: state.format, usage: 0x10 | 0x01 | 0x04 });
-    },
-    unconfigure(): void {},
-    getCurrentTexture: () => state.texture,
-    getConfiguration: () => null,
-  };
-  const canvas = {
-    width: opts.width,
-    height: opts.height,
-    style: {},
-    getContext: () => ctx,
-    addEventListener(): void {},
-    removeEventListener(): void {},
-    setAttribute(): void {},
-  };
-
-  mkdirSync(resolve(opts.outDir), { recursive: true });
+  const host = await openDawnHost(opts.entry, opts.width, opts.height);
+  const isFilm = opts.out.toLowerCase().endsWith(".mp4");
+  const muxer = isFilm ? startFfmpegMuxer(opts.out, opts.width, opts.height, opts.fps ?? 30, opts.wav) : undefined;
   const saved: string[] = [];
+  if (!isFilm) mkdirSync(resolve(opts.out), { recursive: true });
 
   async function saveFrame(name: string): Promise<string> {
-    if (state.texture === undefined) throw new RangeError("No rendered WebGPU texture to capture");
-    const bpr = Math.ceil((opts.width * 4) / 256) * 256;
-    const buf: unknown = device.createBuffer({ size: bpr * opts.height, usage: 1 | 8 });
-    if (!Predicate.isObject(buf) || typeof buf.mapAsync !== "function" || typeof buf.getMappedRange !== "function" || typeof buf.unmap !== "function") {
-      throw new RangeError("Invalid readback GPUBuffer");
+    const { bytes, bgra, bytesPerRow } = await host.readPixels();
+    // Advance one rAF tick so Three.js nodeFrame.frameId bumps and SkinnedMesh skeletons re-upload on the next frame!
+    await awaitNextFrame();
+    if (muxer !== undefined) {
+      await muxer.writeRgb(stripRowPaddingRgb(bytes, opts.width, opts.height, bgra, bytesPerRow));
+      return resolve(opts.out);
     }
-    const enc: unknown = device.createCommandEncoder();
-    if (!Predicate.isObject(enc) || typeof enc.copyTextureToBuffer !== "function" || typeof enc.finish !== "function") {
-      throw new RangeError("Invalid GPUCommandEncoder");
-    }
-    enc.copyTextureToBuffer({ texture: state.texture }, { buffer: buf, bytesPerRow: bpr }, [opts.width, opts.height]);
-    device.queue.submit([enc.finish()]);
-    await buf.mapAsync(1);
-    const range: unknown = buf.getMappedRange();
-    if (!(range instanceof ArrayBuffer)) throw new RangeError("Expected ArrayBuffer from getMappedRange()");
-    const png = encodePng(new Uint8Array(range), opts.width, opts.height, state.format.startsWith("bgra"), bpr);
-    buf.unmap();
-    const outPath = join(resolve(opts.outDir), `${name}.png`);
-    writeFileSync(outPath, png);
+    const outPath = join(resolve(opts.out), `${name}.png`);
+    writeFileSync(outPath, encodePng(bytes, opts.width, opts.height, bgra, bytesPerRow));
     saved.push(outPath);
     return outPath;
   }
 
-  const loaded: unknown = await import(pathToFileURL(resolve(opts.entry)).href);
-  if (!Predicate.isObject(loaded) || typeof loaded.default !== "function") {
-    throw new RangeError(`Shot entry "${opts.entry}" must default-export async ({ canvas, device, width, height, saveFrame }) => void`);
+  try {
+    const loaded: unknown = await import(pathToFileURL(resolve(opts.entry)).href);
+    if (!Predicate.isObject(loaded) || typeof loaded.default !== "function") {
+      throw new RangeError(`Shot entry "${opts.entry}" must default-export async ({ canvas, device, width, height, saveFrame }) => void`);
+    }
+    await loaded.default({ canvas: host.canvas, device: host.device, width: opts.width, height: opts.height, saveFrame });
+    if (muxer !== undefined) {
+      await muxer.finish();
+      saved.push(resolve(opts.out));
+    }
+    return saved;
+  } finally {
+    host.close();
   }
-  await loaded.default({ canvas, device, width: opts.width, height: opts.height, saveFrame });
-  return saved;
 }

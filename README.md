@@ -18,7 +18,10 @@ Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embuti
 - [`skills/kairos-game/SKILL.md`](./skills/kairos-game/SKILL.md) — `protocol/*`, `sim/*`, `Plugin`, `Actions`/`Effects`/`Prefabs`, `Event`, `FSM`, `kairos.config.ts`, `tsrs` e `@kairos/oxlint`
 - [`skills/kairos-client/SKILL.md`](./skills/kairos-client/SKILL.md) — WebGPU (`three/webgpu`), `makeStage`, `makeVfx`, `makeCameraStack`, `makeInputRouter`, `createFixedLoop` e `effect/ui` (`SendIntent`)
 - [`skills/kairos-testing/SKILL.md`](./skills/kairos-testing/SKILL.md) — testes 100% headless (`runScenario`, `proveScheduleInvariance`, `checkWorldProperty`, `makeBot`, `auditScene`, `measureCameraJerk`, Three.js headless e `effect/ui` `HtmlPlay`)
-- [`skills/kairos-look/SKILL.md`](./skills/kairos-look/SKILL.md) — iluminação (`makeLightRig`), materiais/bloom, hit-feel, animação, receitas de Sound Design em camadas e portão `inspect → auditScene → shot`
+- [`skills/kairos-look/SKILL.md`](./skills/kairos-look/SKILL.md) — iluminação (`makeLightRig`), Zero UI Slop, orçamento T480 e portão `preview → doctor → shot`
+- [`skills/kairos-model/SKILL.md`](./skills/kairos-model/SKILL.md) — modelagem 3D declarativa (`buildModel`, bevel/lathe/extrude/tube/`mirror`, variação PBR procedural, `sockets` e `kairos preview`)
+- [`skills/kairos-anim/SKILL.md`](./skills/kairos-anim/SKILL.md) — rigs e animações por poses-chave (`defineRig`, `defineClip`, 1 `SkinnedMesh` por superfície, `makeStage` e `kairos preview --clip`)
+- [`skills/kairos-vfx/SKILL.md`](./skills/kairos-vfx/SKILL.md) — VFX em camadas (`makeVfx`, `ribbon`, decals `align: "normal"`, `vfx.warm`) + Sound Design procedural (`makeSoundBank`, `renderSoundPcm`) e `kairos preview --cue`
 
 ## Documentos
 

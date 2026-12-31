@@ -10,7 +10,15 @@ import oxlintPlugin from "../../oxlint/src/plugin.ts";
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const PKG_DIR = resolve(import.meta.dir, "..");
 const SKILLS_DIR = join(REPO_ROOT, "skills");
-const EXPECTED_SKILLS = ["kairos-game", "kairos-client", "kairos-testing", "kairos-look"] as const;
+const EXPECTED_SKILLS = [
+  "kairos-game",
+  "kairos-client",
+  "kairos-testing",
+  "kairos-look",
+  "kairos-model",
+  "kairos-anim",
+  "kairos-vfx",
+] as const;
 
 const PackageExportsSchema = Schema.Struct({
   exports: Schema.Record(Schema.String, Schema.String),
@@ -113,7 +121,7 @@ function parseFrontmatter(markdown: string): { readonly name?: string; readonly 
 
 describe("Official Kairos Skills anti-drift verification (exports + symbols + rules + tsrs + oxlint + runtime)", () => {
   test(
-    "all 4 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
+    "all 7 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
     async () => {
       const pkgJson = decodePackageExports(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
       const exportMap = pkgJson.exports;
@@ -246,6 +254,9 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `import appDefault from "./src/client/kairos-game-1.ts";`,
           `import { makeHud } from "./src/client/kairos-client-1.ts";`,
           `import { verifyLookAndSound } from "./src/client/kairos-look-0.ts";`,
+          `import { model as buildLantern } from "./src/client/kairos-model-0.ts";`,
+          `import { model as buildTurret } from "./src/client/kairos-anim-0.ts";`,
+          `import { verifyVfxAndAudio } from "./src/client/kairos-vfx-0.ts";`,
           `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
           `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
           ``,
@@ -257,6 +268,9 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `const cfg = parseAppConfig(appDefault);`,
           `expect(cfg.title).toBe("My Kairos Game");`,
           `verifyLookAndSound();`,
+          `expect(buildLantern().children.length).toBeGreaterThan(0);`,
+          `expect(buildTurret().animations.length).toBe(1);`,
+          `verifyVfxAndAudio();`,
           `await verifySimulation();`,
           `await verifyClientHeadless();`,
         ].join("\n");

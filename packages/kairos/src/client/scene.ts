@@ -152,6 +152,22 @@ function registerOwnedResource(
   own.add(res);
 }
 
+const isDisposableObj = (v: unknown): v is { dispose(): void } => Predicate.isObject(v) && typeof v.dispose === "function";
+
+function registerMaterialResources(
+  mat: Material,
+  own: Set<{ dispose(): void }>,
+  refs: WeakMap<{ dispose(): void }, number>,
+  sharedSet: WeakSet<object>,
+): void {
+  registerOwnedResource(mat, own, refs, sharedSet);
+  for (const texKey of ["map", "roughnessMap", "normalMap", "emissiveMap", "metalnessMap", "aoMap"]) {
+    if (!Predicate.isObject(mat) || !(texKey in mat)) continue;
+    const tex: unknown = Reflect.get(mat, texKey);
+    if (isDisposableObj(tex)) registerOwnedResource(tex, own, refs, sharedSet);
+  }
+}
+
 function collectOwnedResources(
   obj: Object3D,
   own: Set<{ dispose(): void }>,
@@ -160,10 +176,11 @@ function collectOwnedResources(
 ): void {
   obj.traverse((node) => {
     if (!isThreeMesh(node)) return;
+    if (isThreeSkinnedMesh(node) && Predicate.isObject(node.skeleton)) own.add(node.skeleton);
     registerOwnedResource(node.geometry, own, refs, sharedSet);
     const mat = node.material;
-    if (Array.isArray(mat)) for (const item of mat) registerOwnedResource(item, own, refs, sharedSet);
-    else registerOwnedResource(mat, own, refs, sharedSet);
+    if (Array.isArray(mat)) for (const item of mat) registerMaterialResources(item, own, refs, sharedSet);
+    else registerMaterialResources(mat, own, refs, sharedSet);
   });
 }
 
@@ -414,6 +431,14 @@ export function makeStage(options: StageOptions): Stage {
       if (assetDef.shadows !== false) enableShadows(built, true);
       collectOwnedResources(built, entry.own, resourceRefs, sharedResources);
       pivot.add(built);
+      if (built.animations.length > 0 || assetDef.upperBone !== undefined) {
+        try {
+          attachGlbClips({ entry, obj: built, assetId: assetDef.id, upperBone: assetDef.upperBone, embedded: built.animations, external: [] });
+        } catch (err) {
+          dropEntry(id, entry);
+          throw err;
+        }
+      }
     }
     entry.materials = collectEmissiveMaterials(root);
     void fillGlb(entry, assetDef, () => entries.get(id) === entry);

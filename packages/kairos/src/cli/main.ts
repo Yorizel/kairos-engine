@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// kairos CLI — `kairos dev`, `kairos build --target web`, `kairos inspect <glb>`, and `kairos shot`.
+// kairos CLI — `kairos dev`, `kairos build --target web`, `kairos inspect <glb>`, `kairos preview`, `kairos shot` (PNG / .mp4), and `kairos doctor`.
 
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,7 +9,9 @@ import { Console, Effect, FileSystem, Option, Predicate, Schema } from "effect";
 import { Argument, CliError, Command, Flag } from "effect/cli";
 import pkg from "../../package.json" with { type: "json" };
 import { parseAppConfig } from "./app.ts";
+import { runDoctor } from "./doctor.ts";
 import { formatGlbInspection, inspectGlb } from "./inspect.ts";
+import { runPreview } from "./preview.ts";
 import { runDawnShot } from "./shot.ts";
 import { buildWebTarget, startWebDev } from "./web.ts";
 
@@ -19,15 +21,8 @@ const oneLine = (cause: unknown): string =>
 const userError = (prefix: string) => (cause: unknown): CliError.UserError =>
   new CliError.UserError({ cause, userMessage: `${prefix}${oneLine(cause)}` });
 
-const root = Flag.Directory("root").pipe(
-  Flag.withDescription("Project directory containing kairos.config.ts"),
-  Flag.withDefault("."),
-);
-const port = Flag.Int("port").pipe(
-  Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
-  Flag.withDescription("Dev server port override (1..65535)"),
-  Flag.optional,
-);
+const root = Flag.Directory("root").pipe(Flag.withDescription("Project directory containing kairos.config.ts"), Flag.withDefault("."));
+const port = Flag.Int("port").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))), Flag.withDescription("Dev server port override (1..65535)"), Flag.optional);
 const target = Flag.Literals("target", ["web"]).pipe(Flag.withDescription("Build target"), Flag.withDefault("web"));
 
 const loadConfig = Effect.fnUntraced(function*(rootDir: string) {
@@ -64,27 +59,55 @@ const build = Command.make("build", { root, target }, Effect.fnUntraced(function
 
 const glbFile = Argument.String("glb").pipe(Argument.withDescription("Path to a .glb asset"));
 const inspect = Command.make("inspect", { glb: glbFile }, Effect.fnUntraced(function*(args) {
-  const info = yield* Effect.try({
-    try: () => inspectGlb(resolve(args.glb)),
-    catch: userError("Failed to inspect GLB: "),
-  });
+  const info = yield* Effect.try({ try: () => inspectGlb(resolve(args.glb)), catch: userError("Failed to inspect GLB: ") });
   yield* Console.log(formatGlbInspection(info));
 })).pipe(Command.withDescription("Inspect a GLB asset (clips, bones, bounds, triangles, emissive) without DOM"));
 
+const previewFile = Argument.String("file").pipe(Argument.withDescription("Path to a .ts model/cues module or .glb asset"));
+const previewOut = Flag.String("out").pipe(Flag.withDescription("Output PNG path"), Flag.withDefault("preview.png"));
+const previewClip = Flag.String("clip").pipe(Flag.withDescription("Clip name to render animation strip"), Flag.optional);
+const previewCue = Flag.String("cue").pipe(Flag.withDescription("Cue ID to render VFX strip"), Flag.optional);
+const previewFrames = Flag.Int("frames").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 12 }))), Flag.withDefault(6));
+
+const preview = Command.make(
+  "preview",
+  { file: previewFile, out: previewOut, clip: previewClip, cue: previewCue, frames: previewFrames },
+  Effect.fnUntraced(function*(args) {
+    const clip = Option.getOrUndefined(args.clip);
+    const cue = Option.getOrUndefined(args.cue);
+    const msg = yield* Effect.tryPromise({
+      try: () => runPreview({ file: args.file, out: args.out, frames: args.frames, ...(clip === undefined ? {} : { clip }), ...(cue === undefined ? {} : { cue }) }),
+      catch: userError("kairos preview failed: "),
+    });
+    yield* Console.log(msg);
+  }),
+).pipe(Command.withDescription("Render Dawn contact sheet for a model, animation clip, or VFX cue (0 Chrome)"));
+
 const shotEntry = Flag.String("entry").pipe(Flag.withDescription("Shot script default-exporting async ({ canvas, device, width, height, saveFrame }) => void"));
-const shotOut = Flag.String("out").pipe(Flag.withDescription("Output directory for PNG frames"), Flag.withDefault("shots"));
+const shotOut = Flag.String("out").pipe(Flag.withDescription("Output directory for PNGs or .mp4 file path for film mode"), Flag.withDefault("shots"));
 const shotW = Flag.Int("width").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 64, maximum: 4096 }))), Flag.withDefault(1280));
 const shotH = Flag.Int("height").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 64, maximum: 4096 }))), Flag.withDefault(720));
+const shotFps = Flag.Int("fps").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 120 }))), Flag.withDefault(30));
+const shotWav = Flag.String("wav").pipe(Flag.withDescription("Optional WAV audio track to mux in .mp4 film mode"), Flag.optional);
 
-const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW, height: shotH }, Effect.fnUntraced(function*(flags) {
+const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW, height: shotH, fps: shotFps, wav: shotWav }, Effect.fnUntraced(function*(flags) {
+  const wav = Option.getOrUndefined(flags.wav);
   const saved = yield* Effect.tryPromise({
-    try: () => runDawnShot({ entry: flags.entry, outDir: flags.out, width: flags.width, height: flags.height }),
+    try: () => runDawnShot({ entry: flags.entry, out: flags.out, width: flags.width, height: flags.height, fps: flags.fps, ...(wav === undefined ? {} : { wav }) }),
     catch: userError("kairos shot failed: "),
   });
-  yield* Console.log(`[kairos shot] saved ${String(saved.length)} PNG(s): ${saved.join(", ")}`);
-})).pipe(Command.withDescription("Render headless WebGPU PNG frames via optional Dawn (bun-webgpu)"));
+  yield* Console.log(`[kairos shot] saved ${String(saved.length)} artifact(s): ${saved.join(", ")}`);
+})).pipe(Command.withDescription("Render headless WebGPU PNG frames or .mp4 film via Dawn (0 Chrome)"));
 
-const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, shot]));
+const doctorFile = Argument.String("file").pipe(Argument.withDescription("Path to a .ts scene/model module or .glb asset"));
+const doctor = Command.make("doctor", { file: doctorFile }, Effect.fnUntraced(function*(args) {
+  const report = yield* Effect.tryPromise({ try: () => runDoctor(args.file), catch: userError("kairos doctor failed: ") });
+  yield* Console.log(report.summary);
+  for (const issue of report.issues) yield* Console.log(`  - [${issue.code}] ${issue.object}: ${issue.message}`);
+  if (!report.ok) return yield* userError("kairos doctor found issues: ")(`${String(report.issues.length)} defect(s)`);
+})).pipe(Command.withDescription("Audit scene/model/GLB against T480 budget and visual invariants without GPU"));
+
+const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, preview, shot, doctor]));
 
 if (import.meta.main) {
   Command.run(kairos, { version: pkg.version }).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
