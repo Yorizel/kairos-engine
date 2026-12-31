@@ -26,6 +26,10 @@ export interface AstNode {
   readonly discriminant?: AstNode;
   readonly typeAnnotation?: AstNode;
   readonly typeName?: AstNode;
+  readonly typeArguments?: AstNode;
+  readonly typeParameters?: AstNode;
+  readonly types?: ReadonlyArray<AstNode>;
+  readonly extends?: ReadonlyArray<AstNode>;
   readonly params?: ReadonlyArray<AstNode>;
   readonly arguments?: ReadonlyArray<AstNode>;
   readonly properties?: ReadonlyArray<AstNode>;
@@ -292,19 +296,58 @@ interface RunTracker {
   readonly viewParam: () => string | undefined;
 }
 
-function isSystemViewParam(param: AstNode): string | undefined {
+function typeRefName(node: AstNode | undefined): string | undefined {
+  if (node?.type !== "TSTypeReference") return undefined;
+  const tn = node.typeName;
+  return tn?.type === "Identifier" ? tn.name : tn?.type === "TSQualifiedName" ? tn.right?.name : undefined;
+}
+
+const VIEW_WRAPPER_TYPES = new Set(["Pick", "Omit", "Readonly"]);
+
+function isSystemViewTypeNode(node: AstNode | undefined, aliases: ReadonlySet<string>): boolean {
+  if (!node) return false;
+  if (node.type === "TSIntersectionType") {
+    return (node.types ?? []).some((t) => isSystemViewTypeNode(t, aliases));
+  }
+  const name = typeRefName(node);
+  if (name === undefined) return false;
+  if (name === "SystemView" || name === "ViewOf" || aliases.has(name)) return true;
+  if (!VIEW_WRAPPER_TYPES.has(name)) return false;
+  const firstArg = node.typeArguments?.params?.[0] ?? node.typeParameters?.params?.[0];
+  return isSystemViewTypeNode(isAstNode(firstArg) ? firstArg : undefined, aliases);
+}
+
+function collectSystemViewAliases(program: AstNode): Set<string> {
+  const aliases = new Set<string>();
+  const decls: Array<{ readonly name: string; readonly ann: AstNode }> = [];
+  walkAst(program, new WeakSet<object>(), (node) => {
+    if (node.type === "TSTypeAliasDeclaration" && node.id?.type === "Identifier" && typeof node.id.name === "string" && isAstNode(node.typeAnnotation)) {
+      decls.push({ name: node.id.name, ann: node.typeAnnotation });
+    }
+    if (node.type === "TSInterfaceDeclaration" && node.id?.type === "Identifier" && typeof node.id.name === "string") {
+      for (const h of node.extends ?? []) {
+        if (isAstNode(h.expression)) decls.push({ name: node.id.name, ann: { type: "TSTypeReference", typeName: h.expression, ...(h.typeArguments === undefined ? {} : { typeArguments: h.typeArguments }) } });
+      }
+    }
+  });
+  for (let pass = 0; pass < 4; pass += 1) {
+    for (const d of decls) {
+      if (isSystemViewTypeNode(d.ann, aliases)) aliases.add(d.name);
+    }
+  }
+  return aliases;
+}
+
+function isSystemViewParam(param: AstNode, aliases: ReadonlySet<string>): string | undefined {
   const target = param.type === "AssignmentPattern" ? param.left : param;
   if (target?.type !== "Identifier" || typeof target.name !== "string") return undefined;
   const ann = target.typeAnnotation?.typeAnnotation;
-  if (ann?.type !== "TSTypeReference") return undefined;
-  const tn = ann.typeName;
-  const name = tn?.type === "Identifier" ? tn.name : tn?.type === "TSQualifiedName" ? tn.right?.name : undefined;
-  return name === "SystemView" ? target.name : undefined;
+  return isSystemViewTypeNode(ann, aliases) ? target.name : undefined;
 }
 
-function findSystemViewParam(node: AstNode): string | undefined {
+function findSystemViewParam(node: AstNode, aliases: ReadonlySet<string>): string | undefined {
   for (const p of node.params ?? []) {
-    const found = isSystemViewParam(p);
+    const found = isSystemViewParam(p, aliases);
     if (found !== undefined) return found;
   }
   return undefined;
@@ -312,12 +355,13 @@ function findSystemViewParam(node: AstNode): string | undefined {
 
 function createSystemRunTracker(onNestedFn?: (node: AstNode) => void): RunTracker {
   const runNames = new Set<string>();
+  const viewAliases = new Set<string>();
   const active: Array<{ readonly node: AstNode; readonly param: string | undefined }> = [];
   const matchTarget = (node: AstNode): { readonly matched: boolean; readonly param: string | undefined } => {
     if (isInlineSystemRun(node)) return { matched: true, param: firstParamName(node) };
     const name = boundFnName(node);
     if (name !== undefined && runNames.has(name)) return { matched: true, param: firstParamName(node) };
-    const viewP = findSystemViewParam(node);
+    const viewP = findSystemViewParam(node, viewAliases);
     return viewP === undefined ? { matched: false, param: undefined } : { matched: true, param: viewP };
   };
   const enter = (node: AstNode): void => {
@@ -335,7 +379,9 @@ function createSystemRunTracker(onNestedFn?: (node: AstNode) => void): RunTracke
     visitors: {
       Program(node): void {
         runNames.clear();
+        viewAliases.clear();
         for (const name of collectReferencedRunNames(node)) runNames.add(name);
+        for (const alias of collectSystemViewAliases(node)) viewAliases.add(alias);
       },
       FunctionDeclaration: enter, "FunctionDeclaration:exit": exit,
       FunctionExpression: enter, "FunctionExpression:exit": exit,
@@ -383,11 +429,11 @@ export const noAllocInSystem: LintRule = {
         if (tracker.inRun()) context.report({ node, message: "Heap allocation 'new ...' is forbidden inside System.define run()." });
       },
       ArrayExpression(node): void {
-        if (tracker.inRun()) context.report({ node, message: "Array literal allocation is forbidden inside System.define run()." });
+        if (tracker.inRun()) context.report({ node, message: "Array literal allocation is forbidden inside System.define run(). Hoist to module top-level with lit([...])." });
       },
       ObjectExpression(node): void {
         if (tracker.inRun() && !isAllowedViewArgObject(node, tracker.viewParam())) {
-          context.report({ node, message: "Object literal allocation is forbidden inside System.define run() except as a direct view.* argument." });
+          context.report({ node, message: "Object literal allocation is forbidden inside System.define run() except as a direct view.* argument. Hoist to module top-level with lit({...})." });
         }
       },
       SpreadElement(node): void {

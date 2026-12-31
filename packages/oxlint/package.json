@@ -5,7 +5,8 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    "./plugin": "./src/plugin.ts"
+    "./plugin": "./src/plugin.ts",
+    "./preset": "./src/preset.ts"
   },
   "devDependencies": {
     "@types/bun": "catalog:",

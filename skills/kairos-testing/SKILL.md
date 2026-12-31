@@ -11,6 +11,9 @@ Every Kairos game and client system is verified **100% headlessly** under `bun t
 - `kairos/testing/scenario`: `runScenario` — pure synchronous deterministic runner returning `stateHash`, `entityCount`, and `ctx`
 - `kairos/testing/shuffle`: `applyScheduleShuffle`, `proveScheduleInvariance` — proves same-phase system order never affects `stateHash`
 - `kairos/testing/invariant`: `assertFiniteColumns`, `checkWorldProperty` — `effect` `Arbitrary.checkEffect` property runner (checks finiteness, predicate, AND replay determinism)
+- `kairos/testing/bot`: `makeBot` — ergonomic headless playtest bot (`press`, `release`, `tap`, `hold`, `axis`, `step`, `until`, `get`, `set`, `cues`)
+- `kairos/testing/scene`: `auditScene` — GPU-free Three.js scene health check (matrices, geometry, lighting, emissive ceiling, camera focus & occlusion)
+- `kairos/testing/motion`: `measureFootSlip`, `measureCameraJerk`, `measurePoseJump` — headless animation & camera smoothness metrics
 - `effect/ui/html/testing` + `effect/ui/testing`: `HtmlScene`, `HtmlPlay`, `HtmlLocator`, `TestHost.layer()` — headless `effect/ui` HUD & menu verification (`typeof document === "undefined"`)
 
 ## Scenario, Schedule Invariance & Property Testing

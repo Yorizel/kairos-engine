@@ -17,7 +17,8 @@ Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embuti
 
 - [`skills/kairos-game/SKILL.md`](./skills/kairos-game/SKILL.md) — `protocol/*`, `sim/*`, `Plugin`, `Actions`/`Effects`/`Prefabs`, `Event`, `FSM`, `kairos.config.ts`, `tsrs` e `@kairos/oxlint`
 - [`skills/kairos-client/SKILL.md`](./skills/kairos-client/SKILL.md) — WebGPU (`three/webgpu`), `makeStage`, `makeVfx`, `makeCameraStack`, `makeInputRouter`, `createFixedLoop` e `effect/ui` (`SendIntent`)
-- [`skills/kairos-testing/SKILL.md`](./skills/kairos-testing/SKILL.md) — testes 100% headless (`runScenario`, `proveScheduleInvariance`, `checkWorldProperty`, Three.js headless e `effect/ui` `HtmlPlay`)
+- [`skills/kairos-testing/SKILL.md`](./skills/kairos-testing/SKILL.md) — testes 100% headless (`runScenario`, `proveScheduleInvariance`, `checkWorldProperty`, `makeBot`, `auditScene`, `measureCameraJerk`, Three.js headless e `effect/ui` `HtmlPlay`)
+- [`skills/kairos-look/SKILL.md`](./skills/kairos-look/SKILL.md) — iluminação (`makeLightRig`), materiais/bloom, hit-feel, animação, receitas de Sound Design em camadas e portão `inspect → auditScene → shot`
 
 ## Documentos
 

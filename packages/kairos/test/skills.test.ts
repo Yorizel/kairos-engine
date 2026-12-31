@@ -10,7 +10,7 @@ import oxlintPlugin from "../../oxlint/src/plugin.ts";
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const PKG_DIR = resolve(import.meta.dir, "..");
 const SKILLS_DIR = join(REPO_ROOT, "skills");
-const EXPECTED_SKILLS = ["kairos-game", "kairos-client", "kairos-testing"] as const;
+const EXPECTED_SKILLS = ["kairos-game", "kairos-client", "kairos-testing", "kairos-look"] as const;
 
 const PackageExportsSchema = Schema.Struct({
   exports: Schema.Record(Schema.String, Schema.String),
@@ -113,7 +113,7 @@ function parseFrontmatter(markdown: string): { readonly name?: string; readonly 
 
 describe("Official Kairos Skills anti-drift verification (exports + symbols + rules + tsrs + oxlint + runtime)", () => {
   test(
-    "all 3 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
+    "all 4 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
     async () => {
       const pkgJson = decodePackageExports(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
       const exportMap = pkgJson.exports;
@@ -245,6 +245,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `import { createGameWorld } from "./src/sim/kairos-game-0.ts";`,
           `import appDefault from "./src/client/kairos-game-1.ts";`,
           `import { makeHud } from "./src/client/kairos-client-1.ts";`,
+          `import { verifyLookAndSound } from "./src/client/kairos-look-0.ts";`,
           `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
           `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
           ``,
@@ -255,6 +256,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `hud.sync();`,
           `const cfg = parseAppConfig(appDefault);`,
           `expect(cfg.title).toBe("My Kairos Game");`,
+          `verifyLookAndSound();`,
           `await verifySimulation();`,
           `await verifyClientHeadless();`,
         ].join("\n");

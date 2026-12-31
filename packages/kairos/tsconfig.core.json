@@ -8,5 +8,8 @@
     "src/protocol/**/*.ts",
     "src/sim/**/*.ts",
     "src/testing/**/*.ts"
+  ],
+  "exclude": [
+    "src/testing/scene.ts"
   ]
 }

@@ -1,14 +1,16 @@
 #!/usr/bin/env bun
-// kairos CLI — `kairos dev` and `kairos build --target web`.
+// kairos CLI — `kairos dev`, `kairos build --target web`, `kairos inspect <glb>`, and `kairos shot`.
 
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as BunRuntime from "@effect/platform-bun/BunRuntime";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { Console, Effect, FileSystem, Option, Predicate, Schema } from "effect";
-import { CliError, Command, Flag } from "effect/cli";
+import { Argument, CliError, Command, Flag } from "effect/cli";
 import pkg from "../../package.json" with { type: "json" };
 import { parseAppConfig } from "./app.ts";
+import { formatGlbInspection, inspectGlb } from "./inspect.ts";
+import { runDawnShot } from "./shot.ts";
 import { buildWebTarget, startWebDev } from "./web.ts";
 
 const oneLine = (cause: unknown): string =>
@@ -60,7 +62,29 @@ const build = Command.make("build", { root, target }, Effect.fnUntraced(function
   yield* Console.log(`[kairos] built ${flags.target} target -> ${outDir}`);
 })).pipe(Command.withDescription("Build the production bundle into <outDir>/web"));
 
-const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build]));
+const glbFile = Argument.String("glb").pipe(Argument.withDescription("Path to a .glb asset"));
+const inspect = Command.make("inspect", { glb: glbFile }, Effect.fnUntraced(function*(args) {
+  const info = yield* Effect.try({
+    try: () => inspectGlb(resolve(args.glb)),
+    catch: userError("Failed to inspect GLB: "),
+  });
+  yield* Console.log(formatGlbInspection(info));
+})).pipe(Command.withDescription("Inspect a GLB asset (clips, bones, bounds, triangles, emissive) without DOM"));
+
+const shotEntry = Flag.String("entry").pipe(Flag.withDescription("Shot script default-exporting async ({ canvas, device, width, height, saveFrame }) => void"));
+const shotOut = Flag.String("out").pipe(Flag.withDescription("Output directory for PNG frames"), Flag.withDefault("shots"));
+const shotW = Flag.Int("width").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 64, maximum: 4096 }))), Flag.withDefault(1280));
+const shotH = Flag.Int("height").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 64, maximum: 4096 }))), Flag.withDefault(720));
+
+const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW, height: shotH }, Effect.fnUntraced(function*(flags) {
+  const saved = yield* Effect.tryPromise({
+    try: () => runDawnShot({ entry: flags.entry, outDir: flags.out, width: flags.width, height: flags.height }),
+    catch: userError("kairos shot failed: "),
+  });
+  yield* Console.log(`[kairos shot] saved ${String(saved.length)} PNG(s): ${saved.join(", ")}`);
+})).pipe(Command.withDescription("Render headless WebGPU PNG frames via optional Dawn (bun-webgpu)"));
+
+const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, shot]));
 
 if (import.meta.main) {
   Command.run(kairos, { version: pkg.version }).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);

@@ -14,7 +14,11 @@ export interface BloomOptions {
 }
 
 export interface KairosRendererOptions {
-  readonly container: HTMLElement;
+  readonly container?: HTMLElement;
+  readonly canvas?: HTMLCanvasElement;
+  readonly device?: GPUDevice;
+  readonly width?: number;
+  readonly height?: number;
   readonly antialias?: boolean;
   readonly maxPixelRatio?: number;
   readonly shadows?: boolean;
@@ -87,33 +91,50 @@ function buildPostPipeline(
   };
 }
 
+function resolveInitialSize(options: KairosRendererOptions): { readonly w: number; readonly h: number } {
+  const cw = options.container?.clientWidth ?? 0;
+  const ch = options.container?.clientHeight ?? 0;
+  const w = Math.max(1, options.width ?? (cw > 0 ? cw : (globalThis.innerWidth || 1280)));
+  const h = Math.max(1, options.height ?? (ch > 0 ? ch : (globalThis.innerHeight || 720)));
+  return { w, h };
+}
+
+function attachDeviceLost(renderer: WebGPURenderer, onDeviceLost: ((reason: string) => void) | undefined): void {
+  if (onDeviceLost === undefined) return;
+  const prevDeviceLost = renderer.onDeviceLost;
+  renderer.onDeviceLost = (info: Parameters<typeof prevDeviceLost>[0]): void => {
+    prevDeviceLost.call(renderer, info);
+    onDeviceLost(info.reason ?? info.message);
+  };
+}
+
 export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
+  if (options.container === undefined && options.canvas === undefined) {
+    throw new RangeError("createKairosRenderer requires options.container or options.canvas");
+  }
   const maxDpr = options.maxPixelRatio ?? 2;
-  const renderer = new WebGPURenderer({ antialias: options.antialias ?? true });
+  const renderer = new WebGPURenderer({
+    antialias: options.antialias ?? true,
+    ...(options.canvas === undefined ? {} : { canvas: options.canvas }),
+    ...(options.device === undefined ? {} : { device: options.device }),
+  });
   renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, maxDpr));
   renderer.shadowMap.enabled = options.shadows !== false;
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = options.exposure ?? 1.0;
 
-  const initW = Math.max(1, options.container.clientWidth || globalThis.innerWidth || 1280);
-  const initH = Math.max(1, options.container.clientHeight || globalThis.innerHeight || 720);
+  const { w: initW, h: initH } = resolveInitialSize(options);
   renderer.setSize(initW, initH, false);
   await renderer.init();
 
   const canvas = renderer.domElement;
-  canvas.style.width = "100%";
-  canvas.style.height = "100%";
-  canvas.style.display = "block";
-  options.container.append(canvas);
-
-  const prevDeviceLost = renderer.onDeviceLost;
-  if (options.onDeviceLost !== undefined) {
-    const userHandler = options.onDeviceLost;
-    renderer.onDeviceLost = (info: Parameters<typeof prevDeviceLost>[0]): void => {
-      prevDeviceLost.call(renderer, info);
-      userHandler(info.reason ?? info.message);
-    };
+  if (options.container !== undefined) {
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.display = "block";
+    options.container.append(canvas);
   }
+  attachDeviceLost(renderer, options.onDeviceLost);
 
   const bloomCfg = resolveBloomConfig(options.bloom);
   const needsPipeline = bloomCfg !== undefined || options.compose !== undefined;
@@ -165,7 +186,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     },
     async dispose(): Promise<void> {
       disposePipeline();
-      canvas.remove();
+      if (options.container !== undefined) canvas.remove();
       await renderer.dispose();
     },
   };

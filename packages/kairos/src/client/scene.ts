@@ -3,12 +3,11 @@
 
 import { Predicate } from "effect";
 import {
-  AnimationMixer, Box3, BoxGeometry, CircleGeometry, Color, CylinderGeometry, DoubleSide, Group, Mesh,
-  MeshBasicNodeMaterial, RingGeometry, SphereGeometry, Vector3,
+  Box3, Color, DoubleSide, Group, Mesh, MeshBasicNodeMaterial, Vector3,
   type AnimationAction, type AnimationClip, type BufferGeometry, type Material,
   type Node, type Object3D, type Scene, type SkinnedMesh,
 } from "three/webgpu";
-import { abs, dot, float, length, max, normalView, positionLocal, positionViewDirection, pow, select, step, uniform } from "three/tsl";
+import { abs, dot, float, normalView, positionViewDirection, pow, select, step, uniform } from "three/tsl";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
 import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
@@ -16,9 +15,9 @@ import type { CueQueue } from "../sim/_cues.ts";
 import { Attached, Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
 import {
-  collectUpperBoneNames, makeFlashState, makeRecoilState, makeStageLightPool, playClipSpec, registerClipActions,
-  stepRecoilPivot, type AnimEntryState, type EntityLightCandidate, type FlashSpec, type FlashState,
-  type RecoilSpec, type RecoilState, type StageClipSpec,
+  attachGlbClips, geometryForShape, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,
+  playClipSpec, shapeCacheKey, shapeFillMetric, stepRecoilPivot, type AnimEntryState,
+  type EntityLightCandidate, type FlashSpec, type FlashState, type RecoilSpec, type RecoilState, type StageClipSpec,
 } from "./_scene_anim.ts";
 import type { CameraStack, SpringSpec } from "./camera.ts";
 import type { FxClock } from "./fx-clock.ts";
@@ -30,11 +29,13 @@ export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY
 export interface VisualPose { readonly x: number; readonly y: number; readonly z: number; readonly yaw: number }
 export interface LoadedModel { readonly scene: Object3D; readonly animations: ReadonlyArray<AnimationClip> }
 
+export type ClipSourceSpec = string | { readonly url: string; readonly clip: string };
+
 export interface VisualAsset {
   readonly id: string;
   readonly url?: string;
   readonly height?: number;
-  readonly clips?: Readonly<Record<string, string>>;
+  readonly clips?: Readonly<Record<string, ClipSourceSpec>>;
   readonly upperBone?: string;
   readonly sockets?: ReadonlyArray<string>;
   readonly shadows?: boolean;
@@ -89,6 +90,7 @@ interface StageEntry extends AnimEntryState {
   readonly springs: Map<VisualParam, ParamSpring>;
   recoil: RecoilState | undefined;
   flash: FlashState | undefined;
+  loadError: unknown;
   parent: number;
   baseY: number;
   materials: EmissiveMaterial[];
@@ -298,7 +300,21 @@ function tryReadAttached(world: World): { readonly parent: ReturnType<World["rea
   }
 }
 
+function validateStageOptions(options: StageOptions): void {
+  const builderKeys = Object.keys(options.builders ?? {});
+  for (const asset of options.assets) {
+    if (asset.url !== undefined) {
+      if (options.load === undefined) {
+        throw new RangeError(`Stage asset "${asset.id}" specifies url "${asset.url}" but options.load was not provided`);
+      }
+    } else if (options.builders?.[asset.id] === undefined) {
+      throw new RangeError(`Stage asset "${asset.id}" has no url and no matching builder. Available builders: [${builderKeys.join(", ")}]`);
+    }
+  }
+}
+
 export function makeStage(options: StageOptions): Stage {
+  validateStageOptions(options);
   const entries = new Map<EntityId, StageEntry>();
   const cache = new Map<string, Promise<LoadedModel>>();
   const sharedMats = new WeakMap<EmissiveMaterial, SharedMaterialTrack>();
@@ -342,9 +358,14 @@ export function makeStage(options: StageOptions): Stage {
   async function fillGlb(entry: StageEntry, assetDef: VisualAsset, alive: () => boolean): Promise<void> {
     if (assetDef.url === undefined) return;
     try {
+      const clipSpecs = Object.entries(assetDef.clips ?? {}).map(([key, src]) => ({
+        key,
+        url: typeof src === "string" ? src : src.url,
+        clipName: typeof src === "string" ? undefined : src.clip,
+      }));
       const [model, ...extClips] = await Promise.all([
         loadOnce(assetDef.url),
-        ...Object.entries(assetDef.clips ?? {}).map(async ([key, url]) => ({ key, loaded: await loadOnce(url) })),
+        ...clipSpecs.map(async (c) => ({ key: c.key, clipName: c.clipName, animations: (await loadOnce(c.url)).animations })),
       ]);
       if (!alive()) return;
       const obj = cloneSkinned(model.scene);
@@ -353,18 +374,15 @@ export function makeStage(options: StageOptions): Stage {
       if (assetDef.shadows !== false) enableShadows(obj, true);
       entry.pivot.add(obj);
       rescanMaterials(entry);
-      if (model.animations.length === 0 && extClips.length === 0) return;
-      entry.mixer = new AnimationMixer(obj);
-      const upperBones = assetDef.upperBone === undefined ? undefined : collectUpperBoneNames(obj, assetDef.upperBone);
-      for (const clip of model.animations) {
-        if (clip.name.length > 0) registerClipActions(entry, clip.name, clip, upperBones);
+      for (const sock of assetDef.sockets ?? []) {
+        if (obj.getObjectByName(sock) === undefined) {
+          throw new RangeError(`Missing socket "${sock}" on asset "${assetDef.id}". Available nodes: [${listNodeNames(obj).slice(0, 16).join(", ")}]`);
+        }
       }
-      for (const { key, loaded } of extClips) {
-        const first = loaded.animations[0];
-        if (first !== undefined) registerClipActions(entry, key, first, upperBones);
-      }
+      attachGlbClips({ entry, obj, assetId: assetDef.id, upperBone: assetDef.upperBone, embedded: model.animations, external: extClips });
     } catch (error: unknown) {
-      options.onLoadError?.(assetDef.url, error);
+      if (options.onLoadError !== undefined) options.onLoadError(assetDef.url, error);
+      else entry.loadError = error;
     }
   }
 
@@ -378,13 +396,19 @@ export function makeStage(options: StageOptions): Stage {
       prev: { x: 0, y: 0, z: 0, yaw: 0 }, subMeshes: [], springs: new Map(),
       actions: new Map<string, AnimationAction>(), upperActions: new Map<string, AnimationAction>(), lowerActions: new Map<string, AnimationAction>(),
       mixer: undefined, activeAction: undefined, clipLoop: true, clipPlay: undefined, lowerClip: "",
-      recoil: undefined, flash: undefined, parent: 0, baseY: 0, materials: [],
+      recoil: undefined, flash: undefined, loadError: undefined, parent: 0, baseY: 0, materials: [],
     };
     entries.set(id, entry);
     options.scene.add(root);
     if (assetDef === undefined) return entry;
     const built = assetDef.url === undefined ? options.builders?.[assetDef.id]?.() : undefined;
     if (built !== undefined) {
+      for (const sock of assetDef.sockets ?? []) {
+        if (built.getObjectByName(sock) === undefined) {
+          dropEntry(id, entry);
+          throw new RangeError(`Missing socket "${sock}" on builder asset "${assetDef.id}". Available nodes: [${listNodeNames(built).slice(0, 16).join(", ")}]`);
+        }
+      }
       if (assetDef.shadows !== false) enableShadows(built, true);
       collectOwnedResources(built, entry.own, resourceRefs, sharedResources);
       pivot.add(built);
@@ -453,6 +477,11 @@ export function makeStage(options: StageOptions): Stage {
     if (assetIdx === 0) return;
     const existing = entries.get(id);
     const entry = existing ?? spawnEntry(id, assetIdx);
+    if (entry.loadError !== undefined) {
+      const err = entry.loadError;
+      entry.loadError = undefined;
+      throw err;
+    }
     if (existing === undefined) {
       entry.prev.x = ctx.x.get(slot); entry.prev.y = ctx.y.get(slot); entry.prev.z = ctx.z.get(slot); entry.prev.yaw = ctx.yaw.get(slot);
     }
@@ -462,7 +491,8 @@ export function makeStage(options: StageOptions): Stage {
       attachEntryToSocket(entry, ctx.attached.parent.get(slot), ctx.attached.socket.get(slot));
     if (!didAttach) projectDetachedPose(ctx, entry, slot);
     pushEntityLight(entry, id, assetIdx, didAttach);
-    if (options.clipOf !== undefined && entry.mixer !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id));
+    const assetId = options.assets[assetIdx - 1]?.id ?? `#${String(assetIdx)}`;
+    if (options.clipOf !== undefined && entry.mixer !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id), assetId);
     if (entry.mixer !== undefined) entry.mixer.update(ctx.dtOf === undefined ? 0 : ctx.dtOf(id));
   }
 
@@ -676,59 +706,6 @@ export interface VolumeOverlay {
   clear(): void;
   dispose(): void;
   readonly activeCount: number;
-}
-
-function shapeCacheKey(shape: VolumeShape): string {
-  switch (shape.shape) {
-    case "sphere": return `sphere:${String(shape.radius)}`;
-    case "cylinder": return `cyl:${String(shape.radius)}:${String(shape.halfHeight)}`;
-    case "annulus": return `ann:${String(shape.innerRadius)}:${String(shape.outerRadius)}:${String(shape.halfHeight)}`;
-    case "obb": return `obb:${String(shape.halfX)}:${String(shape.halfY)}:${String(shape.halfZ)}`;
-    case "corridor": return `cor:${String(shape.length)}:${String(shape.halfWidth)}:${String(shape.halfHeight)}`;
-    case "cone": return `cone:${String(shape.radius)}:${String(shape.halfAngleRad)}:${String(shape.halfHeight)}`;
-  }
-}
-
-const clampDim = (v: number): number => Math.min(1e15, Math.max(1e-4, v));
-
-function geometryForShape(shape: VolumeShape): BufferGeometry {
-  switch (shape.shape) {
-    case "sphere": return new SphereGeometry(clampDim(shape.radius), 24, 16);
-    case "cylinder": return new CylinderGeometry(clampDim(shape.radius), clampDim(shape.radius), clampDim(shape.halfHeight) * 2, 24);
-    case "annulus": {
-      const inner = clampDim(shape.innerRadius);
-      const outer = Math.max(inner + 1e-4, clampDim(shape.outerRadius));
-      return new RingGeometry(inner, outer, 32).rotateX(-Math.PI / 2);
-    }
-    case "obb": return new BoxGeometry(clampDim(shape.halfX) * 2, clampDim(shape.halfY) * 2, clampDim(shape.halfZ) * 2);
-    case "corridor": {
-      const len = clampDim(shape.length);
-      return new BoxGeometry(clampDim(shape.halfWidth) * 2, clampDim(shape.halfHeight) * 2, len).translate(0, 0, len / 2);
-    }
-    case "cone": {
-      const half = Math.max(1e-4, Math.min(Math.PI, shape.halfAngleRad));
-      return new CircleGeometry(clampDim(shape.radius), 24, -Math.PI / 2 - half, half * 2).rotateX(-Math.PI / 2);
-    }
-  }
-}
-
-// Normalized 0..1 progress coordinate in local geometry space per VolumeShape (exact for all 6 shapes!).
-function shapeFillMetric(shape: VolumeShape) {
-  switch (shape.shape) {
-    case "sphere": return length(positionLocal).div(clampDim(shape.radius)).clamp(0, 1);
-    case "cylinder":
-    case "cone":
-      return length(positionLocal.xz).div(clampDim(shape.radius)).clamp(0, 1);
-    case "annulus": {
-      const inner = clampDim(shape.innerRadius);
-      const span = Math.max(1e-4, clampDim(shape.outerRadius) - inner);
-      return length(positionLocal.xz).sub(inner).div(span).clamp(0, 1);
-    }
-    case "obb":
-      return max(abs(positionLocal.x).div(clampDim(shape.halfX)), abs(positionLocal.z).div(clampDim(shape.halfZ))).clamp(0, 1);
-    case "corridor":
-      return positionLocal.z.div(clampDim(shape.length)).clamp(0, 1);
-  }
 }
 
 const assertUnit = (v: number, label: string): void => {

@@ -29,12 +29,13 @@ All client modules live under `kairos/client/*` and import `three/webgpu` (`peer
 - **`makeInputRouter`**: 1D/2D `AxisBinding` (`space: "basis" | "raw"`), `DiscreteBinding` (`actionIds` priority fallback + `bufferTicks`), `pointerLock`, `consumeLook()`, `consumeWheel()`, canvas-scoped `attachWindow(window, getTick, canvas)`.
 
 ```ts
-import { BoxGeometry, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene } from "three/webgpu";
+import { AnimationClip, BoxGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene } from "three/webgpu";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { makeInputRouter } from "kairos/client/input";
+import { makeLightRig } from "kairos/client/light";
 import { createFixedLoop, createKairosRenderer } from "kairos/client/renderer";
-import { makeCuePresenter, makeStage, makeVolumeOverlay } from "kairos/client/scene";
+import { makeCuePresenter, makeStage, makeVolumeOverlay, type LoadedModel } from "kairos/client/scene";
 import { makeVfx, type VfxOp } from "kairos/client/vfx";
 import { controllerId } from "kairos/protocol/ids";
 import { defineAction } from "kairos/sim/actions";
@@ -88,6 +89,11 @@ const DemoDash = defineAction({
   windows: [{ key: "active", fromTick: 0, toTick: 3 }],
 });
 
+const stubLoad = async (): Promise<LoadedModel> => ({
+  scene: new Group(),
+  animations: [new AnimationClip("idle", 1, []), new AnimationClip("fall", 0.5, [])],
+});
+
 export async function mountClient(container: HTMLElement): Promise<() => Promise<void>> {
   const world = makeWorld({
     plugins: [
@@ -111,6 +117,12 @@ export async function mountClient(container: HTMLElement): Promise<() => Promise
   });
   const scene = new Scene();
   const camera = new PerspectiveCamera(60, 16 / 9, 0.1, 200);
+  const lightRig = makeLightRig(scene, {
+    sun: { azimuth: 0.7, elevation: 0.9, color: 0xfff3de, intensity: 2.4 },
+    sky: 0x9ec5ff,
+    ground: 0x4b4238,
+    fog: { color: 0x9ec5ff, near: 35, far: 140 },
+  });
 
   // Shared geometry/material: mark `userData.shared = true`
   const sharedGeo = new BoxGeometry(1, 2, 1);
@@ -126,6 +138,7 @@ export async function mountClient(container: HTMLElement): Promise<() => Promise
       { id: "hero", url: "/hero.glb", clips: { idle: "/hero_idle.glb", fall: "/hero_fall.glb" } },
     ],
     builders: { runner: () => new Mesh(sharedGeo, sharedMat) },
+    load: stubLoad,
     clipOf: (w, ent) => (w.tags.has(ent, "fallen") ? { clip: "fall", loop: false } : "idle"),
   });
   stage.bind(world);
@@ -183,6 +196,7 @@ export async function mountClient(container: HTMLElement): Promise<() => Promise
     overlay.dispose();
     vfx.dispose();
     stage.dispose();
+    lightRig.dispose();
     sharedGeo.dispose();
     sharedMat.dispose();
     await renderer.dispose();

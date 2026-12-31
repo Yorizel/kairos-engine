@@ -40,20 +40,22 @@ export interface SoundReverbSpec {
   readonly mix?: number;
 }
 
-export type SoundDef =
-  | {
-      readonly layers: ReadonlyArray<SoundLayer>;
-      readonly reverb?: SoundReverbSpec;
-      readonly gain?: number;
-      readonly pitchJitter?: number;
-      readonly gainJitter?: number;
-    }
-  | {
-      readonly url: string;
-      readonly gain?: number;
-      readonly pitchJitter?: number;
-      readonly gainJitter?: number;
-    };
+export interface LayeredSoundDef {
+  readonly layers: ReadonlyArray<SoundLayer>;
+  readonly reverb?: SoundReverbSpec;
+  readonly gain?: number;
+  readonly pitchJitter?: number;
+  readonly gainJitter?: number;
+}
+
+export interface UrlSoundDef {
+  readonly url: string;
+  readonly gain?: number;
+  readonly pitchJitter?: number;
+  readonly gainJitter?: number;
+}
+
+export type SoundDef = LayeredSoundDef | UrlSoundDef;
 
 export interface SoundPlayOptions {
   readonly gain?: number;

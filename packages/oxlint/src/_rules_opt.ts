@@ -81,15 +81,34 @@ export const noWindowIndex: LintRule = {
 
 const CUE_PREFIX = /^(?:vfx|sfx)\./u;
 
+function isCueIdExpr(raw: AstNode | null | undefined): boolean {
+  const node = unwrapExpr(raw);
+  if (!node) return false;
+  if (node.type === "Identifier" && node.name === "cueId") return true;
+  if (node.type === "MemberExpression") return propName(node.property, node.computed) === "cueId";
+  if (node.type === "CallExpression") {
+    const callee = unwrapExpr(node.callee);
+    return callee?.type === "MemberExpression" && propName(callee.property, callee.computed) === "cueIdAt";
+  }
+  return false;
+}
+
 export const noCueBranch: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow if/switch branching on cue strings (`vfx.*`/`sfx.*`); use a declarative cue table." } },
+  meta: { type: "problem", docs: { description: "Disallow if/switch branching on cueId or cue strings (`vfx.*`/`sfx.*`); use a declarative cue table." } },
   create(context): RuleVisitor {
     return {
       BinaryExpression(node): void {
         if (node.operator !== "===" && node.operator !== "!==" && node.operator !== "==" && node.operator !== "!=") return;
-        const str = staticString(node.left) ?? staticString(node.right);
-        if (str !== undefined && CUE_PREFIX.test(str)) {
+        const leftStr = staticString(node.left);
+        const rightStr = staticString(node.right);
+        const str = leftStr ?? rightStr;
+        if (str !== undefined && (CUE_PREFIX.test(str) || isCueIdExpr(node.left) || isCueIdExpr(node.right))) {
           context.report({ node, message: `Branching on cue ID '${str}' is forbidden. Map cue IDs in a declarative table.` });
+        }
+      },
+      SwitchStatement(node): void {
+        if (isCueIdExpr(node.discriminant)) {
+          context.report({ node, message: "Switching on cueId is forbidden. Map cue IDs in a declarative CuePresenter table." });
         }
       },
       SwitchCase(node): void {
