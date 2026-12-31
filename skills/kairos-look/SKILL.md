@@ -69,7 +69,13 @@ export function verifyLookAndSound(): void {
 }
 ```
 
-## 4. Mandatory Visual Gate (Run in Order)
+## 4. Hardware Budget (ThinkPad T480 / Intel UHD 620 Default)
+`createKairosRenderer` ships low-end GPU defaults out of the box: `antialias: false` + post **FXAA**, `maxPixelRatio: 1.5`, **Bloom at `0.25×` resolution**, and **DRS** (`[1, 0.85, 0.75, 0.6]` with automatic CPU-bound guard). Keep every game within the T480 budget:
+- **Draw calls:** `<= 150` per frame — call `instanceStatic(root)` (`kairos/client/scene`) to collapse repeated static props/foliage/tiles into single `InstancedMesh`es!
+- **Lights:** `<= 4` active `PointLight`s total (`makeStage` defaults to `2` + `makeVfx` defaults to `2` = `4` total; opt-in `maxLights` on either).
+- **Textures:** WebP `<= 1024×1024` inside GLBs.
+
+## 5. Mandatory Visual Gate (Run in Order)
 1. **`kairos inspect <asset.glb>`** — verify clip names, bone hierarchy, `minY`, `height`, triangle budget, and emissive materials before wiring into `makeStage`.
 2. **`auditScene(scene, camera, { focus })`** — run inside `bun test` (0 GPU) to catch unlit scenes, empty meshes, NaN matrices, blown emissives, near-camera VFX, offscreen or occluded focus.
 3. **`kairos shot --entry <shot.ts> --out <dir>`** — render real headless WebGPU PNG frames via optional Dawn (`bun-webgpu`, zero Chrome) and inspect the PNGs directly.

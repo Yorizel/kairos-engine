@@ -15,7 +15,7 @@ import type { CueQueue } from "../sim/_cues.ts";
 import { Attached, Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
 import {
-  attachGlbClips, geometryForShape, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,
+  attachGlbClips, geometryForShape, instanceStatic, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,
   playClipSpec, shapeCacheKey, shapeFillMetric, stepRecoilPivot, type AnimEntryState,
   type EntityLightCandidate, type FlashSpec, type FlashState, type RecoilSpec, type RecoilState, type StageClipSpec,
 } from "./_scene_anim.ts";
@@ -24,7 +24,7 @@ import type { FxClock } from "./fx-clock.ts";
 import type { SoundBank } from "./sound.ts";
 import type { VfxOp, VfxSystem } from "./vfx.ts";
 
-export type { FlashSpec, RecoilSpec, StageClipSpec };
+export { instanceStatic, type FlashSpec, type RecoilSpec, type StageClipSpec };
 export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
 export interface VisualPose { readonly x: number; readonly y: number; readonly z: number; readonly yaw: number }
 export interface LoadedModel { readonly scene: Object3D; readonly animations: ReadonlyArray<AnimationClip> }
@@ -50,6 +50,8 @@ export interface StageOptions {
   readonly onLoadError?: (url: string, error: unknown) => void;
   readonly clipOf?: (world: World, entity: EntityId) => StageClipSpec | undefined;
   readonly focusPoint?: () => { readonly x: number; readonly z: number };
+  /** Fixed PointLight pool size for VisualAsset.light (default 2 for T480 budget; 2 stage + 2 VFX = 4 total). */
+  readonly maxLights?: number;
 }
 
 export interface Stage {
@@ -320,7 +322,7 @@ export function makeStage(options: StageOptions): Stage {
   const sharedMats = new WeakMap<EmissiveMaterial, SharedMaterialTrack>();
   const resourceRefs = new WeakMap<{ dispose(): void }, number>();
   const sharedResources = new WeakSet<object>();
-  const lightPool = makeStageLightPool(options.scene);
+  const lightPool = makeStageLightPool(options.scene, options.maxLights);
   const lightCandidates: EntityLightCandidate[] = [];
   const tmpWorldPos = new Vector3();
   const ref: { world?: World } = {};

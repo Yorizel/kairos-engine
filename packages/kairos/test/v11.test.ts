@@ -22,7 +22,9 @@ import {
   SpriteMaterial,
 } from "three/webgpu";
 import { makeLightRig } from "kairos/client/light";
-import { makeStage } from "kairos/client/scene";
+import { createDrsController } from "kairos/client/renderer";
+import { instanceStatic, makeStage } from "kairos/client/scene";
+import { makeVfx } from "kairos/client/vfx";
 import { controllerId } from "kairos/protocol/ids";
 import { defineAction } from "kairos/sim/actions";
 import { Col, Component, Transform, Visual } from "kairos/sim/columns";
@@ -365,5 +367,97 @@ describe("v0.11.0 Headless Agent Eye (inspect, auditScene, encodePng), strict ma
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("v0.11.1 T480 performance defaults: DRS steps + CPU guard + backoff, instanceStatic, VFX 2 default PointLights & addUpdateRange", () => {
+    // 1. DRS controller: drop >18.5ms, GPU-bound improvement keeps drop, stable <14.5ms steps back up after 10s, backoff doubles on re-drop!
+    const drs = createDrsController({ windowFrames: 5 });
+    expect(drs.scale).toBe(1);
+    const feedWindow = (ms: number, tSec: number): number | undefined => {
+      const res: { scale: number | undefined } = { scale: undefined };
+      for (let i = 0; i < 5; i += 1) {
+        const s = drs.sample(ms, tSec + i * 0.02);
+        if (s !== undefined) res.scale = s;
+      }
+      return res.scale;
+    };
+    // GPU-bound drop: 22ms -> drops to 0.85, then improves to 16ms (>8% gain -> stays at 0.85!)
+    expect(feedWindow(22, 1.0)).toBe(0.85);
+    expect(feedWindow(16, 2.5)).toBeUndefined();
+    expect(drs.scale).toBe(0.85);
+    expect(drs.cpuLocked).toBe(false);
+
+    // Stable at 60Hz vsync (16.67ms!) for 10s -> steps back up to 1.0!
+    expect(feedWindow(16.67, 5.0)).toBeUndefined();
+    expect(feedWindow(16.67, 13.0)).toBe(1);
+    expect(drs.scale).toBe(1);
+
+    // Tab sleep (>250ms frame gap) resets window cleanly without false drop!
+    expect(drs.sample(5000, 14.0)).toBeUndefined();
+    expect(drs.scale).toBe(1);
+
+    // Drop again right after stepping up -> doubles up-cooldown to 20s, and if frame time DOES NOT improve >= 8% -> CPU guard reverts & locks 30s!
+    expect(feedWindow(22, 15.0)).toBe(0.85);
+    expect(feedWindow(21, 16.5)).toBe(1); // only 4.5% gain (< 8%) -> reverted to 1 and CPU-locked for 30s!
+    expect(drs.cpuLocked).toBe(true);
+    expect(feedWindow(25, 25.0)).toBeUndefined(); // still locked!
+    expect(feedWindow(25, 48.0)).toBe(0.85); // unlocked after 30s!
+
+    // 2. instanceStatic(root): collapses 150 identical meshes into 1 InstancedMesh, prunes hidden/dynamic ancestors, skips mirrored scale & preserves renderOrder!
+    const root = new Group();
+    root.position.set(10, 0, 0);
+    const sharedGeo = new BoxGeometry(1, 1, 1);
+    const sharedMat = new MeshStandardMaterial({ color: 0x336633 });
+    for (let i = 0; i < 150; i += 1) {
+      const m = new Mesh(sharedGeo, sharedMat);
+      m.position.set(i, 0, 0);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      m.renderOrder = 3;
+      root.add(m);
+    }
+    const hiddenGroup = new Group();
+    hiddenGroup.visible = false;
+    hiddenGroup.add(new Mesh(sharedGeo, sharedMat), new Mesh(sharedGeo, sharedMat));
+    root.add(hiddenGroup);
+
+    const dynamicGroup = new Group();
+    dynamicGroup.userData.dynamic = true;
+    dynamicGroup.add(new Mesh(sharedGeo, sharedMat), new Mesh(sharedGeo, sharedMat));
+    root.add(dynamicGroup);
+
+    const mirrored = new Mesh(sharedGeo, sharedMat);
+    mirrored.scale.set(-1, 1, 1); // negative determinant!
+    root.add(mirrored);
+
+    const soloMesh = new Mesh(new BoxGeometry(2, 2, 2), new MeshBasicMaterial());
+    root.add(soloMesh);
+
+    const collapsed = instanceStatic(root);
+    expect(collapsed).toBe(150);
+    const instanced = root.children.filter((c): c is InstancedMesh => c instanceof InstancedMesh);
+    expect(instanced.length).toBe(1);
+    expect(instanced[0]?.count).toBe(150);
+    expect(instanced[0]?.castShadow).toBe(true);
+    expect(instanced[0]?.renderOrder).toBe(3);
+    expect(hiddenGroup.children.length).toBe(2);
+    expect(dynamicGroup.children.length).toBe(2);
+    expect(root.children.includes(mirrored)).toBe(true);
+    expect(root.children.includes(soloMesh)).toBe(true);
+    const m4 = new Matrix4();
+    instanced[0]?.getMatrixAt(42, m4);
+    expect(m4.elements[12]).toBeCloseTo(42, 5); // local to root!
+
+    // 3. VFX defaults to 2 PointLights (opt-in maxLights) + bounded addUpdateRange!
+    const vfxScene = new Scene();
+    const cam = new PerspectiveCamera(55, 16 / 9, 0.1, 100);
+    const vfx = makeVfx({ scene: vfxScene });
+    const lightChildren = vfxScene.children.filter((c) => c.type === "PointLight");
+    expect(lightChildren.length).toBe(2);
+    vfx.play([{ kind: "burst", count: 3, speed: 2, size: [0.3, 0.1], color: 0xffffff, life: 0.5 }], { x: 0, y: 1, z: 0 });
+    vfx.step(0.016, cam);
+    const batchMesh = vfxScene.children.find((c): c is InstancedMesh => c instanceof InstancedMesh);
+    expect(batchMesh?.instanceMatrix.updateRanges).toEqual([{ start: 0, count: 48 }]); // 3 * 16!
+    vfx.dispose();
   });
 });

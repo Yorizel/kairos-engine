@@ -1,9 +1,11 @@
-// kairos/client/renderer — WebGPU-first Three.js r188 renderer (shadows + ACES tone mapping on by default, post-bloom `compose`, safe device-lost) & FixedLoop.
+// kairos/client/renderer — WebGPU-first Three.js r188 renderer: economic T480 defaults (antialias:false + FXAA, maxPixelRatio:1.5,
+// Bloom 0.25x, single composable pipeline scene -> bloom -> compose -> fxaa, DRS [1, 0.85, 0.75, 0.6] with CPU guard) & FixedLoop.
 
 import { Predicate } from "effect";
 import { ACESFilmicToneMapping, Node, RenderPipeline, WebGPURenderer, type PerspectiveCamera, type Scene } from "three/webgpu";
-import { pass } from "three/tsl";
+import { pass, renderOutput, rtt } from "three/tsl";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
+import { fxaa } from "three/addons/tsl/display/FXAANode.js";
 
 export type RendererBackend = "webgpu" | "webgl2";
 
@@ -11,6 +13,154 @@ export interface BloomOptions {
   readonly strength?: number;
   readonly radius?: number;
   readonly threshold?: number;
+  readonly resolutionScale?: number;
+}
+
+export interface DrsOptions {
+  readonly steps?: ReadonlyArray<number>;
+  readonly windowFrames?: number;
+  readonly downThresholdMs?: number;
+  readonly upThresholdMs?: number;
+  readonly minStepIntervalSec?: number;
+  readonly upStableSec?: number;
+  readonly cpuGuardMinGain?: number;
+  readonly cpuLockSec?: number;
+}
+
+export interface DrsController {
+  readonly scale: number;
+  readonly stepIndex: number;
+  readonly cpuLocked: boolean;
+  /** Feed frame duration in ms and monotonic clock in seconds; returns new scale when a step change occurs, or undefined. */
+  sample(frameMs: number, nowSec: number): number | undefined;
+  reset(): void;
+}
+
+const DEFAULT_DRS_STEPS = [1, 0.85, 0.75, 0.6] as const;
+
+function medianOf(arr: ReadonlyArray<number>): number {
+  const sorted = arr.toSorted((a, b) => a - b);
+  const mid = sorted.length >>> 1;
+  return (sorted.length & 1) === 1 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) * 0.5;
+}
+
+interface DrsState {
+  idx: number;
+  lastChangeSec: number;
+  stableSinceSec: number;
+  upWaitSec: number;
+  lockedUntilSec: number;
+  pendingBaselineMs: number | undefined;
+  steppedUpAtSec: number;
+}
+
+function evaluateDrsWindow(
+  med: number,
+  nowSec: number,
+  st: DrsState,
+  cfg: { readonly steps: ReadonlyArray<number>; readonly downMs: number; readonly upMs: number; readonly minInterval: number; readonly baseUpWait: number; readonly cpuGain: number; readonly cpuLock: number },
+): number | undefined {
+  // 1. CPU guard check after a recent drop: if frame time did NOT improve by >= cpuGain (8%), revert and lock 30s!
+  if (st.pendingBaselineMs !== undefined) {
+    const improved = med <= st.pendingBaselineMs * (1 - cfg.cpuGain);
+    st.pendingBaselineMs = undefined;
+    if (!improved && st.idx > 0) {
+      st.idx -= 1;
+      st.lastChangeSec = nowSec;
+      st.lockedUntilSec = nowSec + cfg.cpuLock;
+      st.stableSinceSec = nowSec;
+      return cfg.steps[st.idx];
+    }
+  }
+  if (nowSec < st.lockedUntilSec || nowSec - st.lastChangeSec < cfg.minInterval) return undefined;
+  // 2. Step down if median exceeds budget
+  if (med > cfg.downMs) {
+    st.stableSinceSec = nowSec;
+    if (st.idx + 1 >= cfg.steps.length) return undefined;
+    // Double up-cooldown only if dropping shortly after stepping up (within 15s)
+    if (nowSec - st.steppedUpAtSec <= 15) st.upWaitSec = Math.min(60, st.upWaitSec * 2);
+    st.steppedUpAtSec = -1e9;
+    st.pendingBaselineMs = med;
+    st.idx += 1;
+    st.lastChangeSec = nowSec;
+    return cfg.steps[st.idx];
+  }
+  // 3. Step up after stable window below upThresholdMs (17.2ms works on 60Hz vsync 16.67ms!)
+  if (med <= cfg.upMs) {
+    if (nowSec - st.stableSinceSec >= 30) st.upWaitSec = cfg.baseUpWait;
+    if (st.idx > 0 && nowSec - st.stableSinceSec >= st.upWaitSec) {
+      st.idx -= 1;
+      st.lastChangeSec = nowSec;
+      st.stableSinceSec = nowSec;
+      st.steppedUpAtSec = nowSec;
+      return cfg.steps[st.idx];
+    }
+    return undefined;
+  }
+  st.stableSinceSec = nowSec;
+  return undefined;
+}
+
+export function createDrsController(options: DrsOptions = {}): DrsController {
+  const steps = options.steps ?? DEFAULT_DRS_STEPS;
+  if (steps.length === 0 || steps.some((s) => !Number.isFinite(s) || s <= 0 || s > 1)) {
+    throw new RangeError("DRS steps must be non-empty finite scales in (0, 1]");
+  }
+  const cfg = {
+    steps,
+    windowFrames: Math.max(5, Math.floor(options.windowFrames ?? 45)),
+    downMs: options.downThresholdMs ?? 18.5,
+    upMs: options.upThresholdMs ?? 17.2,
+    minInterval: options.minStepIntervalSec ?? 1.0,
+    baseUpWait: options.upStableSec ?? 10.0,
+    cpuGain: options.cpuGuardMinGain ?? 0.08,
+    cpuLock: options.cpuLockSec ?? 30.0,
+  };
+  const samples: number[] = [];
+  const st: DrsState = {
+    idx: 0,
+    lastChangeSec: -1e9,
+    stableSinceSec: 0,
+    upWaitSec: cfg.baseUpWait,
+    lockedUntilSec: -1e9,
+    pendingBaselineMs: undefined,
+    steppedUpAtSec: -1e9,
+  };
+  const clockRef = { lastNow: -1e9 };
+
+  return {
+    get scale(): number { return steps[st.idx] ?? 1; },
+    get stepIndex(): number { return st.idx; },
+    get cpuLocked(): boolean { return clockRef.lastNow < st.lockedUntilSec; },
+    sample(frameMs: number, nowSec: number): number | undefined {
+      if (!Number.isFinite(frameMs) || frameMs < 0 || !Number.isFinite(nowSec)) return undefined;
+      if (clockRef.lastNow === -1e9) st.stableSinceSec = nowSec;
+      clockRef.lastNow = nowSec;
+      // Tab blur / background throttling guard (>250ms gap resets window & stability timer without false drops!)
+      if (frameMs > 250) {
+        samples.length = 0;
+        st.pendingBaselineMs = undefined;
+        st.stableSinceSec = nowSec;
+        return undefined;
+      }
+      samples.push(frameMs);
+      if (samples.length < cfg.windowFrames) return undefined;
+      const med = medianOf(samples);
+      samples.length = 0;
+      return evaluateDrsWindow(med, nowSec, st, cfg);
+    },
+    reset(): void {
+      samples.length = 0;
+      st.idx = 0;
+      st.lastChangeSec = -1e9;
+      st.stableSinceSec = 0;
+      st.upWaitSec = cfg.baseUpWait;
+      st.lockedUntilSec = -1e9;
+      st.pendingBaselineMs = undefined;
+      st.steppedUpAtSec = -1e9;
+      clockRef.lastNow = -1e9;
+    },
+  };
 }
 
 export interface KairosRendererOptions {
@@ -20,11 +170,13 @@ export interface KairosRendererOptions {
   readonly width?: number;
   readonly height?: number;
   readonly antialias?: boolean;
+  readonly fxaa?: boolean;
   readonly maxPixelRatio?: number;
   readonly shadows?: boolean;
   readonly exposure?: number;
   readonly bloom?: boolean | BloomOptions;
   readonly compose?: (frame: Node) => Node;
+  readonly drs?: boolean | DrsOptions;
   readonly onDeviceLost?: (reason: string) => void;
 }
 
@@ -32,6 +184,7 @@ export interface KairosRenderer {
   readonly renderer: WebGPURenderer;
   readonly backend: RendererBackend;
   readonly canvas: HTMLCanvasElement;
+  readonly drsScale: number;
   render(scene: Scene, camera: PerspectiveCamera): void;
   resize(width: number, height: number, camera?: PerspectiveCamera): void;
   dispose(): Promise<void>;
@@ -43,13 +196,21 @@ function detectBackend(renderer: WebGPURenderer): RendererBackend {
   return "webgl2";
 }
 
-function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): { readonly strength: number; readonly radius: number; readonly threshold: number } | undefined {
+interface ResolvedBloom {
+  readonly strength: number;
+  readonly radius: number;
+  readonly threshold: number;
+  readonly resolutionScale: number;
+}
+
+function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): ResolvedBloom | undefined {
   if (bloomOpt === undefined || bloomOpt === false) return undefined;
-  if (bloomOpt === true) return { strength: 0.45, radius: 0.35, threshold: 0.85 };
+  if (bloomOpt === true) return { strength: 0.45, radius: 0.35, threshold: 0.85, resolutionScale: 0.25 };
   return {
     strength: bloomOpt.strength ?? 0.45,
     radius: bloomOpt.radius ?? 0.35,
     threshold: bloomOpt.threshold ?? 0.85,
+    resolutionScale: Math.max(0.125, Math.min(1, bloomOpt.resolutionScale ?? 0.25)),
   };
 }
 
@@ -58,33 +219,30 @@ interface PipelineHandle {
   dispose(): void;
 }
 
-function buildPostPipeline(
-  renderer: WebGPURenderer,
-  scene: Scene,
-  camera: PerspectiveCamera,
-  bloomCfg: { readonly strength: number; readonly radius: number; readonly threshold: number } | undefined,
-  compose: ((frame: Node) => Node) | undefined,
-): PipelineHandle {
+interface PostPipelineSpec {
+  readonly bloomCfg: ResolvedBloom | undefined;
+  readonly compose: ((frame: Node) => Node) | undefined;
+  readonly useFxaa: boolean;
+}
+
+function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: PerspectiveCamera, spec: PostPipelineSpec): PipelineHandle {
   const scenePass = pass(scene, camera);
   const sceneColor = scenePass.getTextureNode("output");
-  const bloomPass = bloomCfg === undefined ? undefined : bloom(sceneColor, bloomCfg.strength, bloomCfg.radius, bloomCfg.threshold);
-  const withBloom: unknown = bloomPass === undefined ? sceneColor : bloomPass.add(sceneColor);
-  if (!(withBloom instanceof Node)) {
-    bloomPass?.dispose();
-    scenePass.dispose();
-    throw new RangeError("Failed to compose RenderPipeline outputNode");
-  }
-  const finalOut: unknown = compose === undefined ? withBloom : compose(withBloom);
-  if (!(finalOut instanceof Node)) {
-    bloomPass?.dispose();
-    scenePass.dispose();
-    throw new RangeError("compose(frame) must return a Three.js TSL Node");
-  }
+  const bloomPass = spec.bloomCfg === undefined ? undefined : bloom(sceneColor, spec.bloomCfg.strength, spec.bloomCfg.radius, spec.bloomCfg.threshold);
+  if (bloomPass !== undefined && spec.bloomCfg !== undefined) bloomPass.setResolutionScale(spec.bloomCfg.resolutionScale);
+  const withBloom = bloomPass === undefined ? sceneColor : bloomPass.add(sceneColor);
+  const withCompose = spec.compose === undefined ? withBloom : spec.compose(withBloom);
+  // FXAA requires tone-mapped sRGB input: run renderOutput -> rtt -> fxaa, set outputColorTransform = false, and dispose RTT cleanly!
+  const rendered: unknown = spec.useFxaa ? renderOutput(withCompose) : undefined;
+  const fxaaRtt = rendered instanceof Node ? rtt(rendered) : undefined;
+  const finalOut = fxaaRtt instanceof Node ? fxaa(fxaaRtt) : withCompose;
   const pipeline = new RenderPipeline(renderer, finalOut);
+  pipeline.outputColorTransform = !spec.useFxaa;
   return {
     pipeline,
     dispose(): void {
       pipeline.dispose();
+      fxaaRtt?.dispose();
       bloomPass?.dispose();
       scenePass.dispose();
     },
@@ -112,13 +270,15 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   if (options.container === undefined && options.canvas === undefined) {
     throw new RangeError("createKairosRenderer requires options.container or options.canvas");
   }
-  const maxDpr = options.maxPixelRatio ?? 2;
+  const useMsaa = options.antialias === true;
+  const useFxaa = options.fxaa ?? !useMsaa;
+  const baseDpr = Math.min(globalThis.devicePixelRatio || 1, options.maxPixelRatio ?? 1.5);
   const renderer = new WebGPURenderer({
-    antialias: options.antialias ?? true,
+    antialias: useMsaa,
     ...(options.canvas === undefined ? {} : { canvas: options.canvas }),
     ...(options.device === undefined ? {} : { device: options.device }),
   });
-  renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, maxDpr));
+  renderer.setPixelRatio(baseDpr);
   renderer.shadowMap.enabled = options.shadows !== false;
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = options.exposure ?? 1.0;
@@ -137,7 +297,11 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   attachDeviceLost(renderer, options.onDeviceLost);
 
   const bloomCfg = resolveBloomConfig(options.bloom);
-  const needsPipeline = bloomCfg !== undefined || options.compose !== undefined;
+  const postSpec: PostPipelineSpec = { bloomCfg, compose: options.compose, useFxaa };
+  const needsPipeline = bloomCfg !== undefined || options.compose !== undefined || useFxaa;
+  const drs = options.drs === false ? undefined : createDrsController(Predicate.isObject(options.drs) ? options.drs : {});
+  const frameRef = { lastMs: -1 };
+
   const pipelineState: { handle: PipelineHandle | undefined; scene: Scene | undefined; camera: PerspectiveCamera | undefined } = {
     handle: undefined,
     scene: undefined,
@@ -156,7 +320,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
       return pipelineState.handle.pipeline;
     }
     disposePipeline();
-    const handle = buildPostPipeline(renderer, scene, camera, bloomCfg, options.compose);
+    const handle = buildPostPipeline(renderer, scene, camera, postSpec);
     pipelineState.handle = handle;
     pipelineState.scene = scene;
     pipelineState.camera = camera;
@@ -167,7 +331,16 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     renderer,
     backend: detectBackend(renderer),
     canvas,
+    get drsScale(): number { return drs?.scale ?? 1; },
     render(scene: Scene, camera: PerspectiveCamera): void {
+      if (drs !== undefined) {
+        const nowMs = performance.now();
+        if (frameRef.lastMs >= 0) {
+          const nextScale = drs.sample(nowMs - frameRef.lastMs, nowMs / 1000);
+          if (nextScale !== undefined) renderer.setPixelRatio(baseDpr * nextScale);
+        }
+        frameRef.lastMs = nowMs;
+      }
       if (needsPipeline) {
         getOrBuildPipeline(scene, camera).render();
         return;

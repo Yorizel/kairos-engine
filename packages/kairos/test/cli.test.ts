@@ -80,6 +80,7 @@ describe("kairos/cli/app", () => {
       "three/webgpu",
       "three/tsl",
       "three/addons/tsl/display/BloomNode.js",
+      "three/addons/tsl/display/FXAANode.js",
       "three/addons/utils/SkeletonUtils.js",
     ]);
 

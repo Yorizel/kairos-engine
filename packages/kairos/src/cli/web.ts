@@ -10,7 +10,13 @@ import type { ResolvedAppConfig } from "./app.ts";
 const BUILD_MARKER_FILE = ".kairos-build";
 const SHARED_VITE_RESOLVE = { dedupe: ["three", "effect"] };
 export const DEV_OPTIMIZE_DEPS = {
-  include: ["three/webgpu", "three/tsl", "three/addons/tsl/display/BloomNode.js", "three/addons/utils/SkeletonUtils.js"],
+  include: [
+    "three/webgpu",
+    "three/tsl",
+    "three/addons/tsl/display/BloomNode.js",
+    "three/addons/tsl/display/FXAANode.js",
+    "three/addons/utils/SkeletonUtils.js",
+  ],
 };
 
 function escapeHtml(raw: string): string {

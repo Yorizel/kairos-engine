@@ -8,17 +8,22 @@ import {
   CircleGeometry,
   Color,
   CylinderGeometry,
+  InstancedMesh,
   LoopOnce,
   LoopRepeat,
+  Matrix4,
   PointLight,
   RingGeometry,
   SphereGeometry,
   type AnimationAction,
   type BufferGeometry,
   type Group,
+  type Material,
+  type Mesh,
   type Object3D,
   type Scene,
 } from "three/webgpu";
+import { Predicate } from "effect";
 import { abs, length, max, positionLocal } from "three/tsl";
 import type { EntityId } from "../protocol/ids.ts";
 import type { VolumeShape } from "../protocol/volume.ts";
@@ -248,8 +253,6 @@ export interface StageLightPool {
   dispose(): void;
 }
 
-const FIXED_STAGE_LIGHTS = 8;
-
 export interface ExternalClipLoaded {
   readonly key: string;
   readonly clipName: string | undefined;
@@ -349,9 +352,100 @@ export function shapeFillMetric(shape: VolumeShape) {
   }
 }
 
-export function makeStageLightPool(scene: Scene): StageLightPool {
+interface StaticBucket {
+  readonly geo: BufferGeometry;
+  readonly mat: Material;
+  readonly key: string;
+  readonly castShadow: boolean;
+  readonly receiveShadow: boolean;
+  readonly renderOrder: number;
+  readonly layerMask: number;
+  readonly frustumCulled: boolean;
+  readonly meshes: Mesh[];
+}
+
+const isPrunedSubtree = (node: Object3D): boolean =>
+  !node.visible ||
+  node.animations.length > 0 ||
+  (Predicate.isObject(node.userData) && node.userData.dynamic === true);
+
+const isCollapsibleMesh = (node: Object3D): node is Mesh =>
+  Predicate.isObject(node) &&
+  "isMesh" in node && node.isMesh === true &&
+  !("isSkinnedMesh" in node && node.isSkinnedMesh === true) &&
+  !("isInstancedMesh" in node && node.isInstancedMesh === true) &&
+  node.children.length === 0 &&
+  node.customDepthMaterial === undefined &&
+  !("morphTargetInfluences" in node && Array.isArray(node.morphTargetInfluences) && node.morphTargetInfluences.length > 0);
+
+export function instanceStatic(root: Object3D): number {
+  root.updateMatrixWorld(true);
+  const invRoot = root.matrixWorld.clone().invert();
+  const localMat = new Matrix4();
+  const byGeo = new Map<BufferGeometry, Map<Material, Map<string, StaticBucket>>>();
+  const buckets: StaticBucket[] = [];
+
+  function walk(node: Object3D): void {
+    if (node !== root && isPrunedSubtree(node)) return;
+    if (node !== root && isCollapsibleMesh(node) && !Array.isArray(node.material)) {
+      localMat.multiplyMatrices(invRoot, node.matrixWorld);
+      // Skip mirrored (negative-determinant) meshes so Three.js front-face winding stays accurate!
+      if (localMat.determinant() >= 0) {
+        const byMat = byGeo.get(node.geometry) ?? new Map<Material, Map<string, StaticBucket>>();
+        byGeo.set(node.geometry, byMat);
+        const byState = byMat.get(node.material) ?? new Map<string, StaticBucket>();
+        byMat.set(node.material, byState);
+        const key = `${node.castShadow ? 1 : 0}|${node.receiveShadow ? 1 : 0}|${String(node.renderOrder)}|${String(node.layers.mask)}|${node.frustumCulled ? 1 : 0}`;
+        const existing = byState.get(key);
+        if (existing !== undefined) {
+          existing.meshes.push(node);
+        } else {
+          const created: StaticBucket = {
+            geo: node.geometry, mat: node.material, key,
+            castShadow: node.castShadow, receiveShadow: node.receiveShadow,
+            renderOrder: node.renderOrder, layerMask: node.layers.mask, frustumCulled: node.frustumCulled,
+            meshes: [node],
+          };
+          byState.set(key, created);
+          buckets.push(created);
+        }
+      }
+      return;
+    }
+    for (const child of node.children.slice()) walk(child);
+  }
+
+  walk(root);
+  const collapsed = { count: 0 };
+  for (const b of buckets) {
+    if (b.meshes.length < 2) continue;
+    const inst = new InstancedMesh(b.geo, b.mat, b.meshes.length);
+    inst.castShadow = b.castShadow;
+    inst.receiveShadow = b.receiveShadow;
+    inst.renderOrder = b.renderOrder;
+    inst.layers.mask = b.layerMask;
+    inst.frustumCulled = b.frustumCulled;
+    for (let i = 0; i < b.meshes.length; i += 1) {
+      const m = b.meshes[i];
+      if (m === undefined) continue;
+      localMat.multiplyMatrices(invRoot, m.matrixWorld);
+      inst.setMatrixAt(i, localMat);
+      m.removeFromParent();
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+    root.add(inst);
+    collapsed.count += b.meshes.length;
+  }
+  return collapsed.count;
+}
+
+const DEFAULT_STAGE_LIGHTS = 2;
+
+export function makeStageLightPool(scene: Scene, maxLights = DEFAULT_STAGE_LIGHTS): StageLightPool {
+  const poolSize = Math.max(0, Math.floor(maxLights));
   // Always keep visible = true and drive only intensity so Three.js LightsNode never invalidates shader caches!
-  const lights: PointLight[] = Array.from({ length: FIXED_STAGE_LIGHTS }, () => {
+  const lights: PointLight[] = Array.from({ length: poolSize }, () => {
     const l = new PointLight(0xffffff, 0, 10);
     l.visible = true;
     scene.add(l);
@@ -360,14 +454,15 @@ export function makeStageLightPool(scene: Scene): StageLightPool {
 
   return {
     sync(candidates, focusX, focusZ): void {
-      const sorted = candidates.length <= FIXED_STAGE_LIGHTS
+      if (poolSize === 0) return;
+      const sorted = candidates.length <= poolSize
         ? candidates
         : candidates.toSorted((a, b) => {
             const da = (a.x - focusX) ** 2 + (a.z - focusZ) ** 2;
             const db = (b.x - focusX) ** 2 + (b.z - focusZ) ** 2;
             return da === db ? a.entity - b.entity : da - db;
           });
-      for (let i = 0; i < FIXED_STAGE_LIGHTS; i += 1) {
+      for (let i = 0; i < poolSize; i += 1) {
         const l = lights[i];
         if (l === undefined) continue;
         const c = sorted[i];

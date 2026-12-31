@@ -122,6 +122,8 @@ export interface VfxOptions {
   readonly textures?: Readonly<Record<string, Texture>>;
   readonly shapes?: Readonly<Record<string, BufferGeometry>>;
   readonly capacityPerBatch?: number;
+  /** Fixed PointLight pool size (default 2 for Intel UHD 620 / low-end GPU efficiency). */
+  readonly maxLights?: number;
   readonly seed?: number;
 }
 
@@ -177,7 +179,7 @@ interface VfxScratch {
   readonly col: Color;
 }
 
-const FIXED_LIGHT_COUNT = 4;
+const DEFAULT_LIGHT_COUNT = 2;
 const X_AXIS = new Vector3(1, 0, 0);
 const Y_AXIS = new Vector3(0, 1, 0);
 const Z_AXIS = new Vector3(0, 0, 1);
@@ -326,9 +328,19 @@ function stepBatch(batch: VfxBatch, dt: number, camera: PerspectiveCamera, sc: V
   }
   live.length = cursor.write;
   mesh.count = cursor.write;
-  mesh.instanceMatrix.needsUpdate = true;
-  opacityAttr.needsUpdate = true;
-  if (mesh.instanceColor !== null) mesh.instanceColor.needsUpdate = true;
+  if (cursor.write > 0) {
+    mesh.instanceMatrix.clearUpdateRanges();
+    mesh.instanceMatrix.addUpdateRange(0, cursor.write * 16);
+    mesh.instanceMatrix.needsUpdate = true;
+    opacityAttr.clearUpdateRanges();
+    opacityAttr.addUpdateRange(0, cursor.write);
+    opacityAttr.needsUpdate = true;
+    if (mesh.instanceColor !== null) {
+      mesh.instanceColor.clearUpdateRanges();
+      mesh.instanceColor.addUpdateRange(0, cursor.write * 3);
+      mesh.instanceColor.needsUpdate = true;
+    }
+  }
 }
 
 interface RibbonSample {
@@ -449,7 +461,9 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   const batches = new Map<string, VfxBatch>();
   const ribbons = new Set<VfxRibbon>();
   const trailTimers = new WeakMap<VfxTrailRule, Map<EntityId, number>>();
-  const lights: LightSlot[] = Array.from({ length: FIXED_LIGHT_COUNT }, () => {
+  const lightCount = options.maxLights ?? DEFAULT_LIGHT_COUNT;
+  if (!Number.isInteger(lightCount) || lightCount < 0) throw new RangeError(`Invalid VFX maxLights: ${String(lightCount)}`);
+  const lights: LightSlot[] = Array.from({ length: lightCount }, () => {
     const light = new PointLight(0xffffff, 0, 14);
     options.scene.add(light);
     return { light, age: 1, life: 1, peak: 0 };
@@ -552,6 +566,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   function emitOneOp(op: VfxOp, at: VfxAt): void {
     const color = op.color === "tint" ? (at.tint ?? 0xffffff) : op.color;
     if (op.kind === "light") {
+      if (lights.length === 0) return;
       const slot = lights[state.lightCursor % lights.length];
       state.lightCursor = (state.lightCursor + 1) % lights.length;
       if (slot === undefined) return;
