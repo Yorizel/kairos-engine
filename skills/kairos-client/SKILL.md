@@ -8,9 +8,11 @@ description: Build a Kairos Engine WebGPU 3D client and HUD using three/webgpu, 
 All client modules live under `kairos/client/*` and import `three/webgpu` (`peerDependency`) directly — **zero `adapters/`**, **zero geometry/material recreation per frame**, **zero custom UI framework** (`effect/ui` directly).
 
 ## Subpath Map
-- `kairos/client/renderer`: `createKairosRenderer`, `createFixedLoop`, `createRenderLoop`, `createBloomNodes`, `createBloomPipeline`
+- `kairos/client/renderer`: `createKairosRenderer`, `createFixedLoop`
+- `kairos/client/light`: `makeLightRig`
+- `kairos/client/sound`: `makeSoundBank`, `renderSoundPcm`, `encodeWav`
 - `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `makeVolumeOverlay`
-- `kairos/client/vfx`: `makeVfx`, `volumeRadius`
+- `kairos/client/vfx`: `makeVfx`
 - `kairos/client/camera`: `makeCameraStack`, `syncThreeCamera`
 - `kairos/client/input`: `makeInputRouter`, `intersectHorizontalPlane`
 - `kairos/client/fx-clock`: `makeFxClock`
@@ -18,10 +20,10 @@ All client modules live under `kairos/client/*` and import `three/webgpu` (`peer
 
 ## Renderer, Fixed Loop, Stage, VFX, Camera & Input
 
-- **`createKairosRenderer`**: WebGPU-first with WebGL2 fallback, `reversedDepthBuffer: false` by default (so r188 `reflector()` works out of the box), optional native r188 `bloom: true | { strength, radius, threshold }`.
-- **`makeStage`**: projects ECS `Visual` + `Transform` + `Attached` into Three.js.
-  - Share builder geometry/materials safely via `asset.shared: true`, `resource.userData.shared = true`, or multi-instance sharing — `makeStage` disposes only single-entity owned resources.
-  - For `url` + `clips` assets, `clipOf(world, entity)` may return `"idle"`, `{ clip: "fall", loop: false }` (sets `LoopOnce` + `clampWhenFinished = true` and handles toggling `loop` on the same clip), or `undefined` (hold). Pass `(e) => fxClock.entityDt(e)` as the second argument to `stage.project(alpha, dtOf)` so `AnimationMixer` advances each frame.
+- **`createKairosRenderer`**: WebGPU-first with WebGL2 fallback, shadows + ACES Filmic tone mapping on by default, optional native r188 `bloom: true | { strength, radius, threshold }`, and post-bloom `compose(frame)`.
+- **`makeStage`**: projects ECS `Visual` + `Transform` + `Attached` into Three.js with shadow defaults and a fixed 8-PointLight pool.
+  - Share builder geometry/materials safely via `resource.userData.shared = true` or multi-instance sharing — `makeStage` disposes only single-entity owned resources.
+  - For `url` + embedded or external `clips` assets, `clipOf(world, entity)` may return `"idle"`, `{ clip: "fall", loop: false, play?, atSec?, fade?, lower? }` (with `upperBone` split-body support), or `undefined` (hold). Pass `(e) => fxClock.entityDt(e)` as the second argument to `stage.project(alpha, dtOf)` so `AnimationMixer` advances each frame.
 - **`makeVfx`**: 3 ops (`burst` | `mesh` | `light`) + `stepTrails`. Supports `blend: "additive" | "normal"` (pooled by `(geo, tex, blend)`), HDR `intensity > 1.0`, and `yOffset`.
 - **`makeVolumeOverlay`**: cached geometry with `setPose`, `setOpacity`, and `setVisible(id, boolean)` (toggles visibility without disposing).
 - **`makeInputRouter`**: 1D/2D `AxisBinding` (`space: "basis" | "raw"`), `DiscreteBinding` (`actionIds` priority fallback + `bufferTicks`), `pointerLock`, `consumeLook()`, `consumeWheel()`, canvas-scoped `attachWindow(window, getTick, canvas)`.
@@ -110,14 +112,16 @@ export async function mountClient(container: HTMLElement): Promise<() => Promise
   const scene = new Scene();
   const camera = new PerspectiveCamera(60, 16 / 9, 0.1, 200);
 
-  // Shared geometry/material: mark `shared: true` on the asset or `userData.shared = true`
+  // Shared geometry/material: mark `userData.shared = true`
   const sharedGeo = new BoxGeometry(1, 2, 1);
+  sharedGeo.userData.shared = true;
   const sharedMat = new MeshStandardMaterial({ color: 0x4488ff });
+  sharedMat.userData.shared = true;
 
   const stage = makeStage({
     scene,
     assets: [
-      { id: "runner", shared: true },
+      { id: "runner" },
       // GLB assets with `clips` are driven by `clipOf` + `stage.project(alpha, dtOf)`
       { id: "hero", url: "/hero.glb", clips: { idle: "/hero_idle.glb", fall: "/hero_fall.glb" } },
     ],

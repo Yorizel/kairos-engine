@@ -1,7 +1,7 @@
-// kairos/client/renderer — WebGPU-first Three.js r188 renderer (Reversed-Z, safe device-lost) & generation-safe RenderLoop.
+// kairos/client/renderer — WebGPU-first Three.js r188 renderer (shadows + ACES tone mapping on by default, post-bloom `compose`, safe device-lost) & FixedLoop.
 
 import { Predicate } from "effect";
-import { Node, RenderPipeline, WebGPURenderer, type PerspectiveCamera, type Scene } from "three/webgpu";
+import { ACESFilmicToneMapping, Node, RenderPipeline, WebGPURenderer, type PerspectiveCamera, type Scene } from "three/webgpu";
 import { pass } from "three/tsl";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
 
@@ -16,9 +16,11 @@ export interface BloomOptions {
 export interface KairosRendererOptions {
   readonly container: HTMLElement;
   readonly antialias?: boolean;
-  readonly reversedDepthBuffer?: boolean;
   readonly maxPixelRatio?: number;
+  readonly shadows?: boolean;
+  readonly exposure?: number;
   readonly bloom?: boolean | BloomOptions;
+  readonly compose?: (frame: Node) => Node;
   readonly onDeviceLost?: (reason: string) => void;
 }
 
@@ -47,64 +49,51 @@ function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): { rea
   };
 }
 
-export interface BloomNodesHandle {
-  readonly outputNode: Node;
-  dispose(): void;
-}
-
-export function createBloomNodes(
-  scene: Scene,
-  camera: PerspectiveCamera,
-  cfg: { readonly strength: number; readonly radius: number; readonly threshold: number },
-): BloomNodesHandle {
-  const scenePass = pass(scene, camera);
-  const sceneColor = scenePass.getTextureNode("output");
-  const bloomPass = bloom(sceneColor, cfg.strength, cfg.radius, cfg.threshold);
-  const composed: unknown = bloomPass.add(sceneColor);
-  if (!(composed instanceof Node)) {
-    bloomPass.dispose();
-    scenePass.dispose();
-    throw new RangeError("Failed to compose bloom RenderPipeline outputNode");
-  }
-  return {
-    outputNode: composed,
-    dispose(): void {
-      bloomPass.dispose();
-      scenePass.dispose();
-    },
-  };
-}
-
-export interface BloomPipelineHandle {
+interface PipelineHandle {
   readonly pipeline: RenderPipeline;
   dispose(): void;
 }
 
-export function createBloomPipeline(
+function buildPostPipeline(
   renderer: WebGPURenderer,
   scene: Scene,
   camera: PerspectiveCamera,
-  cfg: { readonly strength: number; readonly radius: number; readonly threshold: number },
-): BloomPipelineHandle {
-  const nodes = createBloomNodes(scene, camera, cfg);
-  const pipeline = new RenderPipeline(renderer, nodes.outputNode);
+  bloomCfg: { readonly strength: number; readonly radius: number; readonly threshold: number } | undefined,
+  compose: ((frame: Node) => Node) | undefined,
+): PipelineHandle {
+  const scenePass = pass(scene, camera);
+  const sceneColor = scenePass.getTextureNode("output");
+  const bloomPass = bloomCfg === undefined ? undefined : bloom(sceneColor, bloomCfg.strength, bloomCfg.radius, bloomCfg.threshold);
+  const withBloom: unknown = bloomPass === undefined ? sceneColor : bloomPass.add(sceneColor);
+  if (!(withBloom instanceof Node)) {
+    bloomPass?.dispose();
+    scenePass.dispose();
+    throw new RangeError("Failed to compose RenderPipeline outputNode");
+  }
+  const finalOut: unknown = compose === undefined ? withBloom : compose(withBloom);
+  if (!(finalOut instanceof Node)) {
+    bloomPass?.dispose();
+    scenePass.dispose();
+    throw new RangeError("compose(frame) must return a Three.js TSL Node");
+  }
+  const pipeline = new RenderPipeline(renderer, finalOut);
   return {
     pipeline,
     dispose(): void {
       pipeline.dispose();
-      nodes.dispose();
+      bloomPass?.dispose();
+      scenePass.dispose();
     },
   };
 }
 
 export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
   const maxDpr = options.maxPixelRatio ?? 2;
-  const renderer = new WebGPURenderer({
-    antialias: options.antialias ?? true,
-    // Default false so Three.js r188 reflector() works out of the box; opt-in true for huge worlds.
-    reversedDepthBuffer: options.reversedDepthBuffer ?? false,
-  });
+  const renderer = new WebGPURenderer({ antialias: options.antialias ?? true });
   renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, maxDpr));
+  renderer.shadowMap.enabled = options.shadows !== false;
+  renderer.toneMapping = ACESFilmicToneMapping;
+  renderer.toneMappingExposure = options.exposure ?? 1.0;
 
   const initW = Math.max(1, options.container.clientWidth || globalThis.innerWidth || 1280);
   const initH = Math.max(1, options.container.clientHeight || globalThis.innerHeight || 720);
@@ -127,7 +116,8 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   }
 
   const bloomCfg = resolveBloomConfig(options.bloom);
-  const pipelineState: { handle: BloomPipelineHandle | undefined; scene: Scene | undefined; camera: PerspectiveCamera | undefined } = {
+  const needsPipeline = bloomCfg !== undefined || options.compose !== undefined;
+  const pipelineState: { handle: PipelineHandle | undefined; scene: Scene | undefined; camera: PerspectiveCamera | undefined } = {
     handle: undefined,
     scene: undefined,
     camera: undefined,
@@ -145,8 +135,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
       return pipelineState.handle.pipeline;
     }
     disposePipeline();
-    const cfg = bloomCfg ?? { strength: 0.45, radius: 0.35, threshold: 0.85 };
-    const handle = createBloomPipeline(renderer, scene, camera, cfg);
+    const handle = buildPostPipeline(renderer, scene, camera, bloomCfg, options.compose);
     pipelineState.handle = handle;
     pipelineState.scene = scene;
     pipelineState.camera = camera;
@@ -158,7 +147,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     backend: detectBackend(renderer),
     canvas,
     render(scene: Scene, camera: PerspectiveCamera): void {
-      if (bloomCfg !== undefined) {
+      if (needsPipeline) {
         getOrBuildPipeline(scene, camera).render();
         return;
       }
@@ -195,12 +184,10 @@ export interface FrameScheduler {
 
 const defaultFrameScheduler: FrameScheduler = {
   request: (cb) => requestAnimationFrame(cb),
-  cancel: (id) => {
-    cancelAnimationFrame(id);
-  },
+  cancel: (id) => { cancelAnimationFrame(id); },
 };
 
-export function createRenderLoop(
+function makeRenderLoop(
   onFrame: (dtSec: number, nowMs: number) => void,
   scheduler: FrameScheduler = defaultFrameScheduler,
 ): RenderLoop {
@@ -216,10 +203,7 @@ export function createRenderLoop(
       try {
         onFrame(clampedDt, nowMs);
       } catch (error: unknown) {
-        if (isCurrent(expectedGen)) {
-          state.active = false;
-          state.gen += 1;
-        }
+        if (isCurrent(expectedGen)) { state.active = false; state.gen += 1; }
         throw error;
       }
       if (isCurrent(expectedGen)) schedule(expectedGen);
@@ -227,9 +211,7 @@ export function createRenderLoop(
   }
 
   return {
-    get running(): boolean {
-      return state.active;
-    },
+    get running(): boolean { return state.active; },
     start(): void {
       if (state.active) return;
       state.active = true;
@@ -263,42 +245,29 @@ export function createFixedLoop(options: FixedLoopOptions): FixedLoop {
   if (!Number.isFinite(options.fixedDt) || options.fixedDt <= 0) {
     throw new RangeError(`Invalid fixedDt: ${String(options.fixedDt)}`);
   }
-  const maxSubSteps = options.maxSubSteps ?? 4;
-  if (!Number.isInteger(maxSubSteps) || maxSubSteps <= 0) {
-    throw new RangeError(`Invalid maxSubSteps: ${String(maxSubSteps)}`);
-  }
-  const acc = { time: 0 };
+  const maxSubSteps = Math.max(1, Math.floor(options.maxSubSteps ?? 4));
+  const acc = { sec: 0 };
 
   function tick(frameDtSec: number): number {
     const dt = Number.isFinite(frameDtSec) ? Math.max(0, Math.min(0.1, frameDtSec)) : 0;
-    acc.time += dt;
+    acc.sec += dt;
     const ran = { count: 0 };
-    for (let i = 0; i < maxSubSteps && acc.time >= options.fixedDt; i += 1) {
+    while (acc.sec >= options.fixedDt && ran.count < maxSubSteps) {
       options.capture?.();
       options.step();
-      acc.time -= options.fixedDt;
+      acc.sec -= options.fixedDt;
       ran.count += 1;
     }
-    if (acc.time >= options.fixedDt) acc.time %= options.fixedDt;
-    options.render(acc.time / options.fixedDt, dt);
+    if (ran.count === maxSubSteps && acc.sec >= options.fixedDt) acc.sec = 0;
+    options.render(acc.sec / options.fixedDt, dt);
     return ran.count;
   }
 
-  const loop = createRenderLoop((dtSec) => {
-    tick(dtSec);
-  }, options.scheduler);
-
+  const loop = makeRenderLoop((dtSec) => { tick(dtSec); }, options.scheduler);
   return {
-    get running(): boolean {
-      return loop.running;
-    },
-    start(): void {
-      acc.time = 0;
-      loop.start();
-    },
-    stop(): void {
-      loop.stop();
-    },
+    get running(): boolean { return loop.running; },
+    start(): void { acc.sec = 0; loop.start(); },
+    stop(): void { loop.stop(); },
     tick,
   };
 }

@@ -12,7 +12,6 @@ export interface FxClock {
   readonly globalScale: number;
   setGlobalScale(scale: number, durationSec: number): void;
   setEntityScale(entity: EntityId, scale: number, durationSec: number): void;
-  clearEntity(entity: EntityId): void;
   entityScale(entity: EntityId): number;
   advance(realDtSec: number): number;
   // Presentation time the entity lived during the last advance(): the integral of globalScale(t) * entityScale(t).
@@ -89,10 +88,6 @@ export function makeFxClock(): FxClock {
         existing.scale = scale;
         existing.remainingSec = durationSec;
       }
-    },
-    clearEntity(entity: EntityId): void {
-      entityScales.delete(entity);
-      frameEntityDts.delete(entity);
     },
     entityScale: (entity) => entityScales.get(entity)?.scale ?? 1,
     advance(realDtSec: number): number {

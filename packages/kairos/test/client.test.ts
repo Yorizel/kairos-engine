@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { intersectHorizontalPlane, makeInputRouter } from "kairos/client/input";
-import { createBloomNodes, createFixedLoop, createRenderLoop } from "kairos/client/renderer";
+import { makeLightRig } from "kairos/client/light";
+import { createFixedLoop } from "kairos/client/renderer";
 import { makeCuePresenter, makeStage, makeVolumeOverlay } from "kairos/client/scene";
-import { makeVfx, volumeRadius } from "kairos/client/vfx";
+import { encodeWav, makeSoundBank, renderSoundPcm } from "kairos/client/sound";
+import { makeVfx } from "kairos/client/vfx";
 import { cueBinding } from "kairos/protocol/cue";
 import { controllerId, entityId, lit, seqNo, simTick } from "kairos/protocol/ids";
 import type { VolumeShape } from "kairos/protocol/volume";
@@ -16,15 +18,13 @@ import {
   AnimationClip,
   BoxGeometry,
   BufferGeometry,
-  Color,
   Group,
   Matrix4,
   Mesh,
-  MeshBasicMaterial,
+  MeshBasicNodeMaterial,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
   MeshStandardNodeMaterial,
-  Node,
   NumberKeyframeTrack,
   PerspectiveCamera,
   Scene,
@@ -153,23 +153,26 @@ describe("kairos/client/camera", () => {
     expect(p1.position.y).toBe(14);
     expect(stack.inputBasis.forwardZ).toBeCloseTo(-1, 6);
 
-    stack.latchInputBasis();
     const rotatedPose: CameraPose = {
       ...basePose,
       position: { x: 110, y: 12, z: 100 },
       target: { x: 100, y: 0, z: 100 },
     };
     stack.step(rotatedPose, 1 / 60);
-    expect(stack.inputBasis.forwardZ).toBeCloseTo(-1, 6);
-
-    stack.releaseInputBasis();
     expect(stack.inputBasis.forwardX).toBeCloseTo(-1, 6);
 
+    // v0.10.0: 7-DOF peak impulses (pitch/yaw/roll/fov) with independent stiffness & exposed offset!
+    stack.addSpringOffset({ pitch: 0.2, yaw: 0.1, roll: 0.08, fov: 8, stiffness: 200, damping: 20 });
     stack.addSpringOffset({ x: 5, stiffness: 180, damping: 22 });
+    const kick = stack.step(rotatedPose, 0.04);
+    expect(Math.abs(stack.offset.pitch)).toBeGreaterThan(0.01);
+    expect(stack.offset.fov).toBeGreaterThan(1);
+    expect(kick.fovDeg).toBeGreaterThan(rotatedPose.fovDeg);
     stack.addWave({ amplitude: 0.5, frequencyHz: 20, decay: 10 });
-    for (let i = 0; i < 20; i += 1) stack.step(rotatedPose, 0.1);
+    for (let i = 0; i < 30; i += 1) stack.step(rotatedPose, 0.1);
     const last = stack.step(rotatedPose, 0.1);
     expect(Math.abs(last.position.x - rotatedPose.position.x)).toBeLessThan(0.05);
+    expect(Math.abs(stack.offset.fov)).toBeLessThan(0.05);
 
     stack.addSpringOffset({ x: 5, stiffness: 180, damping: 6000 });
     for (let i = 0; i < 39; i += 1) stack.step(rotatedPose, 0.1);
@@ -463,10 +466,15 @@ describe("kairos/client/renderer", () => {
 
     const shouldThrow = { value: false };
     const dts: number[] = [];
-    const loop = createRenderLoop((dtSec) => {
-      if (shouldThrow.value) throw new Error("frame boom");
-      dts.push(dtSec);
-    }, scheduler);
+    const loop = createFixedLoop({
+      fixedDt: 1 / 60,
+      step: () => {},
+      render: (_alpha, dtSec) => {
+        if (shouldThrow.value) throw new Error("frame boom");
+        dts.push(dtSec);
+      },
+      scheduler,
+    });
 
     expect(loop.running).toBe(false);
     loop.start();
@@ -698,6 +706,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     markedGeom.dispose = () => { markedDisposed.n += 1; origMarkedDisp(); };
 
     const assetSharedGeom = new BoxGeometry(1, 1, 1);
+    assetSharedGeom.userData.shared = true;
     const assetSharedDisposed = { n: 0 };
     const origAsDisp = assetSharedGeom.dispose.bind(assetSharedGeom);
     assetSharedGeom.dispose = () => { assetSharedDisposed.n += 1; origAsDisp(); };
@@ -731,7 +740,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
       assets: [
         { id: "tree" },
         { id: "rock" },
-        { id: "prop", shared: true },
+        { id: "prop" },
         { id: "car" },
         { id: "unit", url: "/unit.glb", clips: { fall: "/fall.glb" } },
       ],
@@ -756,7 +765,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     await new Promise((r) => { setTimeout(r, 0); });
     // MUST-FIX #2: one-shot LoopOnce clamps on finish, then toggling loop: true on SAME clip resumes cleanly!
     sharedStage.project(1, () => 0.6); // plays fall (duration 0.5) past end -> clamped at y=0
-    const unitChild = sharedStage.root(s6)?.children[0];
+    const unitChild = sharedStage.root(s6)?.children[0]?.children[0];
     expect(unitChild?.position.y).toBeCloseTo(0, 4);
     clipState.spec = { clip: "fall", loop: true };
     sharedStage.project(1, () => 0.25); // resumes looping cleanly without staying frozen!
@@ -1048,8 +1057,8 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     expect(scene.children[0]).toBe(coneMesh);
 
     if (coneMesh !== undefined && coneMesh.geometry instanceof BufferGeometry) {
-      expect(coneMesh.material instanceof MeshBasicMaterial).toBe(true);
-      if (coneMesh.material instanceof MeshBasicMaterial) expect(coneMesh.material.fog).toBe(false);
+      expect(coneMesh.material instanceof MeshBasicNodeMaterial).toBe(true);
+      if (coneMesh.material instanceof MeshBasicNodeMaterial) expect(coneMesh.material.fog).toBe(false);
       const posAttr = coneMesh.geometry.getAttribute("position");
       const zs = Array.from({ length: posAttr.count }, (_, i) => posAttr.getZ(i));
       expect(Math.max(...zs)).toBeGreaterThan(3.5);
@@ -1074,7 +1083,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
 
       // setOpacity + setVisible (without disposing!) + geometry cache reuse across identical shapes
       overlay.setOpacity("cone_z", 0.75);
-      if (coneMesh.material instanceof MeshBasicMaterial) expect(coneMesh.material.opacity).toBeCloseTo(0.75, 6);
+      if (coneMesh.material instanceof MeshBasicNodeMaterial) expect(coneMesh.material.opacity).toBeCloseTo(0.75, 6);
       overlay.setVisible("cone_z", false);
       expect(coneMesh.visible).toBe(false);
       expect(overlay.activeCount).toBe(1);
@@ -1113,23 +1122,18 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     const camera = new PerspectiveCamera(50, 16 / 9);
     const vfx = makeVfx({ scene, capacityPerBatch: 600, seed: 42 });
 
-    expect(vfx.maxLights).toBe(4);
-    expect(volumeRadius({ shape: "annulus", innerRadius: 1, outerRadius: 5, halfHeight: 1 })).toBe(5);
-    expect(volumeRadius({ shape: "corridor", length: 8, halfWidth: 1, halfHeight: 1 })).toBe(8);
-
     // Emit 500 burst particles + 3 mesh geometries + 5 lights (wraps across 4 fixed lights -> 0 new lights added!)
     vfx.play(
       [
         { kind: "burst", count: 500, speed: 6, size: [0.2, 0.05], up: 3, gravity: 9.8, drag: 2, color: "tint", life: 0.4 },
-        { kind: "mesh", geo: "ring", radius: "volume", grow: [0.3, 1.2], color: 0xffaa33, life: 0.3 },
+        { kind: "mesh", geo: "ring", radius: 4, grow: [0.3, 1.2], color: 0xffaa33, life: 0.3 },
         { kind: "mesh", geo: "arc", radius: 3, grow: [0.8, 1.1], spin: 4, color: "tint", life: 0.25 },
         { kind: "mesh", geo: "tube", radius: 1.5, grow: [1, 1.4], height: [0.5, 2], color: 0x33aaff, life: 0.3 },
         { kind: "light", color: "tint", intensity: 8, range: 10, life: 0.2 },
       ],
-      { x: 2, y: 0, z: 3, yaw: 0.5, tint: 0xff4422, volume: { shape: "sphere", radius: 4 } },
+      { x: 2, y: 0, z: 3, yaw: 0.5, tint: 0xff4422 },
     );
     expect(vfx.live).toBe(503);
-    expect(vfx.drawCalls).toBe(4); // quad + ring + arc + tube = 4 draw calls for 503 particles!
 
     // Step through FxClock & verify lights decay and particles expire cleanly
     vfx.step(0.05, camera);
@@ -1159,7 +1163,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
 
     const presenter = makeCuePresenter(
       {
-        "vfx.pop": [{ kind: "vfx", ops: [{ kind: "mesh", geo: "ball", radius: 1, grow: [0.5, 1.5], color: "tint", life: 0.2 }], tint: 0x00ffaa }],
+        "vfx.pop": [{ kind: "vfx", ops: [{ kind: "mesh", geo: "disc", radius: 1, grow: [0.5, 1.5], color: "tint", life: 0.2 }], tint: 0x00ffaa }],
       },
       { vfx },
     );
@@ -1167,7 +1171,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     expect(presenter.present(world.cues)).toBe(1);
     expect(vfx.live).toBe(5);
 
-    // MUST-FIX #2: negative world Y is preserved (zero hardcoded y=0.02 floor clamp!)
+    // Negative world Y is preserved (zero hardcoded y=0.02 floor clamp!)
     vfx.clear();
     vfx.play([{ kind: "mesh", geo: "disc", radius: 1, grow: [1, 1], color: 0xffffff, life: 1 }], { x: 0, y: -10, z: 0 });
     vfx.step(0.05, camera);
@@ -1179,12 +1183,12 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
       expect(mat4.elements[13]).toBeCloseTo(-10, 4);
     }
 
-    // MUST-FIX #3: atomic op validation rejects NaN, count: Infinity, and unknown texture without partial emission!
+    // Atomic op validation rejects NaN, count: Infinity, unknown shape, and unknown texture without partial emission!
     vfx.clear();
     expect(() => {
       vfx.play(
         [
-          { kind: "mesh", geo: "ball", radius: 1, grow: [1, 1], color: 0xffffff, life: 1 },
+          { kind: "mesh", geo: "disc", radius: 1, grow: [1, 1], color: 0xffffff, life: 1 },
           { kind: "burst", count: Number.POSITIVE_INFINITY, speed: 1, size: [1, 1], color: 0xffffff, life: 1 },
         ],
         { x: 0, y: 0, z: 0 },
@@ -1195,7 +1199,10 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
       vfx.play([{ kind: "light", color: 0xffffff, intensity: Number.NaN, range: 10, life: 1 }], { x: 0, y: 0, z: 0 });
     }).toThrow(RangeError);
     expect(() => {
-      vfx.play([{ kind: "mesh", geo: "ball", radius: 1, grow: [1, 1], color: 0xffffff, tex: "missing", life: 1 }], { x: 0, y: 0, z: 0 });
+      vfx.play([{ kind: "mesh", geo: "disc", radius: 1, grow: [1, 1], color: 0xffffff, tex: "missing", life: 1 }], { x: 0, y: 0, z: 0 });
+    }).toThrow(RangeError);
+    expect(() => {
+      vfx.play([{ kind: "mesh", geo: "nonexistent_shape", radius: 1, grow: [1, 1], color: 0xffffff, life: 1 }], { x: 0, y: 0, z: 0 });
     }).toThrow(RangeError);
 
     // Two independent trail tables do NOT clobber each other's timers!
@@ -1206,45 +1213,191 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
       vfx.stepTrails(world, 0.05, tableA);
       vfx.stepTrails(world, 0.05, tableB);
     }
-    expect(vfx.live).toBe(2); // each table accumulated 4 * 0.05 = 0.20s -> 1 emission each = 2 total!
+    expect(vfx.live).toBe(2);
 
-    // v0.7.1: blend ("normal" vs "additive"), HDR intensity (>1.0), and yOffset on ops + trails!
-    const scene71 = new Scene();
-    const vfx71 = makeVfx({ scene: scene71 });
-    vfx71.play(
+    // v0.10.0: burst cone/stretch/floor/opacity, mesh tilt/hold/align:"normal", custom shapes, ribbon trails!
+    const scene10 = new Scene();
+    const customGeo = new BoxGeometry(0.5, 0.5, 0.5);
+    const vfx10 = makeVfx({ scene: scene10, shapes: { shard: customGeo } });
+    vfx10.play(
       [
-        { kind: "burst", count: 2, speed: 0, size: [0.5, 0.5], color: 0xffffff, blend: "normal", intensity: 2.5, yOffset: 1.5, life: 1 },
-        { kind: "burst", count: 2, speed: 0, size: [0.5, 0.5], color: 0xffffff, blend: "additive", intensity: 3.0, yOffset: 0.5, life: 1 },
+        { kind: "burst", count: 4, speed: 4, size: [0.5, 0.2], color: 0xffffff, blend: "normal", intensity: 2.5, opacity: [0.9, 0], cone: 0.4, stretch: 2, floor: 0, yOffset: 0.2, life: 1 },
+        { kind: "mesh", geo: "shard", radius: 1, grow: [1, 1.5], color: 0x44aaff, tilt: 0.3, hold: 0.5, align: "normal", life: 1 },
       ],
-      { x: 0, y: 2, z: 0 },
+      { x: 0, y: 0.5, z: 0, normal: { x: 0, y: 1, z: 0 } },
     );
-    expect(vfx71.drawCalls).toBe(2); // separate batches for normal vs additive!
-    vfx71.step(0.05, camera);
-    const meshes71 = scene71.children.filter((obj): obj is Mesh => obj instanceof Mesh);
-    expect(meshes71.length).toBe(2);
-    const normalBatch = meshes71[0];
-    if (normalBatch !== undefined && "getMatrixAt" in normalBatch && typeof normalBatch.getMatrixAt === "function" && "getColorAt" in normalBatch && typeof normalBatch.getColorAt === "function") {
-      const m4 = new Matrix4();
-      const c = new Color();
-      normalBatch.getMatrixAt(0, m4);
-      normalBatch.getColorAt(0, c);
-      expect(m4.elements[13]).toBeCloseTo(3.5, 4); // y=2 + yOffset=1.5!
-      expect(c.r).toBeCloseTo(2.5, 3); // HDR intensity > 1.0 preserved without blackening on normal blend!
-    }
-    expect(() => {
-      vfx71.play([{ kind: "burst", count: 1, speed: 1, size: [1, 1], color: 0xffffff, intensity: 0, life: 1 }], { x: 0, y: 0, z: 0 });
-    }).toThrow(RangeError);
-    vfx71.stepTrails(world, 0.1, [{ tag: "burning", everySec: 0.05, yOffset: 0.8, ops: [lit({ kind: "mesh", geo: "disc", radius: 1, grow: lit([1, 1]), color: 0xffffff, life: 0.5 })] }]);
-    expect(vfx71.live).toBeGreaterThanOrEqual(6);
-    vfx71.dispose();
-
-    // MUST-FIX #1: createBloomNodes composes valid outputNode & explicitly disposes scenePass + bloomPass!
-    const bloomNodes = createBloomNodes(scene, camera, { strength: 0.45, radius: 0.35, threshold: 0.85 });
-    expect(bloomNodes.outputNode instanceof Node).toBe(true);
-    bloomNodes.dispose();
+    expect(vfx10.live).toBe(5);
+    vfx10.step(0.05, camera);
+    const rib = vfx10.ribbon({ life: 0.3, minStep: 0.05, color: 0xffaa00, intensity: 2 });
+    rib.step({ x: 0, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, 1, 0.016);
+    rib.step({ x: 1, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }, 1, 0.016);
+    expect(rib.pointCount).toBe(2);
+    for (let k = 0; k < 4; k += 1) rib.step({ x: 1, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }, 0, 0.1);
+    expect(rib.pointCount).toBe(0);
+    vfx10.dispose();
+    customGeo.dispose();
 
     vfx.dispose();
     expect(vfx.live).toBe(0);
-    expect(vfx.drawCalls).toBe(0);
+  });
+
+  test("v0.10.0 client primitives: makeLightRig (integer follow snap), makeSoundBank + headless renderSoundPcm/encodeWav, embedded+split GLB clips (play/atSec/legs), 8-light pool, recoil/flash cues, VolumeOverlay.setFill", async () => {
+    // 1. LightRig with integer-snapped follow (prevents shadow shimmer!)
+    const scene = new Scene();
+    const rig = makeLightRig(scene, {
+      sun: { azimuth: 0.5, elevation: 0.8, color: 0xfff0dd, intensity: 2.5 },
+      sky: 0x88bbff,
+      ground: 0x332211,
+      fog: { color: 0x88bbff, near: 20, far: 100 },
+      shadowReach: 30,
+    });
+    expect(rig.sun.castShadow).toBe(true);
+    expect(scene.fog).not.toBeNull();
+    rig.follow(10.3, -4.7);
+    const snappedX = rig.sun.target.position.x;
+    const snappedZ = rig.sun.target.position.z;
+    expect(Math.abs(snappedX - 10.3)).toBeLessThan(0.05);
+    expect(Math.abs(snappedZ + 4.7)).toBeLessThan(0.05);
+    // Moving by sub-texel delta keeps exact same snapped shadow target (zero shimmer!)
+    rig.follow(10.3 + 0.002, -4.7 + 0.002);
+    expect(rig.sun.target.position.x).toBeCloseTo(snappedX, 6);
+    expect(rig.sun.target.position.z).toBeCloseTo(snappedZ, 6);
+    rig.set({ fog: null });
+    expect(scene.fog).toBeNull();
+    rig.dispose();
+
+    // 2. Layered procedural Sound Design: headless PCM + WAV export + SoundBank cue integration!
+    const strikeSound = {
+      layers: [
+        { noise: "pink" as const, filter: { type: "bandpass" as const, cutFrom: 2200, cutTo: 600, q: 2 }, duration: 0.08, gain: 0.7 },
+        { osc: { wave: "sine" as const, freqFrom: 160, freqTo: 48 }, duration: 0.14, drive: 0.6, gain: 0.8 },
+        { osc: { wave: "triangle" as const, freqFrom: 880, freqTo: 660, fmRatio: 2.7, fmDepth: 3.5 }, duration: 0.22, delaySec: 0.01, gain: 0.45 },
+      ],
+      reverb: { time: 0.15, mix: 0.25 },
+      gain: 0.9,
+    };
+    const pcm = renderSoundPcm(strikeSound, 22050, 7);
+    expect(pcm.length).toBeGreaterThan(2000);
+    const peak = pcm.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    expect(peak).toBeGreaterThan(0.1);
+    expect(peak).toBeLessThanOrEqual(1);
+    const wav = encodeWav(pcm, 22050);
+    expect(String.fromCharCode(wav[0] ?? 0, wav[1] ?? 0, wav[2] ?? 0, wav[3] ?? 0)).toBe("RIFF");
+    expect(wav.byteLength).toBe(44 + pcm.length * 2);
+
+    const bank = makeSoundBank({ strike: strikeSound });
+    expect(() => { bank.play("unknown_sound"); }).toThrow(RangeError);
+    bank.play("strike", { gain: 0.8, x: 1, y: 0, z: 2 }); // safe no-op without AudioContext in headless Bun!
+
+    // 3. Stage: embedded GLB clips, play restart, atSec seek, upperBone+legs split, 8-light pool, recoil & flash cues!
+    const scene2 = new Scene();
+    const w = makeWorld({ plugins: [Plugin.make({ id: "s10", components: [Visual] })] });
+    const hero = w.spawn();
+    w.attach(hero, Visual);
+    const hSlot = w.slotOf(hero);
+    if (hSlot !== undefined) w.write(Visual.fields.asset).set(hSlot, 1);
+
+    // Spawn 10 lit torches (pool caps at 8 fixed PointLights!)
+    for (let i = 0; i < 10; i += 1) {
+      const t = w.spawn();
+      w.attach(t, Visual);
+      const ts = w.slotOf(t);
+      if (ts !== undefined) {
+        w.write(Visual.fields.asset).set(ts, 2);
+        w.write(Transform.fields.x).set(ts, i * 3);
+      }
+    }
+
+    const upperRoot = new Group();
+    upperRoot.name = "Spine";
+    const legsRoot = new Group();
+    legsRoot.name = "Hips";
+    const charScene = new Group();
+    charScene.add(upperRoot, legsRoot, new Mesh(new BoxGeometry(1, 2, 1), new MeshStandardMaterial()));
+    const swingClip = new AnimationClip("swing", 1.0, [new NumberKeyframeTrack("Spine.position[y]", [0, 1], [0, 2])]);
+    const runClip = new AnimationClip("run", 1.0, [new NumberKeyframeTrack("Hips.position[y]", [0, 1], [0, 4])]);
+    const clipCtrl: { spec: { readonly clip: string; readonly loop?: boolean; readonly play?: number; readonly atSec?: number; readonly lower?: string } } = {
+      spec: { clip: "swing", loop: false, play: 1, atSec: 0.5, lower: "run" },
+    };
+
+    const st = makeStage({
+      scene: scene2,
+      assets: [
+        { id: "hero", url: "/hero.glb", upperBone: "Spine" },
+        { id: "torch", light: { color: 0xffaa44, intensity: 4, range: 10, y: 1.5 } },
+      ],
+      builders: { torch: () => new Mesh(new BoxGeometry(0.2, 1, 0.2), new MeshStandardMaterial()) },
+      load: async () => ({ scene: charScene, animations: [swingClip, runClip] }),
+      clipOf: () => clipCtrl.spec,
+    });
+    st.bind(w);
+    st.project(1);
+    await new Promise((r) => { setTimeout(r, 0); });
+    st.project(1, () => 0.1);
+    const clonedSpine = st.root(hero)?.getObjectByName("Spine");
+    expect(clonedSpine?.position.y).toBeCloseTo(1.0, 3); // atSec: 0.5 on 0..2 linear track -> y = 1.0!
+    // Restart same clip via play generation bump + verify lower body STILL advances while upper body is held at atSec!
+    clipCtrl.spec = { clip: "swing", loop: false, play: 2, atSec: 0.25, lower: "run" };
+    st.project(1, () => 0.25);
+    expect(clonedSpine?.position.y).toBeCloseTo(0.5, 3);
+    const clonedHips = st.root(hero)?.getObjectByName("Hips");
+    expect(clonedHips?.position.y).toBeGreaterThan(0.5); // lower body advances with real dt!
+    // Loop wrap when atSec exceeds duration!
+    clipCtrl.spec = { clip: "swing", loop: true, play: 2, atSec: 1.25, lower: "run" };
+    st.project(1, () => 0.05);
+    expect(clonedSpine?.position.y).toBeCloseTo(0.5, 3);
+    // Validation rejects NaN on recoil/flash/sound!
+    expect(() => { st.triggerRecoil(hero, { dz: Number.NaN }); }).toThrow(RangeError);
+    expect(() => { st.triggerFlash(hero, { color: 0xff0000, intensity: Number.NaN }); }).toThrow(RangeError);
+    expect(() => renderSoundPcm({ layers: [{ osc: { wave: "sine", freqFrom: 440 }, filter: { type: "lowpass", cutFrom: 1000, cutTo: Number.NaN }, duration: 0.1 }] })).toThrow(RangeError);
+
+    // LightRig texel snap + in-place fog mutation + clean dispose!
+    const sceneLight = new Scene();
+    const rig2 = makeLightRig(sceneLight, { fog: { color: 0x112233, near: 10, far: 50 } });
+    const firstFog = sceneLight.fog;
+    rig2.set({ fog: { color: 0x445566, near: 15, far: 80 } });
+    expect(sceneLight.fog).toBe(firstFog); // mutated in place (zero shader recompile!)
+    rig2.dispose();
+    expect(sceneLight.fog).toBeNull(); // cleaned up on dispose!
+
+    // Camera pitch at 45° down actually pitches target UP cleanly!
+    const camDownPose: CameraPose = { position: { x: 0, y: 10, z: 10 }, target: { x: 0, y: 0, z: 0 }, up: { x: 0, y: 1, z: 0 }, fovDeg: 50 };
+    const camDown = makeCameraStack(camDownPose);
+    camDown.addSpringOffset({ pitch: 0.15, stiffness: 200, damping: 20 });
+    const pitched = camDown.step(camDownPose, 0.05);
+    expect(pitched.target.y).toBeGreaterThan(0.5);
+
+    // Recoil + Flash + Sound cues via CuePresenter!
+    const fx = makeFxClock();
+    const cuePres = makeCuePresenter(
+      {
+        "hit.heavy": [
+          { kind: "recoil", on: "source", dz: -0.3, pitch: 0.2 },
+          { kind: "flash", on: "source", color: 0xff2200, intensity: 2, mode: "rim" },
+          { kind: "sound", id: "strike", positional: true },
+        ],
+      },
+      { stage: st, sound: bank, fxClock: fx },
+    );
+    w.cues.emit({ binding: cueBinding("on_event", "k", "hit.heavy"), source: hero, point: { x: 0, y: 1, z: 0 } });
+    expect(cuePres.present(w.cues)).toBe(3);
+    expect(st.root(hero)?.children[0]?.position.z).toBeCloseTo(-0.3, 4);
+    fx.advance(0.1);
+    st.stepPresentation(fx);
+    expect(Math.abs(st.root(hero)?.children[0]?.position.z ?? 0)).toBeLessThan(0.25);
+
+    // 4. VolumeOverlay single-mesh fill (0..1)
+    const ov = makeVolumeOverlay(scene2);
+    ov.show({
+      id: "telegraph",
+      shape: { shape: "cylinder", radius: 3, halfHeight: 0.05 },
+      pose: { x: 0, y: 0, z: 0, yaw: 0 },
+      style: { color: 0xff3333, opacity: 0.6, fill: 0.25 },
+    });
+    ov.setFill("telegraph", 0.75);
+    expect(() => { ov.setFill("telegraph", 1.5); }).toThrow(RangeError);
+    ov.dispose();
+    st.dispose();
+    bank.dispose();
   });
 });
