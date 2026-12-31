@@ -34,6 +34,7 @@ import { Attached, Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
 import type { CameraStack, SpringSpec } from "./camera.ts";
 import type { FxClock } from "./fx-clock.ts";
+import type { VfxOp, VfxSystem } from "./vfx.ts";
 
 export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
 
@@ -522,12 +523,14 @@ export type CueVisualAction =
   | { readonly kind: "timeScale"; readonly on: "global" | "source" | "target"; readonly scale: number; readonly durationSec: number }
   | { readonly kind: "cameraWave"; readonly amplitude: number; readonly frequencyHz: number; readonly decay: number; readonly onlyFocus?: boolean }
   | { readonly kind: "cameraSpring"; readonly spec: SpringSpec; readonly onlyFocus?: boolean }
+  | { readonly kind: "vfx"; readonly ops: ReadonlyArray<VfxOp>; readonly tint?: number }
   | { readonly kind: "call"; readonly run: (cues: CueQueue, index: number) => void };
 
 export interface CuePresenterTargets {
   readonly stage?: Stage;
   readonly fxClock?: FxClock;
   readonly camera?: CameraStack;
+  readonly vfx?: VfxSystem;
   readonly focusEntity?: () => EntityId | 0;
 }
 
@@ -553,6 +556,24 @@ function runCameraCueAction(
   return true;
 }
 
+function runVfxCueAction(
+  action: Extract<CueVisualAction, { readonly kind: "vfx" }>,
+  cues: CueQueue,
+  index: number,
+  targets: CuePresenterTargets,
+): boolean {
+  if (targets.vfx === undefined) return false;
+  const srcRoot = targets.stage?.root(cues.sourceAt(index));
+  targets.vfx.play(action.ops, {
+    x: cues.pointXAt(index),
+    y: cues.pointYAt(index),
+    z: cues.pointZAt(index),
+    ...(srcRoot === undefined ? {} : { yaw: srcRoot.rotation.y }),
+    ...(action.tint === undefined ? {} : { tint: action.tint }),
+  });
+  return true;
+}
+
 function runCueVisualAction(
   action: CueVisualAction,
   cues: CueQueue,
@@ -563,6 +584,7 @@ function runCueVisualAction(
     action.run(cues, index);
     return true;
   }
+  if (action.kind === "vfx") return runVfxCueAction(action, cues, index, targets);
   const source = cues.sourceAt(index);
   const target = cues.targetAt(index);
   if (action.kind === "cameraWave" || action.kind === "cameraSpring") return runCameraCueAction(action, source, target, targets);

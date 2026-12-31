@@ -1,15 +1,24 @@
 // kairos/client/renderer — WebGPU-first Three.js r188 renderer (Reversed-Z, safe device-lost) & generation-safe RenderLoop.
 
 import { Predicate } from "effect";
-import { WebGPURenderer, type PerspectiveCamera, type Scene } from "three/webgpu";
+import { Node, RenderPipeline, WebGPURenderer, type PerspectiveCamera, type Scene } from "three/webgpu";
+import { pass } from "three/tsl";
+import { bloom } from "three/addons/tsl/display/BloomNode.js";
 
 export type RendererBackend = "webgpu" | "webgl2";
+
+export interface BloomOptions {
+  readonly strength?: number;
+  readonly radius?: number;
+  readonly threshold?: number;
+}
 
 export interface KairosRendererOptions {
   readonly container: HTMLElement;
   readonly antialias?: boolean;
   readonly reversedDepthBuffer?: boolean;
   readonly maxPixelRatio?: number;
+  readonly bloom?: boolean | BloomOptions;
   readonly onDeviceLost?: (reason: string) => void;
 }
 
@@ -26,6 +35,66 @@ function detectBackend(renderer: WebGPURenderer): RendererBackend {
   const backend: unknown = renderer.backend;
   if (Predicate.isObject(backend) && backend.isWebGPUBackend === true) return "webgpu";
   return "webgl2";
+}
+
+function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): { readonly strength: number; readonly radius: number; readonly threshold: number } | undefined {
+  if (bloomOpt === undefined || bloomOpt === false) return undefined;
+  if (bloomOpt === true) return { strength: 0.45, radius: 0.35, threshold: 0.85 };
+  return {
+    strength: bloomOpt.strength ?? 0.45,
+    radius: bloomOpt.radius ?? 0.35,
+    threshold: bloomOpt.threshold ?? 0.85,
+  };
+}
+
+export interface BloomNodesHandle {
+  readonly outputNode: Node;
+  dispose(): void;
+}
+
+export function createBloomNodes(
+  scene: Scene,
+  camera: PerspectiveCamera,
+  cfg: { readonly strength: number; readonly radius: number; readonly threshold: number },
+): BloomNodesHandle {
+  const scenePass = pass(scene, camera);
+  const sceneColor = scenePass.getTextureNode("output");
+  const bloomPass = bloom(sceneColor, cfg.strength, cfg.radius, cfg.threshold);
+  const composed: unknown = bloomPass.add(sceneColor);
+  if (!(composed instanceof Node)) {
+    bloomPass.dispose();
+    scenePass.dispose();
+    throw new RangeError("Failed to compose bloom RenderPipeline outputNode");
+  }
+  return {
+    outputNode: composed,
+    dispose(): void {
+      bloomPass.dispose();
+      scenePass.dispose();
+    },
+  };
+}
+
+export interface BloomPipelineHandle {
+  readonly pipeline: RenderPipeline;
+  dispose(): void;
+}
+
+export function createBloomPipeline(
+  renderer: WebGPURenderer,
+  scene: Scene,
+  camera: PerspectiveCamera,
+  cfg: { readonly strength: number; readonly radius: number; readonly threshold: number },
+): BloomPipelineHandle {
+  const nodes = createBloomNodes(scene, camera, cfg);
+  const pipeline = new RenderPipeline(renderer, nodes.outputNode);
+  return {
+    pipeline,
+    dispose(): void {
+      pipeline.dispose();
+      nodes.dispose();
+    },
+  };
 }
 
 export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
@@ -57,11 +126,42 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     };
   }
 
+  const bloomCfg = resolveBloomConfig(options.bloom);
+  const pipelineState: { handle: BloomPipelineHandle | undefined; scene: Scene | undefined; camera: PerspectiveCamera | undefined } = {
+    handle: undefined,
+    scene: undefined,
+    camera: undefined,
+  };
+
+  function disposePipeline(): void {
+    pipelineState.handle?.dispose();
+    pipelineState.handle = undefined;
+    pipelineState.scene = undefined;
+    pipelineState.camera = undefined;
+  }
+
+  function getOrBuildPipeline(scene: Scene, camera: PerspectiveCamera): RenderPipeline {
+    if (pipelineState.handle !== undefined && pipelineState.scene === scene && pipelineState.camera === camera) {
+      return pipelineState.handle.pipeline;
+    }
+    disposePipeline();
+    const cfg = bloomCfg ?? { strength: 0.45, radius: 0.35, threshold: 0.85 };
+    const handle = createBloomPipeline(renderer, scene, camera, cfg);
+    pipelineState.handle = handle;
+    pipelineState.scene = scene;
+    pipelineState.camera = camera;
+    return handle.pipeline;
+  }
+
   return {
     renderer,
     backend: detectBackend(renderer),
     canvas,
     render(scene: Scene, camera: PerspectiveCamera): void {
+      if (bloomCfg !== undefined) {
+        getOrBuildPipeline(scene, camera).render();
+        return;
+      }
       renderer.render(scene, camera);
     },
     resize(width: number, height: number, camera?: PerspectiveCamera): void {
@@ -75,6 +175,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
       }
     },
     async dispose(): Promise<void> {
+      disposePipeline();
       canvas.remove();
       await renderer.dispose();
     },

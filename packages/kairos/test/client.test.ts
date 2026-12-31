@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { intersectHorizontalPlane, makeInputRouter } from "kairos/client/input";
-import { createFixedLoop, createRenderLoop } from "kairos/client/renderer";
+import { createBloomNodes, createFixedLoop, createRenderLoop } from "kairos/client/renderer";
 import { makeCuePresenter, makeStage, makeVolumeOverlay } from "kairos/client/scene";
+import { makeVfx, volumeRadius } from "kairos/client/vfx";
 import { cueBinding } from "kairos/protocol/cue";
-import { controllerId, entityId, seqNo, simTick } from "kairos/protocol/ids";
+import { controllerId, entityId, lit, seqNo, simTick } from "kairos/protocol/ids";
 import type { VolumeShape } from "kairos/protocol/volume";
 import type { IntentEnvelope } from "kairos/protocol/intent";
 import { Attached, Transform, Visual } from "kairos/sim/columns";
@@ -16,11 +17,13 @@ import {
   BoxGeometry,
   BufferGeometry,
   Group,
+  Matrix4,
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
   MeshStandardNodeMaterial,
+  Node,
   NumberKeyframeTrack,
   PerspectiveCamera,
   Scene,
@@ -884,5 +887,115 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
         expect({ shape, name, finite: Array.from(mesh.geometry.getAttribute(name).array).every(Number.isFinite) }).toEqual({ shape, name, finite: true });
       }
     }
+  });
+
+  test("kairos/client/vfx: 3 agnostic ops (burst, mesh, light), 500+ particles in <= 5 draw calls, 4 fixed PointLights, trail table, and CuePresenter integration", () => {
+    const scene = new Scene();
+    const camera = new PerspectiveCamera(50, 16 / 9);
+    const vfx = makeVfx({ scene, capacityPerBatch: 600, seed: 42 });
+
+    expect(vfx.maxLights).toBe(4);
+    expect(volumeRadius({ shape: "annulus", innerRadius: 1, outerRadius: 5, halfHeight: 1 })).toBe(5);
+    expect(volumeRadius({ shape: "corridor", length: 8, halfWidth: 1, halfHeight: 1 })).toBe(8);
+
+    // Emit 500 burst particles + 3 mesh geometries + 5 lights (wraps across 4 fixed lights -> 0 new lights added!)
+    vfx.play(
+      [
+        { kind: "burst", count: 500, speed: 6, size: [0.2, 0.05], up: 3, gravity: 9.8, drag: 2, color: "tint", life: 0.4 },
+        { kind: "mesh", geo: "ring", radius: "volume", grow: [0.3, 1.2], color: 0xffaa33, life: 0.3 },
+        { kind: "mesh", geo: "arc", radius: 3, grow: [0.8, 1.1], spin: 4, color: "tint", life: 0.25 },
+        { kind: "mesh", geo: "tube", radius: 1.5, grow: [1, 1.4], height: [0.5, 2], color: 0x33aaff, life: 0.3 },
+        { kind: "light", color: "tint", intensity: 8, range: 10, life: 0.2 },
+      ],
+      { x: 2, y: 0, z: 3, yaw: 0.5, tint: 0xff4422, volume: { shape: "sphere", radius: 4 } },
+    );
+    expect(vfx.live).toBe(503);
+    expect(vfx.drawCalls).toBe(4); // quad + ring + arc + tube = 4 draw calls for 503 particles!
+
+    // Step through FxClock & verify lights decay and particles expire cleanly
+    vfx.step(0.05, camera);
+    expect(vfx.live).toBe(503);
+    for (let i = 0; i < 10; i += 1) vfx.step(0.1, camera);
+    expect(vfx.live).toBe(0);
+
+    // Continuous trail table + CuePresenter { kind: "vfx" } integration!
+    const world = makeWorld({ plugins: [Plugin.make({ id: "tr", tags: ["burning"] })] });
+    const ent = world.spawn();
+    void world.addTag(ent, "burning");
+    const slot = world.slotOf(ent);
+    if (slot !== undefined) {
+      world.write(Transform.fields.x).set(slot, 7);
+      world.write(Transform.fields.z).set(slot, -2);
+    }
+
+    const trailRules = [
+      {
+        tag: "burning",
+        everySec: 0.05,
+        ops: [lit({ kind: "burst", count: 4, speed: 2, size: lit([0.1, 0.02]), color: 0xff6600, life: 0.2 })],
+      },
+    ];
+    vfx.stepTrails(world, 0.05, trailRules);
+    expect(vfx.live).toBe(4);
+
+    const presenter = makeCuePresenter(
+      {
+        "vfx.pop": [{ kind: "vfx", ops: [{ kind: "mesh", geo: "ball", radius: 1, grow: [0.5, 1.5], color: "tint", life: 0.2 }], tint: 0x00ffaa }],
+      },
+      { vfx },
+    );
+    world.cues.emit({ binding: cueBinding("on_event", "k", "vfx.pop"), source: ent, point: { x: 7, y: 1, z: -2 } });
+    expect(presenter.present(world.cues)).toBe(1);
+    expect(vfx.live).toBe(5);
+
+    // MUST-FIX #2: negative world Y is preserved (zero hardcoded y=0.02 floor clamp!)
+    vfx.clear();
+    vfx.play([{ kind: "mesh", geo: "disc", radius: 1, grow: [1, 1], color: 0xffffff, life: 1 }], { x: 0, y: -10, z: 0 });
+    vfx.step(0.05, camera);
+    const discBatch = scene.children.find((obj): obj is Mesh => obj instanceof Mesh && obj.geometry.type === "CircleGeometry");
+    expect(discBatch).toBeDefined();
+    if (discBatch !== undefined && "getMatrixAt" in discBatch && typeof discBatch.getMatrixAt === "function") {
+      const mat4 = new Matrix4();
+      discBatch.getMatrixAt(0, mat4);
+      expect(mat4.elements[13]).toBeCloseTo(-10, 4);
+    }
+
+    // MUST-FIX #3: atomic op validation rejects NaN, count: Infinity, and unknown texture without partial emission!
+    vfx.clear();
+    expect(() => {
+      vfx.play(
+        [
+          { kind: "mesh", geo: "ball", radius: 1, grow: [1, 1], color: 0xffffff, life: 1 },
+          { kind: "burst", count: Number.POSITIVE_INFINITY, speed: 1, size: [1, 1], color: 0xffffff, life: 1 },
+        ],
+        { x: 0, y: 0, z: 0 },
+      );
+    }).toThrow(RangeError);
+    expect(vfx.live).toBe(0);
+    expect(() => {
+      vfx.play([{ kind: "light", color: 0xffffff, intensity: Number.NaN, range: 10, life: 1 }], { x: 0, y: 0, z: 0 });
+    }).toThrow(RangeError);
+    expect(() => {
+      vfx.play([{ kind: "mesh", geo: "ball", radius: 1, grow: [1, 1], color: 0xffffff, tex: "missing", life: 1 }], { x: 0, y: 0, z: 0 });
+    }).toThrow(RangeError);
+
+    // Two independent trail tables do NOT clobber each other's timers!
+    const tableA = [{ tag: "burning", everySec: 0.2, ops: [lit({ kind: "burst", count: 1, speed: 1, size: lit([0.1, 0.1]), color: 0xff0000, life: 0.5 })] }];
+    const tableB = [{ tag: "burning", everySec: 0.2, ops: [lit({ kind: "burst", count: 1, speed: 1, size: lit([0.1, 0.1]), color: 0x00ff00, life: 0.5 })] }];
+    vfx.clear();
+    for (let k = 0; k < 4; k += 1) {
+      vfx.stepTrails(world, 0.05, tableA);
+      vfx.stepTrails(world, 0.05, tableB);
+    }
+    expect(vfx.live).toBe(2); // each table accumulated 4 * 0.05 = 0.20s -> 1 emission each = 2 total!
+
+    // MUST-FIX #1: createBloomNodes composes valid outputNode & explicitly disposes scenePass + bloomPass!
+    const bloomNodes = createBloomNodes(scene, camera, { strength: 0.45, radius: 0.35, threshold: 0.85 });
+    expect(bloomNodes.outputNode instanceof Node).toBe(true);
+    bloomNodes.dispose();
+
+    vfx.dispose();
+    expect(vfx.live).toBe(0);
+    expect(vfx.drawCalls).toBe(0);
   });
 });

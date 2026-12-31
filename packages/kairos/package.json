@@ -1,6 +1,6 @@
 {
   "name": "kairos",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": false,
   "description": "Data-oriented, Effect v4-native, genre-agnostic 3D & simulation engine (SoA ECS + WebGPU client + Vite 8 CLI).",
   "license": "MIT",
@@ -46,6 +46,7 @@
     "./client/input": "./src/client/input.ts",
     "./client/renderer": "./src/client/renderer.ts",
     "./client/scene": "./src/client/scene.ts",
+    "./client/vfx": "./src/client/vfx.ts",
     "./cli/app": "./src/cli/app.ts"
   },
   "dependencies": {
