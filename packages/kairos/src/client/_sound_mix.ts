@@ -199,13 +199,13 @@ function mixEventLeaves(
   ev: SoundTrackEvent,
   params: { readonly start: number; readonly rate: number; readonly evGain: number; readonly revSend: number; readonly sp: { readonly left: number; readonly right: number } },
 ): void {
-  for (const { key, leaf } of resolveSoundLeaves(ev.id, def, ev.variant, ctx.nextUnit)) {
+  for (const { key, leaf, gainMul, pitchJitter, gainJitter } of resolveSoundLeaves(ev.id, def, ev.variant, ctx.nextUnit)) {
     const pcm = ctx.loadLeaf(key, leaf);
-    // Deterministic seeded pitchJitter & gainJitter matching live SoundBank defaults & draw order.
-    const pj = leaf.pitchJitter ?? def.pitchJitter ?? 0.04;
-    const gj = leaf.gainJitter ?? def.gainJitter ?? 0.05;
+    // Deterministic seeded pitchJitter & gainJitter matching live SoundBank defaults & draw order (honoring nested container overrides!).
+    const pj = pitchJitter ?? 0.04;
+    const gj = gainJitter ?? 0.05;
     const leafRate = Math.max(0.1, params.rate * (1 + (ctx.nextUnit() * 2 - 1) * pj));
-    const leafGain = ("url" in leaf ? (leaf.gain ?? 1) : 1) * Math.max(0, 1 + (ctx.nextUnit() * 2 - 1) * gj);
+    const leafGain = ("url" in leaf ? (leaf.gain ?? 1) : 1) * gainMul * Math.max(0, 1 + (ctx.nextUnit() * 2 - 1) * gj);
     const gL = params.evGain * leafGain * params.sp.left;
     const gR = params.evGain * leafGain * params.sp.right;
     mixMonoResampledStereo(bus.left, bus.right, pcm, { start: params.start, rate: leafRate, gainL: gL, gainR: gR });
@@ -228,7 +228,7 @@ function mixSingleEvent(ctx: MixContext, ev: SoundTrackEvent): void {
   mixEventLeaves(ctx, bus, def, ev, {
     start: Math.floor(ev.atSec * ctx.sr),
     rate: safePosRate(ev.rate),
-    evGain: safeGain(ev.gain) * ("layers" in def ? 1 : (def.gain ?? 1)),
+    evGain: safeGain(ev.gain),
     revSend: Math.max(0, Math.min(1, def.reverbSend ?? 0)) * busGain,
     sp: computeSpatialGains(ev, l.pos, l.forward),
   });
@@ -348,14 +348,13 @@ function mixAllLoops(ctx: MixContext, loops: ReadonlyArray<SoundTrackLoop> | und
     if (def === undefined) throw new RangeError(`Unknown loop sound id "${loop.id}" in mixSoundTrackPcm`);
     const bus = ctx.busMap.get(loop.bus ?? def.bus ?? "sfx");
     if (bus === undefined) continue;
-    const outerGain = "layers" in def ? 1 : (def.gain ?? 1);
-    for (const { key, leaf } of resolveSoundLeaves(loop.id, def, loop.variant, ctx.nextUnit)) {
-      const leafGain = "url" in leaf ? (leaf.gain ?? 1) : 1;
+    for (const { key, leaf, gainMul } of resolveSoundLeaves(loop.id, def, loop.variant, ctx.nextUnit)) {
+      const leafGain = ("url" in leaf ? (leaf.gain ?? 1) : 1) * gainMul;
       mixLoopTrackInto(bus, ctx.loadLeaf(key, leaf), loop, {
         fallbackListener: ctx.fallbackListener,
         listeners: ctx.listeners,
         sr: ctx.sr,
-        extraGain: outerGain * leafGain,
+        extraGain: leafGain,
       });
     }
   }
@@ -388,9 +387,15 @@ export function mixSoundTrackPcm(
     loadLeaf: (key, leaf) => {
       const cached = pcmCache.get(key);
       if (cached !== undefined) return cached;
-      const pcm = "layers" in leaf
-        ? renderSoundPcm(leaf, sr, cueSeedFor(baseSeed, key))
-        : options.decodeUrl?.(leaf.url, sr) ?? new Float32Array(0);
+      if (!("layers" in leaf)) {
+        if (options.decodeUrl === undefined) {
+          throw new RangeError(`mixSoundTrackPcm requires options.decodeUrl to render UrlSoundDef "${leaf.url}" (key "${key}")`);
+        }
+        const decoded = options.decodeUrl(leaf.url, sr);
+        pcmCache.set(key, decoded);
+        return decoded;
+      }
+      const pcm = renderSoundPcm(leaf, sr, cueSeedFor(baseSeed, key));
       pcmCache.set(key, pcm);
       return pcm;
     },

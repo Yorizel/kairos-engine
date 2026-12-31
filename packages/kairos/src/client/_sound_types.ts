@@ -101,18 +101,18 @@ export interface UrlSoundDef extends SoundCommonMeta {
 
 export interface RandomSoundDef extends SoundCommonMeta {
   readonly kind: "random";
-  readonly variants: ReadonlyArray<LayeredSoundDef | UrlSoundDef>;
+  readonly variants: ReadonlyArray<SoundDef>;
 }
 
 export interface SwitchSoundDef extends SoundCommonMeta {
   readonly kind: "switch";
   readonly defaultVariant: string;
-  readonly cases: Readonly<Record<string, LayeredSoundDef | UrlSoundDef>>;
+  readonly cases: Readonly<Record<string, SoundDef>>;
 }
 
 export interface LayerContainerDef extends SoundCommonMeta {
   readonly kind: "layer";
-  readonly parts: ReadonlyArray<LayeredSoundDef | UrlSoundDef>;
+  readonly parts: ReadonlyArray<SoundDef>;
 }
 
 export type SoundDef = LayeredSoundDef | UrlSoundDef | RandomSoundDef | SwitchSoundDef | LayerContainerDef;

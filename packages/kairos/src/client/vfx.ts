@@ -208,6 +208,7 @@ interface VfxBatch {
   readonly opacityAttr: InstancedBufferAttribute;
   readonly blend: VfxBlend;
   readonly live: Particle[];
+  overwriteCursor: number;
 }
 
 interface LightSlot {
@@ -423,7 +424,10 @@ function stepBatch(batch: VfxBatch, dt: number, camera: Camera, sc: VfxScratch, 
     cursor.write += 1;
   }
   live.length = cursor.write;
+  if (cursor.write < mesh.instanceMatrix.count) batch.overwriteCursor = 0;
   mesh.count = cursor.write;
+  // Hide empty batches after stepping so idle/warmed batches skip per-frame CPU traversal on ThinkPad T480 (kept visible before first step so vfx.warm/kr.warm compile shaders!).
+  mesh.visible = cursor.write > 0;
   if (cursor.write > 0) {
     mesh.instanceMatrix.clearUpdateRanges();
     mesh.instanceMatrix.addUpdateRange(0, cursor.write * 16);
@@ -475,6 +479,7 @@ function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon)
       transparent: true,
       depthWrite: false,
       side: DoubleSide,
+      forceSinglePass: true,
       blending: spec.blend === "normal" ? NormalBlending : AdditiveBlending,
     });
     m.opacityNode = float(1).sub(uv().x).mul(attribute("aStrength")).clamp(0, 1);
@@ -601,6 +606,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       transparent: true,
       depthWrite: false,
       side: DoubleSide,
+      forceSinglePass: true,
       fog: isNormal,
       blending: isNormal ? NormalBlending : AdditiveBlending,
       ...(map === undefined ? {} : { map }),
@@ -616,15 +622,22 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     mesh.count = 0;
     mesh.frustumCulled = false;
     options.scene.add(mesh);
-    const created: VfxBatch = { mesh, material, geometry, ownedGeo: owned, opacityAttr, blend, live: [] };
+    const created: VfxBatch = { mesh, material, geometry, ownedGeo: owned, opacityAttr, blend, live: [], overwriteCursor: 0 };
     batches.set(key, created);
     return created;
   }
 
   function pushParticle(batch: VfxBatch, p: Omit<Particle, "r" | "g" | "b" | "age">, colorHex: number, intensity: number): void {
-    if (batch.live.length >= cap) batch.live.shift();
     sc.col.setHex(colorHex);
-    batch.live.push({ ...p, r: sc.col.r * intensity, g: sc.col.g * intensity, b: sc.col.b * intensity, age: 0 });
+    const entry: Particle = { ...p, r: sc.col.r * intensity, g: sc.col.g * intensity, b: sc.col.b * intensity, age: 0 };
+    if (batch.live.length < cap) {
+      batch.live.push(entry);
+    } else {
+      // O(1) circular ring-buffer overwrite (eliminates O(n) live.shift() stall under burst spam on T480!).
+      batch.live[batch.overwriteCursor] = entry;
+      batch.overwriteCursor = (batch.overwriteCursor + 1) % cap;
+    }
+    batch.mesh.visible = true;
   }
 
   function sampleBurstVel(op: Extract<VfxOp, { readonly kind: "burst" }>, at: VfxAt, spd: number): { readonly vx: number; readonly vy: number; readonly vz: number } {
@@ -815,7 +828,12 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       return Array.from(batches.values()).reduce((sum, b) => sum + b.live.length, 0);
     },
     clear(): void {
-      for (const batch of batches.values()) { batch.live.length = 0; batch.mesh.count = 0; }
+      for (const batch of batches.values()) {
+        batch.live.length = 0;
+        batch.overwriteCursor = 0;
+        batch.mesh.count = 0;
+        batch.mesh.visible = false;
+      }
       for (const r of ribbons) r.clear();
       for (const slot of lights) { slot.peak = 0; slot.light.intensity = 0; }
     },

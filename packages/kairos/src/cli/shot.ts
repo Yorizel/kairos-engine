@@ -31,6 +31,7 @@ export interface DawnShotOptions {
   readonly height: number;
   readonly fps?: number;
   readonly wav?: string;
+  readonly publicDir?: string;
 }
 
 export interface FfmpegMuxer {
@@ -225,9 +226,15 @@ export function extractShotAudio(result: unknown): ShotAudioSpec | undefined {
   return { defs, events, ...extractShotAudioMeta(a) };
 }
 
-function muxAudioOntoMp4(mp4Path: string, entryPath: string, audio: ShotAudioSpec, frameCount: number, fps: number): void {
+function muxAudioOntoMp4(
+  mp4Path: string,
+  entryPath: string,
+  audio: ShotAudioSpec,
+  frameCount: number,
+  meta: { readonly fps: number; readonly publicDir?: string },
+): void {
   const sr = audio.sampleRate ?? 44100;
-  const dur = audio.durationSec ?? Math.max(0.1, frameCount / Math.max(1, fps));
+  const dur = audio.durationSec ?? Math.max(0.1, frameCount / Math.max(1, meta.fps));
   const entryDir = dirname(resolve(entryPath));
   const stereo = mixSoundTrackPcm(audio.defs, audio.events, dur, {
     sampleRate: sr,
@@ -237,7 +244,7 @@ function muxAudioOntoMp4(mp4Path: string, entryPath: string, audio: ShotAudioSpe
     ...(audio.masterGain === undefined ? {} : { masterGain: audio.masterGain }),
     ...(audio.reverbTimeSec === undefined ? {} : { reverbTimeSec: audio.reverbTimeSec }),
     ...(audio.seed === undefined ? {} : { seed: audio.seed }),
-    decodeUrl: (url, rate) => decodeLocalAudioViaFfmpeg(url, rate, entryDir),
+    decodeUrl: (url, rate) => decodeLocalAudioViaFfmpeg(url, rate, entryDir, meta.publicDir),
   });
   const wavBytes = encodeWav(stereo, sr);
   const tmpWav = `${mp4Path}.tmp.wav`;
@@ -297,7 +304,7 @@ export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<
       const outMp4 = resolve(opts.out);
       const inlineAudio = opts.wav === undefined ? extractShotAudio(result) : undefined;
       if (inlineAudio !== undefined && (inlineAudio.events.length > 0 || (inlineAudio.loops?.length ?? 0) > 0)) {
-        muxAudioOntoMp4(outMp4, opts.entry, inlineAudio, frames.count, fps);
+        muxAudioOntoMp4(outMp4, opts.entry, inlineAudio, frames.count, { fps, ...(opts.publicDir === undefined ? {} : { publicDir: opts.publicDir }) });
       }
       saved.push(outMp4);
     }

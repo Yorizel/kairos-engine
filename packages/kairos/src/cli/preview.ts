@@ -13,6 +13,7 @@ export interface PreviewOptions {
   readonly clip?: string;
   readonly cue?: string;
   readonly sound?: string;
+  readonly publicDir?: string;
   readonly frames?: number;
 }
 
@@ -48,7 +49,7 @@ export async function runPreview(opts: PreviewOptions): Promise<string> {
   const outPath = resolve(opts.out);
   if (opts.sound !== undefined || /\.(?:wav|ogg|opus|mp3|flac|m4a|aac|webm)$/iu.test(abs)) {
     const { runPreviewSound } = await import("./_preview_sound.ts");
-    return runPreviewSound(opts.file, opts.sound ?? "*", outPath);
+    return runPreviewSound(opts.file, opts.sound ?? "*", outPath, opts.publicDir === undefined ? undefined : { publicDir: opts.publicDir });
   }
   const frames = Math.max(2, Math.min(12, Math.floor(opts.frames ?? 6)));
   if (abs.toLowerCase().endsWith(".glb")) {

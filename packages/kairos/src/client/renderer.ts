@@ -48,6 +48,8 @@ export interface BloomOptions {
   readonly radius?: number;
   readonly threshold?: number;
   readonly resolutionScale?: number;
+  /** Number of separable blur mip levels (`1..5`, default `2` = 6 total GPU passes instead of 12 for ThinkPad T480 CPU/GPU budget!). */
+  readonly bloomPasses?: number;
 }
 
 export interface KairosRendererOptions {
@@ -93,17 +95,43 @@ interface ResolvedBloom {
   readonly radius: number;
   readonly threshold: number;
   readonly resolutionScale: number;
+  readonly bloomPasses: number;
 }
 
-function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): ResolvedBloom | undefined {
+const DEFAULT_BLOOM_PASSES = 2;
+const BLOOM_MIP_FACTORS: ReadonlyArray<number> = [1.0, 0.8, 0.6, 0.4, 0.2];
+
+function clampBloomPasses(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_BLOOM_PASSES;
+  return Math.max(1, Math.min(5, Math.floor(raw)));
+}
+
+export function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): ResolvedBloom | undefined {
   if (bloomOpt === undefined || bloomOpt === false) return undefined;
-  if (bloomOpt === true) return { strength: 0.45, radius: 0.35, threshold: 0.85, resolutionScale: 0.25 };
+  if (bloomOpt === true) {
+    return { strength: 0.45, radius: 0.35, threshold: 0.85, resolutionScale: 0.25, bloomPasses: DEFAULT_BLOOM_PASSES };
+  }
   return {
     strength: bloomOpt.strength ?? 0.45,
     radius: bloomOpt.radius ?? 0.35,
     threshold: bloomOpt.threshold ?? 0.85,
     resolutionScale: Math.max(0.125, Math.min(1, bloomOpt.resolutionScale ?? 0.25)),
+    bloomPasses: clampBloomPasses(bloomOpt.bloomPasses),
   };
+}
+
+/** Configures Three.js BloomNode mip count (cuts default 12 passes down to 2*mips+2 passes while zeroing unused mip tints cleanly). */
+export function configureBloomMips(bloomPass: ReturnType<typeof bloom>, mips: number): void {
+  const clamped = clampBloomPasses(mips);
+  Object.assign(bloomPass, { _nMips: clamped });
+  const activeSum = BLOOM_MIP_FACTORS.slice(0, clamped).reduce((a, b) => a + b, 0);
+  const gain = clamped < 5 ? Math.min(1.45, 3.0 / Math.max(0.5, activeSum)) : 1;
+  for (let i = 0; i < bloomPass.bloomTintColors.length; i += 1) {
+    const tint = bloomPass.bloomTintColors[i];
+    if (tint === undefined) continue;
+    if (i < clamped) tint.set(gain, gain, gain);
+    else tint.set(0, 0, 0);
+  }
 }
 
 interface PipelineHandle {
@@ -122,7 +150,10 @@ function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: Camer
   const scenePass = pass(scene, camera);
   const sceneColor = scenePass.getTextureNode("output");
   const bloomPass = spec.bloomCfg === undefined ? undefined : bloom(sceneColor, spec.bloomCfg.strength, spec.bloomCfg.radius, spec.bloomCfg.threshold);
-  if (bloomPass !== undefined && spec.bloomCfg !== undefined) bloomPass.setResolutionScale(spec.bloomCfg.resolutionScale);
+  if (bloomPass !== undefined && spec.bloomCfg !== undefined) {
+    bloomPass.setResolutionScale(spec.bloomCfg.resolutionScale);
+    configureBloomMips(bloomPass, spec.bloomCfg.bloomPasses);
+  }
   const withBloom = bloomPass === undefined ? sceneColor : bloomPass.add(sceneColor);
   const withCompose = spec.compose === undefined ? withBloom : spec.compose(withBloom);
   const rendered: unknown = spec.useFxaa ? renderOutput(withCompose) : undefined;

@@ -85,25 +85,32 @@ interface RenderedVariantPcm {
   readonly preScaledClipped: boolean;
 }
 
-function renderLeafStereo(leaf: LayeredSoundDef | UrlSoundDef, outerGain: number, baseDir: string, sampleRate: number): RenderedVariantPcm {
+interface AudioResolveCtx {
+  readonly baseDir: string;
+  readonly publicDir?: string;
+  readonly sampleRate: number;
+}
+
+const MAX_PREVIEW_NEST_DEPTH = 4;
+
+function renderLeafStereo(leaf: LayeredSoundDef | UrlSoundDef, outerGain: number, ctx: AudioResolveCtx): RenderedVariantPcm {
   if (isLayeredDef(leaf)) {
-    const raw = renderSoundPcm(leaf, sampleRate, 1);
-    const preScaledClipped = outerGain < 1 && inspectAudioPcm(raw, sampleRate).issues.includes("clipping");
+    const raw = renderSoundPcm(leaf, ctx.sampleRate, 1);
+    const preScaledClipped = outerGain < 1 && inspectAudioPcm(raw, ctx.sampleRate).issues.includes("clipping");
     const scaled = scaleMono(raw, outerGain);
     return { stereo: { left: scaled, right: scaled }, preScaledClipped };
   }
-  const rawSt = decodeLocalStereoAudioViaFfmpeg(leaf.url, sampleRate, baseDir);
+  const rawSt = decodeLocalStereoAudioViaFfmpeg(leaf.url, ctx.sampleRate, ctx.baseDir, ctx.publicDir);
   return { stereo: scaleStereo(rawSt, outerGain * (leaf.gain ?? 1)), preScaledClipped: false };
 }
 
-function sumLayerPartsStereo(parts: ReadonlyArray<LayeredSoundDef | UrlSoundDef>, outerGain: number, baseDir: string, sampleRate: number): RenderedVariantPcm {
-  if (parts.length === 0) return { stereo: { left: new Float32Array(0), right: new Float32Array(0) }, preScaledClipped: false };
-  const rendered = parts.map((p) => renderLeafStereo(p, outerGain, baseDir, sampleRate));
-  const maxLen = rendered.reduce((m, r) => Math.max(m, r.stereo.left.length, r.stereo.right.length), 0);
+function sumRenderedStereo(items: ReadonlyArray<RenderedVariantPcm>): RenderedVariantPcm {
+  if (items.length === 0) return { stereo: { left: new Float32Array(0), right: new Float32Array(0) }, preScaledClipped: false };
+  const maxLen = items.reduce((m, r) => Math.max(m, r.stereo.left.length, r.stereo.right.length), 0);
   const left = new Float32Array(maxLen);
   const right = new Float32Array(maxLen);
   const state = { preClipped: false };
-  for (const r of rendered) {
+  for (const r of items) {
     if (r.preScaledClipped) state.preClipped = true;
     for (let i = 0; i < r.stereo.left.length; i += 1) left[i] = (left[i] ?? 0) + (r.stereo.left[i] ?? 0);
     for (let i = 0; i < r.stereo.right.length; i += 1) right[i] = (right[i] ?? 0) + (r.stereo.right[i] ?? 0);
@@ -116,25 +123,48 @@ interface RenderableSoundVariant {
   readonly render: () => RenderedVariantPcm;
 }
 
-/** Expands a SoundDef into every renderable stereo variant (summing all parts of `layer` containers & preserving true stereo URL leaves!). */
-function expandDefVariants(id: string, def: SoundDef, baseDir: string, sampleRate: number): ReadonlyArray<RenderableSoundVariant> {
+function combineLayerPartVariants(id: string, partLists: ReadonlyArray<ReadonlyArray<RenderableSoundVariant>>): ReadonlyArray<RenderableSoundVariant> {
+  if (partLists.length === 0) return [{ label: id, render: () => sumRenderedStereo([]) }];
+  // Zip up to the longest nested random/switch part (reusing index 0 for shorter parts) -> covers EVERY nested leaf without cartesian explosion!
+  const maxCount = Math.max(1, ...partLists.map((list) => list.length));
+  const out: RenderableSoundVariant[] = [];
+  for (let i = 0; i < maxCount; i += 1) {
+    const chosen: RenderableSoundVariant[] = [];
+    for (const list of partLists) {
+      const pick = list[i] ?? list[0];
+      if (pick !== undefined) chosen.push(pick);
+    }
+    const label = maxCount === 1 ? id : `${id}#${String(i)}`;
+    out.push({ label, render: () => sumRenderedStereo(chosen.map((c) => c.render())) });
+  }
+  return out;
+}
+
+/** Recursively expands nested SoundDef containers (`random`/`switch`/`layer`, depth <= 4) covering EVERY nested variant! */
+function expandDefVariants(id: string, def: SoundDef, ctx: AudioResolveCtx, outerGain = 1, depth = 0): ReadonlyArray<RenderableSoundVariant> {
+  if (depth > MAX_PREVIEW_NEST_DEPTH) {
+    throw new RangeError(`SoundDef container nesting exceeds max depth (${String(MAX_PREVIEW_NEST_DEPTH)}) at "${id}"`);
+  }
   if (isLayeredDef(def) || isUrlDef(def)) {
-    return [{ label: id, render: () => renderLeafStereo(def, 1, baseDir, sampleRate) }];
+    return [{ label: id, render: () => renderLeafStereo(def, outerGain, ctx) }];
   }
-  const outerGain = def.gain ?? 1;
+  const g = outerGain * (def.gain ?? 1);
   if (def.kind === "layer") {
-    return [{ label: id, render: () => sumLayerPartsStereo(def.parts, outerGain, baseDir, sampleRate) }];
+    const partLists = def.parts.map((part, idx) => expandDefVariants(`${id}:p${String(idx)}`, part, ctx, g, depth + 1));
+    return combineLayerPartVariants(id, partLists);
   }
+  const out: RenderableSoundVariant[] = [];
   if (def.kind === "random") {
-    return def.variants.map((leaf, idx) => ({
-      label: `${id}#${String(idx)}`,
-      render: () => renderLeafStereo(leaf, outerGain, baseDir, sampleRate),
-    }));
+    for (let idx = 0; idx < def.variants.length; idx += 1) {
+      const child = def.variants[idx];
+      if (child !== undefined) out.push(...expandDefVariants(`${id}#${String(idx)}`, child, ctx, g, depth + 1));
+    }
+    return out;
   }
-  return Object.entries(def.cases).map(([caseKey, leaf]) => ({
-    label: `${id}#${caseKey}`,
-    render: () => renderLeafStereo(leaf, outerGain, baseDir, sampleRate),
-  }));
+  for (const [caseKey, child] of Object.entries(def.cases)) {
+    out.push(...expandDefVariants(`${id}#${caseKey}`, child, ctx, g, depth + 1));
+  }
+  return out;
 }
 
 type Rgb = readonly [number, number, number];
@@ -284,8 +314,7 @@ export function renderSoundSpectrogramPng(pcm: Float32Array | StereoPcm, sampleR
 function selectPreviewVariant(
   catalog: ReadonlyMap<string, SoundDef>,
   soundId: string,
-  baseDir: string,
-  sampleRate: number,
+  ctx: AudioResolveCtx,
   filePath: string,
 ): RenderableSoundVariant {
   const hashPos = soundId.indexOf("#");
@@ -298,7 +327,7 @@ function selectPreviewVariant(
     const avail = Array.from(catalog.keys()).join(", ") || "(none)";
     throw new RangeError(`Sound "${soundId}" not found in "${filePath}". Available: ${avail}`);
   }
-  const variants = expandDefVariants(entry[0], entry[1], baseDir, sampleRate);
+  const variants = expandDefVariants(entry[0], entry[1], ctx);
   const chosen = variantTag === undefined
     ? variants[0]
     : variants.find((v) => v.label === `${entry[0]}#${variantTag}`);
@@ -308,14 +337,21 @@ function selectPreviewVariant(
   return chosen;
 }
 
-export async function runPreviewSound(filePath: string, soundId: string, outPath: string, sampleRate = 44100): Promise<string> {
+export async function runPreviewSound(
+  filePath: string,
+  soundId: string,
+  outPath: string,
+  opts?: { readonly sampleRate?: number; readonly publicDir?: string },
+): Promise<string> {
+  const sampleRate = opts?.sampleRate ?? 44100;
   const abs = resolve(filePath);
   const resolved: { readonly label: string; readonly pcm: Float32Array | StereoPcm } = isAudioFilePath(abs)
-    ? { label: soundId === "*" ? filePath : soundId, pcm: decodeLocalStereoAudioViaFfmpeg(abs, sampleRate) }
+    ? { label: soundId === "*" ? filePath : soundId, pcm: decodeLocalStereoAudioViaFfmpeg(abs, sampleRate, undefined, opts?.publicDir) }
     : await (async () => {
         const mod: unknown = await import(pathToFileURL(abs).href);
         if (!Predicate.isObject(mod)) throw new RangeError(`Audio preview file "${filePath}" did not export an object`);
-        const chosen = selectPreviewVariant(collectModuleSounds(mod), soundId, dirname(abs), sampleRate, filePath);
+        const ctx: AudioResolveCtx = { baseDir: dirname(abs), sampleRate, ...(opts?.publicDir === undefined ? {} : { publicDir: opts.publicDir }) };
+        const chosen = selectPreviewVariant(collectModuleSounds(mod), soundId, ctx, filePath);
         return { label: chosen.label, pcm: chosen.render().stereo };
       })();
   const report = inspectAudioPcm(resolved.pcm, sampleRate);
@@ -337,11 +373,15 @@ function auditOneVariant(variant: RenderableSoundVariant, sampleRate: number, is
   }
 }
 
-export async function runDoctorAudio(filePath: string, sampleRate = 44100): Promise<DoctorReport> {
+export async function runDoctorAudio(
+  filePath: string,
+  opts?: { readonly sampleRate?: number; readonly publicDir?: string },
+): Promise<DoctorReport> {
+  const sampleRate = opts?.sampleRate ?? 44100;
   const abs = resolve(filePath);
   const issues: DoctorIssue[] = [];
   if (isAudioFilePath(abs)) {
-    const pcm = decodeLocalStereoAudioViaFfmpeg(abs, sampleRate);
+    const pcm = decodeLocalStereoAudioViaFfmpeg(abs, sampleRate, undefined, opts?.publicDir);
     const rep = inspectAudioPcm(pcm, sampleRate);
     for (const code of rep.issues) issues.push({ code, object: filePath, message: rep.summary });
     return { ok: issues.length === 0, summary: `[kairos doctor audio] ${filePath} ${rep.summary}`, issues };
@@ -350,9 +390,10 @@ export async function runDoctorAudio(filePath: string, sampleRate = 44100): Prom
   if (!Predicate.isObject(mod)) throw new RangeError(`Audio doctor file "${filePath}" did not export an object`);
   const catalog = collectModuleSounds(mod);
   if (catalog.size === 0) throw new RangeError(`No SoundDef exports found in "${filePath}"`);
+  const ctx: AudioResolveCtx = { baseDir: dirname(abs), sampleRate, ...(opts?.publicDir === undefined ? {} : { publicDir: opts.publicDir }) };
   const checked = { count: 0 };
   for (const [id, def] of catalog) {
-    for (const variant of expandDefVariants(id, def, dirname(abs), sampleRate)) {
+    for (const variant of expandDefVariants(id, def, ctx)) {
       checked.count += 1;
       auditOneVariant(variant, sampleRate, issues);
     }

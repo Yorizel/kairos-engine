@@ -73,15 +73,17 @@ const previewOut = Flag.String("out").pipe(Flag.withDescription("Output PNG path
 const previewClip = Flag.String("clip").pipe(Flag.withDescription("Clip name to render animation strip"), Flag.optional);
 const previewCue = Flag.String("cue").pipe(Flag.withDescription("Cue ID to render VFX strip"), Flag.optional);
 const previewSound = Flag.String("sound").pipe(Flag.withDescription("Sound ID (or '*' / audio file) to render Waveform + Spectrogram PNG & metrics"), Flag.optional);
+const publicDirFlag = Flag.Directory("public-dir").pipe(Flag.withDescription("Public directory for resolving web-root /sounds/... and /assets/... audio URLs"), Flag.optional);
 const previewFrames = Flag.Int("frames").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 12 }))), Flag.withDefault(6));
 
 const preview = Command.make(
   "preview",
-  { file: previewFile, out: previewOut, clip: previewClip, cue: previewCue, sound: previewSound, frames: previewFrames },
+  { file: previewFile, out: previewOut, clip: previewClip, cue: previewCue, sound: previewSound, publicDir: publicDirFlag, frames: previewFrames },
   Effect.fnUntraced(function*(args) {
     const clip = Option.getOrUndefined(args.clip);
     const cue = Option.getOrUndefined(args.cue);
     const sound = Option.getOrUndefined(args.sound);
+    const publicDir = Option.getOrUndefined(args.publicDir);
     const msg = yield* Effect.tryPromise({
       try: async () => {
         installPeerDedupe(args.file);
@@ -93,6 +95,7 @@ const preview = Command.make(
           ...(clip === undefined ? {} : { clip }),
           ...(cue === undefined ? {} : { cue }),
           ...(sound === undefined ? {} : { sound }),
+          ...(publicDir === undefined ? {} : { publicDir }),
         });
       },
       catch: userError("kairos preview failed: "),
@@ -108,13 +111,22 @@ const shotH = Flag.Int("height").pipe(Flag.withSchema(Schema.Int.check(Schema.is
 const shotFps = Flag.Int("fps").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 120 }))), Flag.withDefault(30));
 const shotWav = Flag.String("wav").pipe(Flag.withDescription("Optional WAV audio track to mux in .mp4 film mode"), Flag.optional);
 
-const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW, height: shotH, fps: shotFps, wav: shotWav }, Effect.fnUntraced(function*(flags) {
+const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW, height: shotH, fps: shotFps, wav: shotWav, publicDir: publicDirFlag }, Effect.fnUntraced(function*(flags) {
   const wav = Option.getOrUndefined(flags.wav);
+  const publicDir = Option.getOrUndefined(flags.publicDir);
   const saved = yield* Effect.tryPromise({
     try: async () => {
       installPeerDedupe(flags.entry);
       const { runDawnShot } = await import("./shot.ts");
-      return runDawnShot({ entry: flags.entry, out: flags.out, width: flags.width, height: flags.height, fps: flags.fps, ...(wav === undefined ? {} : { wav }) });
+      return runDawnShot({
+        entry: flags.entry,
+        out: flags.out,
+        width: flags.width,
+        height: flags.height,
+        fps: flags.fps,
+        ...(wav === undefined ? {} : { wav }),
+        ...(publicDir === undefined ? {} : { publicDir }),
+      });
     },
     catch: userError("kairos shot failed: "),
   });
@@ -127,12 +139,19 @@ const docMaxLights = Flag.Int("max-lights").pipe(Flag.withSchema(Schema.Int.chec
 const docMaxTex = Flag.Int("max-tex").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 64, maximum: 16_384 }))), Flag.withDefault(1024));
 const docAudio = Flag.Boolean("audio").pipe(Flag.withDescription("Audit SoundDef exports or audio file (RMS/Peak/Crest/DC/bands/issues)"), Flag.withDefault(false));
 
-const doctor = Command.make("doctor", { file: doctorFile, maxDraws: docMaxDraws, maxLights: docMaxLights, maxTex: docMaxTex, audio: docAudio }, Effect.fnUntraced(function*(args) {
+const doctor = Command.make("doctor", { file: doctorFile, maxDraws: docMaxDraws, maxLights: docMaxLights, maxTex: docMaxTex, audio: docAudio, publicDir: publicDirFlag }, Effect.fnUntraced(function*(args) {
+  const publicDir = Option.getOrUndefined(args.publicDir);
   const report = yield* Effect.tryPromise({
     try: async () => {
       installPeerDedupe(args.file);
       const { runDoctor } = await import("./doctor.ts");
-      return runDoctor(args.file, { maxDraws: args.maxDraws, maxLights: args.maxLights, maxTextureSize: args.maxTex, audio: args.audio });
+      return runDoctor(args.file, {
+        maxDraws: args.maxDraws,
+        maxLights: args.maxLights,
+        maxTextureSize: args.maxTex,
+        audio: args.audio,
+        ...(publicDir === undefined ? {} : { publicDir }),
+      });
     },
     catch: userError("kairos doctor failed: "),
   });

@@ -431,36 +431,102 @@ export function renderSoundPcm(def: LayeredSoundDef, sampleRate = 44100, seed = 
 export interface ResolvedSoundLeaf {
   readonly key: string;
   readonly leaf: LayeredSoundDef | UrlSoundDef;
+  /** Product of enclosing container gains (1 for top-level leaves). */
+  readonly gainMul: number;
+  readonly pitchJitter?: number;
+  readonly gainJitter?: number;
 }
 
-/** Resolves a container (`random` / `switch` / `layer`) or leaf def into concrete keyed leaves (unique cache key per variant/case!). */
+const MAX_SOUND_CONTAINER_DEPTH = 4;
+
+function inheritContainerMeta(items: ReadonlyArray<ResolvedSoundLeaf>, def: SoundDef): ReadonlyArray<ResolvedSoundLeaf> {
+  const g = def.gain ?? 1;
+  const pj = def.pitchJitter;
+  const gj = def.gainJitter;
+  if (g === 1 && pj === undefined && gj === undefined) return items;
+  return items.map((it) => {
+    const nextPj = it.pitchJitter ?? pj;
+    const nextGj = it.gainJitter ?? gj;
+    return {
+      key: it.key,
+      leaf: it.leaf,
+      gainMul: it.gainMul * g,
+      ...(nextPj === undefined ? {} : { pitchJitter: nextPj }),
+      ...(nextGj === undefined ? {} : { gainJitter: nextGj }),
+    };
+  });
+}
+
+function makeResolvedLeaf(id: string, leaf: LayeredSoundDef | UrlSoundDef): ResolvedSoundLeaf {
+  return {
+    key: `${id}#leaf`,
+    leaf,
+    gainMul: 1,
+    ...(leaf.pitchJitter === undefined ? {} : { pitchJitter: leaf.pitchJitter }),
+    ...(leaf.gainJitter === undefined ? {} : { gainJitter: leaf.gainJitter }),
+  };
+}
+
+/** Recursively resolves nested containers (`random` / `switch` / `layer`, depth <= 4) into concrete keyed leaves. */
 export function resolveSoundLeaves(
   id: string,
   def: SoundDef,
   variant: string | undefined,
   pickUnit: () => number,
+  depth = 0,
 ): ReadonlyArray<ResolvedSoundLeaf> {
-  if ("layers" in def || "url" in def) return [{ key: `${id}#leaf`, leaf: def }];
+  if (depth > MAX_SOUND_CONTAINER_DEPTH) {
+    throw new RangeError(`SoundDef container nesting exceeds max depth (${String(MAX_SOUND_CONTAINER_DEPTH)}) at "${id}"`);
+  }
+  if ("layers" in def || "url" in def) return [makeResolvedLeaf(id, def)];
   if (def.kind === "random") {
     if (def.variants.length === 0) return [];
     const idx = Math.min(def.variants.length - 1, Math.floor(pickUnit() * def.variants.length));
     const picked = def.variants[idx];
-    return picked === undefined ? [] : [{ key: `${id}#rnd:${String(idx)}`, leaf: picked }];
+    return picked === undefined ? [] : inheritContainerMeta(resolveSoundLeaves(`${id}#rnd:${String(idx)}`, picked, variant, pickUnit, depth + 1), def);
   }
   if (def.kind === "switch") {
     const chosenKey = variant !== undefined && Object.hasOwn(def.cases, variant) ? variant : def.defaultVariant;
     const chosen = def.cases[chosenKey];
-    return chosen === undefined ? [] : [{ key: `${id}#sw:${chosenKey}`, leaf: chosen }];
+    return chosen === undefined ? [] : inheritContainerMeta(resolveSoundLeaves(`${id}#sw:${chosenKey}`, chosen, variant, pickUnit, depth + 1), def);
   }
-  return def.parts.map((leaf, idx) => ({ key: `${id}#lay:${String(idx)}`, leaf }));
+  const out: ResolvedSoundLeaf[] = [];
+  for (let idx = 0; idx < def.parts.length; idx += 1) {
+    const part = def.parts[idx];
+    if (part !== undefined) {
+      out.push(...inheritContainerMeta(resolveSoundLeaves(`${id}#lay:${String(idx)}`, part, variant, pickUnit, depth + 1), def));
+    }
+  }
+  return out;
 }
 
-/** Lists every possible keyed leaf inside a SoundDef (used by `bank.warm()` so cache keys match runtime 1:1!). */
-export function listAllSoundLeaves(id: string, def: SoundDef): ReadonlyArray<ResolvedSoundLeaf> {
-  if ("layers" in def || "url" in def) return [{ key: `${id}#leaf`, leaf: def }];
-  if (def.kind === "random") return def.variants.map((leaf, idx) => ({ key: `${id}#rnd:${String(idx)}`, leaf }));
-  if (def.kind === "switch") return Object.entries(def.cases).map(([k, leaf]) => ({ key: `${id}#sw:${k}`, leaf }));
-  return def.parts.map((leaf, idx) => ({ key: `${id}#lay:${String(idx)}`, leaf }));
+/** Recursively lists every possible keyed leaf inside nested SoundDef containers (used by `bank.warm()` so cache keys match runtime!). */
+export function listAllSoundLeaves(id: string, def: SoundDef, depth = 0): ReadonlyArray<ResolvedSoundLeaf> {
+  if (depth > MAX_SOUND_CONTAINER_DEPTH) {
+    throw new RangeError(`SoundDef container nesting exceeds max depth (${String(MAX_SOUND_CONTAINER_DEPTH)}) at "${id}"`);
+  }
+  if ("layers" in def || "url" in def) return [{ key: `${id}#leaf`, leaf: def, gainMul: 1 }];
+  const g = def.gain ?? 1;
+  const pushScaled = (target: ResolvedSoundLeaf[], items: ReadonlyArray<ResolvedSoundLeaf>): void => {
+    for (const it of items) target.push({ key: it.key, leaf: it.leaf, gainMul: it.gainMul * g });
+  };
+  const out: ResolvedSoundLeaf[] = [];
+  if (def.kind === "random") {
+    for (let idx = 0; idx < def.variants.length; idx += 1) {
+      const child = def.variants[idx];
+      if (child !== undefined) pushScaled(out, listAllSoundLeaves(`${id}#rnd:${String(idx)}`, child, depth + 1));
+    }
+    return out;
+  }
+  if (def.kind === "switch") {
+    for (const [k, child] of Object.entries(def.cases)) pushScaled(out, listAllSoundLeaves(`${id}#sw:${k}`, child, depth + 1));
+    return out;
+  }
+  for (let idx = 0; idx < def.parts.length; idx += 1) {
+    const child = def.parts[idx];
+    if (child !== undefined) pushScaled(out, listAllSoundLeaves(`${id}#lay:${String(idx)}`, child, depth + 1));
+  }
+  return out;
 }
 
 export function cueSeedFor(baseSeed: number, id: string, variantIdx = 0): number {

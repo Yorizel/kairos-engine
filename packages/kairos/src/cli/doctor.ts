@@ -10,6 +10,7 @@ export interface DoctorBudget {
   readonly maxLights?: number;
   readonly maxTextureSize?: number;
   readonly audio?: boolean;
+  readonly publicDir?: string;
 }
 
 export interface DoctorIssue {
@@ -51,7 +52,7 @@ export async function runDoctor(filePath: string, budgetOpt: DoctorBudget = {}):
   installPeerDedupe(filePath);
   if (budgetOpt.audio === true) {
     const { runDoctorAudio } = await import("./_preview_sound.ts");
-    return runDoctorAudio(filePath);
+    return runDoctorAudio(filePath, budgetOpt.publicDir === undefined ? undefined : { publicDir: budgetOpt.publicDir });
   }
   const budget = {
     maxDraws: budgetOpt.maxDraws ?? DEFAULT_BUDGET.maxDraws,

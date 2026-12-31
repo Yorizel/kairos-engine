@@ -5,7 +5,7 @@
 
 import type { Vec3 } from "../protocol/volume.ts";
 import { makeClientRng } from "./_rng.ts";
-import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb } from "./_sound_dsp.ts";
+import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb, type ResolvedSoundLeaf } from "./_sound_dsp.ts";
 import { inspectAudioPcm } from "./_sound_inspect.ts";
 import { computeSpatialGains, DEFAULT_MASTER_GAIN, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type MixSoundTrackOptions, type SoundRecorder, type SoundTrackMetaOptions } from "./_sound_mix.ts";
 import { makeSoundStage } from "./_sound_stage.ts";
@@ -382,23 +382,22 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
     }
   }
 
-  function computeLeafGain(def: SoundDef, leaf: LayeredSoundDef | UrlSoundDef, atten: number, opts?: SoundPlayOptions): number {
-    const gj = leaf.gainJitter ?? def.gainJitter ?? 0.05;
-    const leafGain = "url" in leaf ? (leaf.gain ?? 1) : 1;
-    const outerGain = "layers" in def ? 1 : (def.gain ?? 1);
-    return Math.max(0, safeGain(opts?.gain) * outerGain * leafGain * atten * (1 + (rng.next() * 2 - 1) * gj));
+  function computeLeafGain(_def: SoundDef, resolved: ResolvedSoundLeaf, atten: number, opts?: SoundPlayOptions): number {
+    const gj = resolved.gainJitter ?? 0.05;
+    const leafGain = "url" in resolved.leaf ? (resolved.leaf.gain ?? 1) : 1;
+    return Math.max(0, safeGain(opts?.gain) * resolved.gainMul * leafGain * atten * (1 + (rng.next() * 2 - 1) * gj));
   }
 
-  function startOneShotLeaf(ctx: AudioContext, buf: AudioBuffer, def: SoundDef, leaf: LayeredSoundDef | UrlSoundDef, opts?: SoundPlayOptions): void {
+  function startOneShotLeaf(ctx: AudioContext, buf: AudioBuffer, def: SoundDef, resolved: ResolvedSoundLeaf, opts?: SoundPlayOptions): void {
     const prio = opts?.priority ?? def.priority ?? 0;
     if (!ensureVoiceSlot(prio, true)) return;
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    const pj = leaf.pitchJitter ?? def.pitchJitter ?? 0.04;
+    const pj = resolved.pitchJitter ?? 0.04;
     src.playbackRate.value = Math.max(0.1, safePosRate(opts?.rate) * (1 + (rng.next() * 2 - 1) * pj));
     const gainNode = ctx.createGain();
     const sp = computeSpatialGains(opts, audio.listenerPos, audio.listenerFwd);
-    gainNode.gain.value = computeLeafGain(def, leaf, sp.atten, opts);
+    gainNode.gain.value = computeLeafGain(def, resolved, sp.atten, opts);
     src.connect(gainNode);
     routeTailToBus(ctx, gainNode, sp.pan, opts?.bus ?? def.bus ?? "sfx", def.reverbSend ?? 0);
     const rec: ActiveVoiceRecord = { priority: prio, startedAt: readNow(), stop: () => { activeVoices.delete(rec); try { src.stop(); } catch { /* stopped */ } } };
@@ -457,8 +456,7 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
     const buf = resolved === undefined ? undefined : bufferForLeaf(ctx, resolved.key, resolved.leaf);
     // Continuous loops only steal strictly lower-priority voices (prevents equal-priority loop thrashing!).
     if (resolved === undefined || buf === undefined || !ensureVoiceSlot(prio, false)) return;
-    const outerGain = "layers" in vl.def ? 1 : (vl.def.gain ?? 1);
-    const leafGain = outerGain * ("url" in resolved.leaf ? (resolved.leaf.gain ?? 1) : 1);
+    const leafGain = resolved.gainMul * ("url" in resolved.leaf ? (resolved.leaf.gain ?? 1) : 1);
     bindLoopNodes(ctx, vl, buf, leafGain, prio);
   }
 
@@ -477,9 +475,9 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
 
   function dispatchAudible(ctx: AudioContext, id: string, def: SoundDef, opts?: SoundPlayOptions): void {
     if (def.duck !== undefined) triggerDuck(ctx, def.duck);
-    for (const { key, leaf } of resolveSoundLeaves(id, def, opts?.variant, () => rng.next())) {
-      const buf = bufferForLeaf(ctx, key, leaf);
-      if (buf !== undefined) startOneShotLeaf(ctx, buf, def, leaf, opts);
+    for (const resolved of resolveSoundLeaves(id, def, opts?.variant, () => rng.next())) {
+      const buf = bufferForLeaf(ctx, resolved.key, resolved.leaf);
+      if (buf !== undefined) startOneShotLeaf(ctx, buf, def, resolved, opts);
     }
   }
 
