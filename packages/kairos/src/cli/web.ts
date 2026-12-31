@@ -2,12 +2,16 @@
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { Stats } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { build, createServer, searchForWorkspaceRoot, type Plugin as VitePlugin } from "vite";
 import type { ResolvedAppConfig } from "./app.ts";
 
 const BUILD_MARKER_FILE = ".kairos-build";
 const SHARED_VITE_RESOLVE = { dedupe: ["three", "effect"] };
+export const DEV_OPTIMIZE_DEPS = {
+  include: ["three/webgpu", "three/tsl", "three/addons/tsl/display/BloomNode.js", "three/addons/utils/SkeletonUtils.js"],
+};
 
 function escapeHtml(raw: string): string {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -125,6 +129,15 @@ function makeOutDirPlugin(outDir: string): VitePlugin {
   };
 }
 
+function hasResolvableThree(absRoot: string): boolean {
+  try {
+    createRequire(join(absRoot, "package.json")).resolve("three/webgpu");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function startWebDev(
   rootDir: string,
   config: ResolvedAppConfig,
@@ -134,6 +147,7 @@ export async function startWebDev(
     root: absRoot,
     configFile: false,
     resolve: SHARED_VITE_RESOLVE,
+    ...(hasResolvableThree(absRoot) ? { optimizeDeps: DEV_OPTIMIZE_DEPS } : {}),
     server: {
       port: config.port,
       strictPort: false,

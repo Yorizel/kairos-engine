@@ -1,5 +1,5 @@
 // kairos/client/vfx — First-party declarative GPU VFX pool (3 agnostic ops: burst | mesh | light + continuous trail table).
-// Uses 1 InstancedMesh per (geometry, texture) + 4 fixed PointLights (zero shader recompilation, ~5 draw calls for 500+ particles).
+// Supports blend ("additive" | "normal"), HDR intensity (> 1.0), yOffset, 1 InstancedMesh per (geo, tex, blend) + 4 fixed PointLights.
 
 import {
   AdditiveBlending,
@@ -12,6 +12,7 @@ import {
   InstancedMesh,
   Matrix4,
   MeshBasicMaterial,
+  NormalBlending,
   PlaneGeometry,
   PointLight,
   Quaternion,
@@ -30,10 +31,14 @@ import type { World } from "../sim/world.ts";
 
 export type VfxCurve = readonly [from: number, to: number];
 export type VfxMeshGeo = "disc" | "ring" | "arc" | "tube" | "ball";
+export type VfxBlend = "additive" | "normal";
 
 interface VfxLook {
   readonly color: number | "tint";
   readonly tex?: string;
+  readonly blend?: VfxBlend;
+  readonly intensity?: number;
+  readonly yOffset?: number;
   readonly life: number;
 }
 
@@ -60,6 +65,7 @@ export type VfxOp =
       readonly color: number | "tint";
       readonly intensity: number;
       readonly range: number;
+      readonly yOffset?: number;
       readonly life: number;
     };
 
@@ -76,6 +82,7 @@ export interface VfxTrailRule {
   readonly tag?: string;
   readonly component?: AnyComponentDef;
   readonly everySec: number;
+  readonly yOffset?: number;
   readonly ops: ReadonlyArray<VfxOp>;
   readonly tint?: number | ((world: World, entity: EntityId) => number);
 }
@@ -125,6 +132,7 @@ interface VfxBatch {
   readonly mesh: InstancedMesh;
   readonly material: MeshBasicMaterial;
   readonly geometry: BufferGeometry;
+  readonly blend: VfxBlend;
   readonly live: Particle[];
 }
 
@@ -182,17 +190,24 @@ function assertCurve(curve: VfxCurve | undefined, label: string): void {
   if (!Number.isFinite(curve[0]) || !Number.isFinite(curve[1])) throw new RangeError(`Non-finite VFX ${label} curve`);
 }
 
+function validateVfxLook(op: VfxLook, textures: Readonly<Record<string, Texture>>): void {
+  if (op.tex !== undefined && !Object.hasOwn(textures, op.tex)) {
+    throw new RangeError(`Unknown VFX texture "${op.tex}"`);
+  }
+  if (op.intensity !== undefined) assertPositiveFinite(op.intensity, "intensity");
+  assertFinite(op.yOffset, "yOffset");
+}
+
 function validateVfxOp(op: VfxOp, textures: Readonly<Record<string, Texture>>): void {
   assertPositiveFinite(op.life, "life");
   if (op.kind === "light") {
     assertFinite(op.intensity, "light.intensity");
     assertFinite(op.range, "light.range");
+    assertFinite(op.yOffset, "light.yOffset");
     if (op.intensity < 0 || op.range < 0) throw new RangeError("VFX light intensity and range must be >= 0");
     return;
   }
-  if (op.tex !== undefined && !Object.hasOwn(textures, op.tex)) {
-    throw new RangeError(`Unknown VFX texture "${op.tex}"`);
-  }
+  validateVfxLook(op, textures);
   if (op.kind === "mesh") {
     if (op.radius !== "volume") assertPositiveFinite(op.radius, "mesh.radius");
     assertCurve(op.grow, "mesh.grow");
@@ -214,7 +229,8 @@ function stepBatch(
   camera: PerspectiveCamera,
   scratch: { readonly m: Matrix4; readonly q: Quaternion; readonly e: Euler; readonly pos: Vector3; readonly scl: Vector3; readonly col: Color },
 ): void {
-  const { mesh, live } = batch;
+  const { mesh, live, blend } = batch;
+  const isNormal = blend === "normal";
   const cursor = { write: 0 };
   for (const p of live) {
     p.age += dt;
@@ -237,8 +253,10 @@ function stepBatch(
       scratch.q.setFromEuler(scratch.e.set(0, p.yaw, 0));
       scratch.scl.set(s, p.h0 + (p.h1 - p.h0) * t, s);
     }
+    if (isNormal) scratch.scl.multiplyScalar(Math.min(1, fade * 3));
     mesh.setMatrixAt(cursor.write, scratch.m.compose(scratch.pos.set(p.x, p.y, p.z), scratch.q, scratch.scl));
-    mesh.setColorAt(cursor.write, scratch.col.setRGB(p.r * fade, p.g * fade, p.b * fade));
+    const colorMul = isNormal ? 1 : fade;
+    mesh.setColorAt(cursor.write, scratch.col.setRGB(p.r * colorMul, p.g * colorMul, p.b * colorMul));
     live[cursor.write] = p;
     cursor.write += 1;
   }
@@ -254,7 +272,6 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   const textures = options.textures ?? {};
   const batches = new Map<string, VfxBatch>();
   const trailTimers = new WeakMap<VfxTrailRule, Map<EntityId, number>>();
-  // Fixed PointLight pool: adding lights dynamically forces Three.js to recompile every material in the scene.
   const lights: LightSlot[] = Array.from({ length: FIXED_LIGHT_COUNT }, () => {
     const light = new PointLight(0xffffff, 0, 14);
     options.scene.add(light);
@@ -274,17 +291,19 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     col: new Color(),
   };
 
-  function batchFor(geo: "quad" | VfxMeshGeo, tex: string | undefined): VfxBatch {
-    const key = `${geo}|${tex ?? ""}`;
+  function batchFor(geo: "quad" | VfxMeshGeo, tex: string | undefined, blend: VfxBlend): VfxBatch {
+    const key = `${geo}|${tex ?? ""}|${blend}`;
     const existing = batches.get(key);
     if (existing !== undefined) return existing;
     const map = tex === undefined ? undefined : textures[tex];
+    const isNormal = blend === "normal";
     const material = new MeshBasicMaterial({
       transparent: true,
       depthWrite: false,
       side: DoubleSide,
-      fog: false,
-      blending: AdditiveBlending,
+      fog: isNormal,
+      blending: isNormal ? NormalBlending : AdditiveBlending,
+      opacity: isNormal ? 0.65 : 1,
       ...(map === undefined ? {} : { map }),
     });
     const geometry = makeUnitGeometry(geo);
@@ -294,45 +313,62 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     mesh.count = 0;
     mesh.frustumCulled = false;
     options.scene.add(mesh);
-    const created: VfxBatch = { mesh, material, geometry, live: [] };
+    const created: VfxBatch = { mesh, material, geometry, blend, live: [] };
     batches.set(key, created);
     return created;
   }
 
-  function pushParticle(batch: VfxBatch, p: Omit<Particle, "r" | "g" | "b" | "age">, colorHex: number): void {
+  function pushParticle(batch: VfxBatch, p: Omit<Particle, "r" | "g" | "b" | "age">, colorHex: number, intensity: number): void {
     if (batch.live.length >= cap) batch.live.shift();
     scratch.col.setHex(colorHex);
-    batch.live.push({ ...p, r: scratch.col.r, g: scratch.col.g, b: scratch.col.b, age: 0 });
+    batch.live.push({ ...p, r: scratch.col.r * intensity, g: scratch.col.g * intensity, b: scratch.col.b * intensity, age: 0 });
   }
 
   function emitBurst(op: Extract<VfxOp, { readonly kind: "burst" }>, at: VfxAt, color: number): void {
-    const batch = batchFor("quad", op.tex);
+    const batch = batchFor("quad", op.tex, op.blend ?? "additive");
     const count = Math.max(0, Math.floor(op.count));
+    const intensity = op.intensity ?? 1;
+    const py = at.y + (op.yOffset ?? 0);
     for (let i = 0; i < count; i += 1) {
       const angle = rnd() * Math.PI * 2;
       const spd = op.speed * (0.45 + rnd() * 0.8);
       pushParticle(
         batch,
         {
-          x: at.x, y: at.y, z: at.z,
+          x: at.x, y: py, z: at.z,
           vx: Math.cos(angle) * spd, vy: (op.up ?? 0) * (0.5 + rnd()), vz: Math.sin(angle) * spd,
           yaw: 0, life: op.life * (0.7 + rnd() * 0.6),
           s0: op.size[0], s1: op.size[1], h0: 1, h1: 1,
           spin: 0, gravity: op.gravity ?? 0, drag: op.drag ?? 0, billboard: true,
         },
         color,
+        intensity,
       );
     }
   }
 
+  function emitMesh(op: Extract<VfxOp, { readonly kind: "mesh" }>, at: VfxAt, color: number): void {
+    const r = op.radius === "volume" ? volumeRadius(at.volume) : op.radius;
+    pushParticle(
+      batchFor(op.geo, op.tex, op.blend ?? "additive"),
+      {
+        x: at.x, y: at.y + (op.yOffset ?? 0), z: at.z, vx: 0, vy: 0, vz: 0, yaw: at.yaw ?? 0,
+        life: op.life, s0: op.grow[0] * r, s1: op.grow[1] * r,
+        h0: op.height?.[0] ?? 1, h1: op.height?.[1] ?? 1,
+        spin: op.spin ?? 0, gravity: 0, drag: 0, billboard: false,
+      },
+      color,
+      op.intensity ?? 1,
+    );
+  }
+
   function emitOneOp(op: VfxOp, at: VfxAt): void {
-    assertPositiveFinite(op.life, "life");
     const color = op.color === "tint" ? (at.tint ?? 0xffffff) : op.color;
     if (op.kind === "light") {
       const slot = lights[state.lightCursor % lights.length];
       state.lightCursor = (state.lightCursor + 1) % lights.length;
       if (slot === undefined) return;
-      slot.light.position.set(at.x, at.y + 0.6, at.z);
+      slot.light.position.set(at.x, at.y + (op.yOffset ?? 0.6), at.z);
       slot.light.color.setHex(color);
       slot.light.distance = op.range;
       slot.peak = op.intensity;
@@ -340,21 +376,8 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       slot.age = 0;
       return;
     }
-    if (op.kind === "mesh") {
-      const r = op.radius === "volume" ? volumeRadius(at.volume) : op.radius;
-      pushParticle(
-        batchFor(op.geo, op.tex),
-        {
-          x: at.x, y: at.y, z: at.z, vx: 0, vy: 0, vz: 0, yaw: at.yaw ?? 0,
-          life: op.life, s0: op.grow[0] * r, s1: op.grow[1] * r,
-          h0: op.height?.[0] ?? 1, h1: op.height?.[1] ?? 1,
-          spin: op.spin ?? 0, gravity: 0, drag: 0, billboard: false,
-        },
-        color,
-      );
-      return;
-    }
-    emitBurst(op, at, color);
+    if (op.kind === "mesh") emitMesh(op, at, color);
+    else emitBurst(op, at, color);
   }
 
   function playOps(ops: ReadonlyArray<VfxOp>, at: VfxAt): void {
@@ -370,6 +393,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     cols: { readonly x: ReturnType<World["read"]>; readonly y: ReturnType<World["read"]>; readonly z: ReturnType<World["read"]>; readonly yaw: ReturnType<World["read"]> },
   ): void {
     assertPositiveFinite(rule.everySec, "trail everySec");
+    assertFinite(rule.yOffset, "trail yOffset");
     const existingMap = trailTimers.get(rule);
     const perEntity = existingMap ?? new Map<EntityId, number>();
     if (existingMap === undefined) trailTimers.set(rule, perEntity);
@@ -388,7 +412,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       perEntity.set(ent, next - Math.floor(next / rule.everySec) * rule.everySec);
       const s = q.slotAt(i);
       const tint = typeof rule.tint === "function" ? rule.tint(world, ent) : (rule.tint ?? 0xffffff);
-      const at = { x: cols.x.get(s), y: cols.y.get(s), z: cols.z.get(s), yaw: cols.yaw.get(s), tint };
+      const at = { x: cols.x.get(s), y: cols.y.get(s) + (rule.yOffset ?? 0), z: cols.z.get(s), yaw: cols.yaw.get(s), tint };
       for (let f = 0; f < fires; f += 1) playOps(rule.ops, at);
     }
     for (const ent of Array.from(perEntity.keys())) {

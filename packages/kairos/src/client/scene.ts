@@ -3,27 +3,10 @@
 
 import { Predicate } from "effect";
 import {
-  AnimationMixer,
-  Box3,
-  BoxGeometry,
-  CapsuleGeometry,
-  CircleGeometry,
-  CylinderGeometry,
-  DoubleSide,
-  Group,
-  Mesh,
-  MeshBasicMaterial,
-  PointLight,
-  RingGeometry,
-  SphereGeometry,
-  Vector3,
-  type AnimationAction,
-  type AnimationClip,
-  type BufferGeometry,
-  type Material,
-  type Object3D,
-  type Scene,
-  type SkinnedMesh,
+  AnimationMixer, Box3, BoxGeometry, CapsuleGeometry, CircleGeometry, CylinderGeometry, DoubleSide,
+  Group, LoopOnce, LoopRepeat, Mesh, MeshBasicMaterial, PointLight, RingGeometry, SphereGeometry,
+  Vector3, type AnimationAction, type AnimationClip, type BufferGeometry, type Material,
+  type Object3D, type Scene, type SkinnedMesh,
 } from "three/webgpu";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
@@ -37,12 +20,9 @@ import type { VfxOp, VfxSystem } from "./vfx.ts";
 
 export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
 
-export interface VisualPose {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-  readonly yaw: number;
-}
+export interface VisualPose { readonly x: number; readonly y: number; readonly z: number; readonly yaw: number }
+export interface LoadedModel { readonly scene: Object3D; readonly animations: ReadonlyArray<AnimationClip> }
+export type StageClipSpec = string | { readonly clip: string; readonly loop?: boolean };
 
 export interface VisualAsset {
   readonly id: string;
@@ -50,12 +30,8 @@ export interface VisualAsset {
   readonly height?: number;
   readonly clips?: Readonly<Record<string, string>>;
   readonly sockets?: ReadonlyArray<string>;
+  readonly shared?: boolean;
   readonly light?: { readonly color: number; readonly intensity: number; readonly range: number; readonly y: number };
-}
-
-export interface LoadedModel {
-  readonly scene: Object3D;
-  readonly animations: ReadonlyArray<AnimationClip>;
 }
 
 export interface StageOptions {
@@ -64,7 +40,7 @@ export interface StageOptions {
   readonly builders?: Readonly<Record<string, () => Object3D>>;
   readonly load?: (url: string) => Promise<LoadedModel>;
   readonly onLoadError?: (url: string, error: unknown) => void;
-  readonly clipOf?: (world: World, entity: EntityId) => string;
+  readonly clipOf?: (world: World, entity: EntityId) => StageClipSpec | undefined;
 }
 
 export interface Stage {
@@ -81,25 +57,9 @@ export interface Stage {
   dispose(): void;
 }
 
-interface ParamSpring {
-  value: number;
-  rest: number;
-  decay: number;
-}
-
-interface ThreeColorLike {
-  readonly isColor: true;
-  readonly r: number;
-  readonly g: number;
-  readonly b: number;
-  setRGB(r: number, g: number, b: number): unknown;
-}
-
-interface EmissiveMaterial {
-  readonly emissive: ThreeColorLike;
-  emissiveIntensity: number;
-}
-
+interface ParamSpring { value: number; rest: number; decay: number }
+interface ThreeColorLike { readonly isColor: true; readonly r: number; readonly g: number; readonly b: number; setRGB(r: number, g: number, b: number): unknown }
+interface EmissiveMaterial { readonly emissive: ThreeColorLike; emissiveIntensity: number }
 interface SharedMaterialTrack {
   readonly baseR: number;
   readonly baseG: number;
@@ -120,6 +80,7 @@ interface StageEntry {
   readonly actions: Map<string, AnimationAction>;
   mixer: AnimationMixer | undefined;
   clip: string;
+  clipLoop: boolean;
   parent: number;
   baseY: number;
   materials: ReadonlyArray<EmissiveMaterial>;
@@ -179,15 +140,42 @@ function cloneEntryMaterials(obj: Object3D, own: Set<{ dispose(): void }>): void
   });
 }
 
-function collectOwnedResources(obj: Object3D, own: Set<{ dispose(): void }>): void {
+function isMarkedShared(res: unknown): boolean {
+  return Predicate.isObject(res) && Predicate.isObject(res.userData) && res.userData.shared === true;
+}
+
+function registerOwnedResource(
+  res: { dispose(): void },
+  own: Set<{ dispose(): void }>,
+  refs: WeakMap<{ dispose(): void }, number>,
+  sharedSet: WeakSet<object>,
+): void {
+  if (own.has(res) || isMarkedShared(res) || sharedSet.has(res)) return;
+  const cur = refs.get(res) ?? 0;
+  if (cur > 0) {
+    // Seen on a second live instance: mark permanently shared so despawn never breaks siblings!
+    sharedSet.add(res);
+    refs.delete(res);
+    return;
+  }
+  refs.set(res, 1);
+  own.add(res);
+}
+
+function collectOwnedResources(
+  obj: Object3D,
+  own: Set<{ dispose(): void }>,
+  refs: WeakMap<{ dispose(): void }, number>,
+  sharedSet: WeakSet<object>,
+): void {
   obj.traverse((node) => {
     if (!isThreeMesh(node)) return;
-    own.add(node.geometry);
+    registerOwnedResource(node.geometry, own, refs, sharedSet);
     const mat = node.material;
     if (Array.isArray(mat)) {
-      for (const item of mat) own.add(item);
+      for (const item of mat) registerOwnedResource(item, own, refs, sharedSet);
     } else {
-      own.add(mat);
+      registerOwnedResource(mat, own, refs, sharedSet);
     }
   });
 }
@@ -277,12 +265,31 @@ function normalizeHeight(model: Object3D, height: number): void {
 
 const lerpYaw = (a: number, b: number, t: number): number => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * t;
 
-function playClip(entry: StageEntry, key: string): void {
+function applyClipLoop(action: AnimationAction, loop: boolean): void {
+  action.setLoop(loop ? LoopRepeat : LoopOnce, loop ? Number.POSITIVE_INFINITY : 1);
+  action.clampWhenFinished = !loop;
+}
+
+function playClip(entry: StageEntry, spec: StageClipSpec | undefined): void {
+  if (spec === undefined) return;
+  const key = typeof spec === "string" ? spec : spec.clip;
+  const loop = typeof spec === "string" ? true : spec.loop !== false;
   const next = entry.actions.get(key);
-  if (next === undefined || entry.clip === key) return;
+  if (next === undefined) return;
+  if (entry.clip === key) {
+    if (entry.clipLoop !== loop) {
+      applyClipLoop(next, loop);
+      next.paused = false;
+      next.enabled = true;
+      entry.clipLoop = loop;
+    }
+    return;
+  }
   entry.actions.get(entry.clip)?.fadeOut(0.12);
+  applyClipLoop(next, loop);
   next.reset().fadeIn(0.12).play();
   entry.clip = key;
+  entry.clipLoop = loop;
 }
 
 function tryReadAttached(world: World): { readonly parent: ReturnType<World["read"]>; readonly socket: ReturnType<World["read"]> } | undefined {
@@ -297,6 +304,8 @@ export function makeStage(options: StageOptions): Stage {
   const entries = new Map<EntityId, StageEntry>();
   const cache = new Map<string, Promise<LoadedModel>>();
   const sharedMats = new WeakMap<EmissiveMaterial, SharedMaterialTrack>();
+  const resourceRefs = new WeakMap<{ dispose(): void }, number>();
+  const sharedResources = new WeakSet<object>();
   const ref: { world?: World } = {};
 
   const loadOnce = (url: string): Promise<LoadedModel> => {
@@ -325,8 +334,12 @@ export function makeStage(options: StageOptions): Stage {
     entry.springs.clear();
     entry.mixer?.stopAllAction();
     entry.root.removeFromParent();
-    // Only dispose per-entity owned resources; shared cached GLB geometries remain alive!
-    for (const d of entry.own) d.dispose();
+    // Dispose ONLY non-shared per-entity resources (shared/cached geometries & materials survive!).
+    for (const d of entry.own) {
+      if (sharedResources.has(d) || isMarkedShared(d)) continue;
+      resourceRefs.delete(d);
+      d.dispose();
+    }
     entries.delete(id);
   }
 
@@ -368,6 +381,7 @@ export function makeStage(options: StageOptions): Stage {
       actions: new Map(),
       mixer: undefined,
       clip: "",
+      clipLoop: true,
       parent: 0,
       baseY: 0,
       materials: [],
@@ -377,7 +391,7 @@ export function makeStage(options: StageOptions): Stage {
     if (assetDef === undefined) return entry;
     const built = assetDef.url === undefined ? options.builders?.[assetDef.id]?.() : undefined;
     if (built !== undefined) {
-      collectOwnedResources(built, entry.own);
+      if (assetDef.shared !== true) collectOwnedResources(built, entry.own, resourceRefs, sharedResources);
       root.add(built);
     }
     if (assetDef.light !== undefined) {
@@ -662,6 +676,7 @@ export interface VolumeOverlay {
   show(spec: VolumeOverlaySpec): void;
   setPose(id: string, pose: VisualPose, scale?: OverlayScale): void;
   setOpacity(id: string, opacity: number): void;
+  setVisible(id: string, visible: boolean): void;
   hide(id: string): void;
   clear(): void;
   dispose(): void;
@@ -807,6 +822,10 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
       assertValidOpacity(opacity);
       const existing = overlays.get(id);
       if (existing !== undefined) existing.material.opacity = opacity;
+    },
+    setVisible(id, visible): void {
+      const existing = overlays.get(id);
+      if (existing !== undefined) existing.mesh.visible = visible;
     },
     hide(id: string): void {
       const existing = overlays.get(id);

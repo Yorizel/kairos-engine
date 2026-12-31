@@ -14,7 +14,7 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { defineApp } from "kairos/cli/app";
-import { buildWebTarget, startWebDev } from "../src/cli/web.ts";
+import { buildWebTarget, DEV_OPTIMIZE_DEPS, startWebDev } from "../src/cli/web.ts";
 
 const MAIN_PATH = resolve(import.meta.dir, "../src/cli/main.ts");
 
@@ -76,6 +76,12 @@ describe("kairos/cli/app", () => {
     const app = defineApp({ title: "Sandbox", entry: "./src/main.ts" });
     expect(app).toEqual({ title: "Sandbox", entry: "src/main.ts", lang: "en", outDir: "dist", port: 5173 });
     expect("targets" in app).toBe(false);
+    expect(DEV_OPTIMIZE_DEPS.include).toEqual([
+      "three/webgpu",
+      "three/tsl",
+      "three/addons/tsl/display/BloomNode.js",
+      "three/addons/utils/SkeletonUtils.js",
+    ]);
 
     const custom = defineApp({ title: "  Custom  ", entry: "src/app.ts", lang: "pt-BR", outDir: "./build/out/", port: 4100 });
     expect(custom).toEqual({ title: "Custom", entry: "src/app.ts", lang: "pt-BR", outDir: "build/out", port: 4100 });

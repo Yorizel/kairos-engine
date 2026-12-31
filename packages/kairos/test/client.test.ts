@@ -16,6 +16,7 @@ import {
   AnimationClip,
   BoxGeometry,
   BufferGeometry,
+  Color,
   Group,
   Matrix4,
   Mesh,
@@ -682,6 +683,102 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     expect(ghostStage.root(eg)).toBeUndefined();
     ghostStage.dispose();
 
+    // v0.7.1: shared builder geometries/materials survive despawn (live sharing, userData.shared & asset.shared), intra-entity multi-mesh disposes once, and clipOf toggles LoopOnce/LoopRepeat cleanly!
+    const sharedBuilderGeom = new BoxGeometry(1, 1, 1);
+    const sharedBuilderMat = new MeshStandardMaterial({ color: 0x556677 });
+    const builderDisposed = { geom: 0, mat: 0 };
+    const origGDisp = sharedBuilderGeom.dispose.bind(sharedBuilderGeom);
+    const origMDisp = sharedBuilderMat.dispose.bind(sharedBuilderMat);
+    sharedBuilderGeom.dispose = () => { builderDisposed.geom += 1; origGDisp(); };
+    sharedBuilderMat.dispose = () => { builderDisposed.mat += 1; origMDisp(); };
+
+    const markedGeom = new BoxGeometry(1, 1, 1);
+    markedGeom.userData.shared = true;
+    const markedDisposed = { n: 0 };
+    const origMarkedDisp = markedGeom.dispose.bind(markedGeom);
+    markedGeom.dispose = () => { markedDisposed.n += 1; origMarkedDisp(); };
+
+    const assetSharedGeom = new BoxGeometry(1, 1, 1);
+    const assetSharedDisposed = { n: 0 };
+    const origAsDisp = assetSharedGeom.dispose.bind(assetSharedGeom);
+    assetSharedGeom.dispose = () => { assetSharedDisposed.n += 1; origAsDisp(); };
+
+    // MUST-FIX #1: one entity with 2 meshes sharing its own fresh geom/mat MUST dispose each exactly once on despawn!
+    const ownWheelGeom = new BoxGeometry(0.5, 0.5, 0.5);
+    const ownWheelMat = new MeshStandardMaterial({ color: 0x222222 });
+    const ownDisposed = { geom: 0, mat: 0 };
+    const origWg = ownWheelGeom.dispose.bind(ownWheelGeom);
+    const origWm = ownWheelMat.dispose.bind(ownWheelMat);
+    ownWheelGeom.dispose = () => { ownDisposed.geom += 1; origWg(); };
+    ownWheelMat.dispose = () => { ownDisposed.mat += 1; origWm(); };
+
+    const fallClip = new AnimationClip("fall", 0.5, [new NumberKeyframeTrack(".position[y]", [0, 0.5], [1, 0])]);
+    const clipState: { spec: { readonly clip: string; readonly loop?: boolean } } = { spec: { clip: "fall", loop: false } };
+
+    const wShared = makeWorld({ plugins: [Plugin.make({ id: "sh_b", components: [Visual] })] });
+    const s1 = wShared.spawn();
+    const s2 = wShared.spawn();
+    const s3 = wShared.spawn();
+    const s4 = wShared.spawn();
+    const s5 = wShared.spawn();
+    const s6 = wShared.spawn();
+    for (const [id, asset] of lit([lit([s1, 1]), lit([s2, 1]), lit([s3, 2]), lit([s4, 3]), lit([s5, 4]), lit([s6, 5])])) {
+      wShared.attach(id, Visual);
+      const sl = wShared.slotOf(id);
+      if (sl !== undefined) wShared.write(Visual.fields.asset).set(sl, asset);
+    }
+    const sharedStage = makeStage({
+      scene: new Scene(),
+      assets: [
+        { id: "tree" },
+        { id: "rock" },
+        { id: "prop", shared: true },
+        { id: "car" },
+        { id: "unit", url: "/unit.glb", clips: { fall: "/fall.glb" } },
+      ],
+      builders: {
+        tree: () => new Mesh(sharedBuilderGeom, sharedBuilderMat),
+        rock: () => new Mesh(markedGeom, new MeshStandardMaterial()),
+        prop: () => new Mesh(assetSharedGeom, new MeshStandardMaterial()),
+        car: () => {
+          const g = new Group();
+          g.add(new Mesh(ownWheelGeom, ownWheelMat), new Mesh(ownWheelGeom, ownWheelMat));
+          return g;
+        },
+      },
+      load: async (url) =>
+        url === "/fall.glb"
+          ? { scene: new Group(), animations: [fallClip] }
+          : { scene: new Mesh(new BoxGeometry(1, 2, 1), new MeshStandardMaterial()), animations: [] },
+      clipOf: () => clipState.spec,
+    });
+    sharedStage.bind(wShared);
+    sharedStage.project(1);
+    await new Promise((r) => { setTimeout(r, 0); });
+    // MUST-FIX #2: one-shot LoopOnce clamps on finish, then toggling loop: true on SAME clip resumes cleanly!
+    sharedStage.project(1, () => 0.6); // plays fall (duration 0.5) past end -> clamped at y=0
+    const unitChild = sharedStage.root(s6)?.children[0];
+    expect(unitChild?.position.y).toBeCloseTo(0, 4);
+    clipState.spec = { clip: "fall", loop: true };
+    sharedStage.project(1, () => 0.25); // resumes looping cleanly without staying frozen!
+    expect(unitChild?.position.y).toBeGreaterThan(0.1);
+
+    wShared.despawn(s1);
+    wShared.despawn(s3);
+    wShared.despawn(s4);
+    wShared.despawn(s5);
+    sharedStage.project(1);
+    expect(builderDisposed.geom).toBe(0);
+    expect(builderDisposed.mat).toBe(0);
+    expect(markedDisposed.n).toBe(0);
+    expect(assetSharedDisposed.n).toBe(0);
+    expect(ownDisposed.geom).toBe(1);
+    expect(ownDisposed.mat).toBe(1);
+    sharedStage.dispose();
+    expect(builderDisposed.geom).toBe(0);
+    expect(markedDisposed.n).toBe(0);
+    expect(assetSharedDisposed.n).toBe(0);
+
     retryStage.dispose();
     stage.dispose();
   });
@@ -976,9 +1073,15 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
       }).toThrow(RangeError);
       expect(coneMesh.position.x).toBeCloseTo(25, 6);
 
-      // setOpacity + geometry cache reuse across identical shapes
+      // setOpacity + setVisible (without disposing!) + geometry cache reuse across identical shapes
       overlay.setOpacity("cone_z", 0.75);
       if (coneMesh.material instanceof MeshBasicMaterial) expect(coneMesh.material.opacity).toBeCloseTo(0.75, 6);
+      overlay.setVisible("cone_z", false);
+      expect(coneMesh.visible).toBe(false);
+      expect(overlay.activeCount).toBe(1);
+      overlay.setVisible("cone_z", true);
+      expect(coneMesh.visible).toBe(true);
+      expect(coneMesh.geometry).toBe(geomRef);
       overlay.show({
         id: "cone_z_2",
         shape: { shape: "cone", radius: 4, halfAngleRad: Math.PI / 6, halfHeight: 1 },
@@ -1105,6 +1208,36 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
       vfx.stepTrails(world, 0.05, tableB);
     }
     expect(vfx.live).toBe(2); // each table accumulated 4 * 0.05 = 0.20s -> 1 emission each = 2 total!
+
+    // v0.7.1: blend ("normal" vs "additive"), HDR intensity (>1.0), and yOffset on ops + trails!
+    const scene71 = new Scene();
+    const vfx71 = makeVfx({ scene: scene71 });
+    vfx71.play(
+      [
+        { kind: "burst", count: 2, speed: 0, size: [0.5, 0.5], color: 0xffffff, blend: "normal", intensity: 2.5, yOffset: 1.5, life: 1 },
+        { kind: "burst", count: 2, speed: 0, size: [0.5, 0.5], color: 0xffffff, blend: "additive", intensity: 3.0, yOffset: 0.5, life: 1 },
+      ],
+      { x: 0, y: 2, z: 0 },
+    );
+    expect(vfx71.drawCalls).toBe(2); // separate batches for normal vs additive!
+    vfx71.step(0.05, camera);
+    const meshes71 = scene71.children.filter((obj): obj is Mesh => obj instanceof Mesh);
+    expect(meshes71.length).toBe(2);
+    const normalBatch = meshes71[0];
+    if (normalBatch !== undefined && "getMatrixAt" in normalBatch && typeof normalBatch.getMatrixAt === "function" && "getColorAt" in normalBatch && typeof normalBatch.getColorAt === "function") {
+      const m4 = new Matrix4();
+      const c = new Color();
+      normalBatch.getMatrixAt(0, m4);
+      normalBatch.getColorAt(0, c);
+      expect(m4.elements[13]).toBeCloseTo(3.5, 4); // y=2 + yOffset=1.5!
+      expect(c.r).toBeCloseTo(2.5, 3); // HDR intensity > 1.0 preserved without blackening on normal blend!
+    }
+    expect(() => {
+      vfx71.play([{ kind: "burst", count: 1, speed: 1, size: [1, 1], color: 0xffffff, intensity: 0, life: 1 }], { x: 0, y: 0, z: 0 });
+    }).toThrow(RangeError);
+    vfx71.stepTrails(world, 0.1, [{ tag: "burning", everySec: 0.05, yOffset: 0.8, ops: [lit({ kind: "mesh", geo: "disc", radius: 1, grow: lit([1, 1]), color: 0xffffff, life: 0.5 })] }]);
+    expect(vfx71.live).toBeGreaterThanOrEqual(6);
+    vfx71.dispose();
 
     // MUST-FIX #1: createBloomNodes composes valid outputNode & explicitly disposes scenePass + bloomPass!
     const bloomNodes = createBloomNodes(scene, camera, { strength: 0.45, radius: 0.35, threshold: 0.85 });
