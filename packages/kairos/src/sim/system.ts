@@ -1,16 +1,18 @@
-// kairos/sim/system — Scoped SystemView (enforcing owns/reads at compile-time & runtime + narrowed read-only/scoped facades).
+// kairos/sim/system — Scoped SystemView (whole-component + field + event owns/reads, ViewOf<typeof SYS>, ref, single, ContactView returns).
 
 import type { CueBinding } from "../protocol/cue.ts";
-import type { ControllerId, EntityId, SimTick, SocketId } from "../protocol/ids.ts";
+import type { ControllerId, EntityId, SimTick } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
 import type { PhaseMask } from "../protocol/phase.ts";
-import type { SpatialVolume, VolumeShape } from "../protocol/volume.ts";
+import type { VolumeShape } from "../protocol/volume.ts";
 import type { CueEmitSpec } from "./_cues.ts";
 import type { WindowEventView } from "./_window_leases.ts";
 import type { ActionDef, CompiledProfile } from "./actions.ts";
 import type { RngStream } from "./clock.ts";
 import type {
   AnyComponentDef,
+  ComponentDef,
+  ComponentShape,
   DenseSlot,
   FieldHandle,
   ReadonlyNumericColumn,
@@ -18,13 +20,26 @@ import type {
   WriteNumericColumn,
 } from "./columns.ts";
 import type { EffectOp } from "./effects.ts";
+import type { AnyEventDef, EventDef, EventPayload, EventView } from "./events.ts";
 import type { SpawnOptions } from "./prefab.ts";
 import type { ContactFilter, ContactView } from "./spatial.ts";
-import type { TagGraph, TagLease, TagQuery } from "./tags.ts";
+import type { TagGraph, TagQuery } from "./tags.ts";
 
 export type ValidateDisjoint<Owns extends string, Reads extends string> = Extract<Owns, Reads> extends never
   ? true
   : never;
+
+export type AccessItem = FieldHandle | AnyComponentDef | AnyEventDef;
+
+export type FieldKeysOf<Item> =
+  Item extends FieldHandle<infer K>
+    ? K
+    : Item extends ComponentDef<infer Name, infer Shape>
+      ? `${Name}.${keyof Shape & string}`
+      : never;
+
+export type EventNamesOf<Item> =
+  Item extends EventDef<infer Name> ? Name : never;
 
 export interface EntityQuerySpec {
   readonly all: ReadonlyArray<AnyComponentDef>;
@@ -77,13 +92,14 @@ export interface SystemIntentsView {
 
 export interface SystemSpatialView {
   worldPosition(entity: EntityId, out: Float64Array): void;
-  socketPosition(entity: EntityId, socket: SocketId, out: Float64Array): void;
   phaseOf(entity: EntityId): PhaseMask;
 }
 
 export interface SystemActionsView {
   profileOf(entity: EntityId): CompiledProfile;
   compiledAction(entity: EntityId, actionId: string): ActionDef | undefined;
+  canStart(entity: EntityId, actionId: string): boolean;
+  tryStart(entity: EntityId, actionId: string, tick?: SimTick): boolean;
   start(entity: EntityId, actionId: string, tick: SimTick): void;
   cancel(entity: EntityId, tick: SimTick): void;
   isActive(entity: EntityId): boolean;
@@ -119,7 +135,12 @@ export interface SystemCuesView {
   targetAt(index: number): EntityId | 0;
 }
 
-export interface SystemView<Owns extends string = string, Reads extends string = string> {
+export interface SystemView<
+  OwnsFields extends string = string,
+  ReadsFields extends string = string,
+  OwnsEvents extends string = string,
+  ReadsEvents extends string = string,
+> {
   readonly clock: SystemClockView;
   readonly spatial: SystemSpatialView;
   readonly tags: SystemTagsView;
@@ -132,44 +153,101 @@ export interface SystemView<Owns extends string = string, Reads extends string =
   readonly tickIntents: TickIntentView;
   readonly cues: SystemCuesView;
   readonly entityCount: number;
-  read<K extends Reads | Owns>(field: FieldHandle<K>): ReadonlyNumericColumn;
-  write<K extends Owns>(field: FieldHandle<K>): WriteNumericColumn;
-  table<T>(key: TableKey<T>): T;
+  read<K extends ReadsFields | OwnsFields>(field: FieldHandle<K>): ReadonlyNumericColumn;
+  write<K extends OwnsFields>(field: FieldHandle<K>): WriteNumericColumn;
+  ref<K extends ReadsFields | OwnsFields>(field: FieldHandle<K, "entity">, slot: DenseSlot): EntityId | 0;
+  single(component: AnyComponentDef): DenseSlot;
+  emit<Name extends OwnsEvents, Shape extends ComponentShape>(event: EventDef<Name, Shape>, payload: EventPayload<Shape>): void;
+  events<Name extends ReadsEvents | OwnsEvents, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
+  table<T>(key: TableKey<T>): Readonly<T>;
   query(spec: EntityQuerySpec): EntityQueryView;
   slotOf(entity: EntityId): DenseSlot | undefined;
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
   has(entity: EntityId, component: AnyComponentDef): boolean;
-  queryContacts(volume: SpatialVolume, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
   queryEntityContacts(originEntity: EntityId, shape: VolumeShape, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
-  addTag(entity: EntityId, tag: string, opts?: AddTagOptions): TagLease | undefined;
-  applyEffects(source: EntityId, target: EntityId, effects: ReadonlyArray<EffectOp>): void;
-  emitWindowContacts(entity: EntityId, windowIndex: number, phaseMask: PhaseMask, filter?: ContactFilter): number;
+  applyEffects(source: EntityId, target: EntityId, effects: ReadonlyArray<EffectOp>, extraTargetTags?: ReadonlyArray<string>): void;
+  emitWindowContacts(entity: EntityId, windowIndex: number, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
 }
 
-export interface SystemDef {
+declare const SystemViewBrand: unique symbol;
+
+export interface SystemDef<
+  OwnsFields extends string = string,
+  ReadsFields extends string = string,
+  OwnsEvents extends string = string,
+  ReadsEvents extends string = string,
+> {
   readonly id: string;
   readonly phase: number;
   readonly owns: ReadonlyArray<FieldHandle>;
   readonly reads: ReadonlyArray<FieldHandle>;
+  readonly ownsEvents: ReadonlyArray<AnyEventDef>;
+  readonly readsEvents: ReadonlyArray<AnyEventDef>;
   readonly run: (view: SystemView) => void;
+  readonly [SystemViewBrand]?: readonly [OwnsFields, ReadsFields, OwnsEvents, ReadsEvents];
+}
+
+export type ViewOf<S> = S extends SystemDef<infer OF, infer RF, infer OE, infer RE>
+  ? SystemView<OF, RF, OE, RE>
+  : never;
+
+function addField(fields: FieldHandle[], seen: Set<string>, f: FieldHandle): void {
+  if (seen.has(f.key)) return;
+  seen.add(f.key);
+  fields.push(f);
+}
+
+function splitAccess(items: ReadonlyArray<AccessItem>): {
+  readonly fields: FieldHandle[];
+  readonly events: AnyEventDef[];
+} {
+  const fields: FieldHandle[] = [];
+  const events: AnyEventDef[] = [];
+  const seenFields = new Set<string>();
+  const seenEvents = new Set<string>();
+  for (const item of items) {
+    if (item.accessKind === "field") {
+      addField(fields, seenFields, item);
+    } else if (item.accessKind === "component") {
+      for (const f of item.fieldList) addField(fields, seenFields, f);
+    } else if (!seenEvents.has(item.name)) {
+      seenEvents.add(item.name);
+      events.push(item);
+    }
+  }
+  return { fields, events };
 }
 
 export const System = {
-  define<const Owns extends string = never, const Reads extends string = never>(spec: {
+  define<const Owns extends AccessItem = never, const Reads extends AccessItem = never>(spec: {
     readonly id: string;
     readonly phase: number;
-    readonly owns: ReadonlyArray<FieldHandle<Owns>>;
-    readonly reads: ReadonlyArray<FieldHandle<Reads>>;
-    readonly run: (view: SystemView<Owns, Reads>) => void;
-  } & (NoInfer<ValidateDisjoint<Owns, Reads>> extends never ? never : object)): SystemDef {
+    readonly owns: ReadonlyArray<Owns>;
+    readonly reads: ReadonlyArray<Reads>;
+    readonly run: (
+      view: SystemView<FieldKeysOf<Owns>, FieldKeysOf<Reads>, EventNamesOf<Owns>, EventNamesOf<Reads>>,
+    ) => void;
+  } & (NoInfer<ValidateDisjoint<FieldKeysOf<Owns>, FieldKeysOf<Reads>>> extends never ? never : object)
+    & (NoInfer<ValidateDisjoint<EventNamesOf<Owns>, EventNamesOf<Reads>>> extends never ? never : object)): SystemDef<
+    FieldKeysOf<Owns>,
+    FieldKeysOf<Reads>,
+    EventNamesOf<Owns>,
+    EventNamesOf<Reads>
+  > {
     if (spec.id.trim().length === 0) throw new RangeError(`Invalid system id: "${spec.id}"`);
-    if (!Number.isInteger(spec.phase)) throw new RangeError(`Invalid system phase: ${String(spec.phase)}`);
+    if (!Number.isInteger(spec.phase) || spec.phase < -0x8000_0000 || spec.phase > 0x7fff_ffff) {
+      throw new RangeError(`Invalid system phase: ${String(spec.phase)}`);
+    }
+    const owned = splitAccess(spec.owns);
+    const read = splitAccess(spec.reads);
     return {
       id: spec.id,
       phase: spec.phase,
-      owns: spec.owns,
-      reads: spec.reads,
+      owns: owned.fields,
+      reads: read.fields,
+      ownsEvents: owned.events,
+      readsEvents: read.events,
       run: (view: SystemView) => {
         spec.run(view);
       },

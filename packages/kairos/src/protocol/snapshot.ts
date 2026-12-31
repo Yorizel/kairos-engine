@@ -3,7 +3,6 @@
 import { stateHash, type SimTick, type StateHash } from "./ids.ts";
 
 export type NumericTypedArray =
-  | Float32Array<ArrayBuffer>
   | Float64Array<ArrayBuffer>
   | Int32Array<ArrayBuffer>
   | Uint32Array<ArrayBuffer>

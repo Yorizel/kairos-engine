@@ -4,7 +4,7 @@ Engine ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1` e Three.js WebGP
 
 ## Estrutura
 - `packages/kairos/src/protocol/*` — tipos e matemática determinística (`0` deps runtime).
-- `packages/kairos/src/sim/*` — 1 único `World` síncrono SoA + `Room` (`Context.Service` + `Layer.sync`).
+- `packages/kairos/src/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `events`, `fsm`, `plugin`).
 - `packages/kairos/src/client/*` — primitivas WebGPU agnósticas (`renderer`, `camera`, `input`, `scene`, `vfx`, `ui`, `fx-clock`).
 - `packages/kairos/src/cli/*` — `kairos dev` e `kairos build --target web` (`kairos.config.ts`).
 - `packages/kairos/src/testing/*` — `scenario`, `shuffle`, `invariant`.

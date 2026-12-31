@@ -238,14 +238,12 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
         // 3. Execute EVERY headless example at runtime inside Bun to prove end-to-end correctness!
         const smokeScript = [
           `import { expect } from "bun:test";`,
-          `import { Effect } from "effect";`,
           `import { makeInputRouter } from "kairos/client/input";`,
           `import { controllerId } from "kairos/protocol/ids";`,
           `import { denseSlot } from "kairos/sim/columns";`,
           `import { parseAppConfig } from ${JSON.stringify(resolve(PKG_DIR, "src/cli/app.ts"))};`,
           `import { createGameWorld } from "./src/sim/kairos-game-0.ts";`,
           `import appDefault from "./src/client/kairos-game-1.ts";`,
-          `import { stepOnce } from "./src/client/kairos-game-2.ts";`,
           `import { makeHud } from "./src/client/kairos-client-1.ts";`,
           `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
           `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
@@ -257,8 +255,6 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `hud.sync();`,
           `const cfg = parseAppConfig(appDefault);`,
           `expect(cfg.title).toBe("My Kairos Game");`,
-          `const snap = await Effect.runPromise(stepOnce);`,
-          `expect(snap.tick).toBe(1);`,
           `await verifySimulation();`,
           `await verifyClientHeadless();`,
         ].join("\n");

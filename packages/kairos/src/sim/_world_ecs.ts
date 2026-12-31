@@ -34,6 +34,7 @@ import {
   type ReadonlyNumericColumn,
   type WriteNumericColumn,
 } from "./columns.ts";
+import type { EventStore } from "./events.ts";
 import type { IntentScheduler } from "./intents.ts";
 import type { CommandQueue } from "./prefab.ts";
 import type { SpatialIndex, SpatialTransform } from "./spatial.ts";
@@ -171,7 +172,7 @@ export function registerEcsComponent(s: EcsStore, def: AnyComponentDef): void {
   s.compDefByName.set(def.name, def);
   for (const field of def.fieldList) {
     if (s.columnsByKey.has(field.key)) throw new RangeError(`Duplicate field "${field.key}"`);
-    const backing: LiveColumnBacking = { field, data: allocateTypedArray(field.kind, s.capacity * field.stride) };
+    const backing: LiveColumnBacking = { field, data: allocateTypedArray(field.kind, s.capacity) };
     const entry: ColumnEntry = {
       maskLo,
       maskHi,
@@ -198,7 +199,7 @@ export function spawnEcsEntity(s: EcsStore, stats: StatStore, withTransform = tr
     s.presenceLo = growU32(s.presenceLo, grown);
     s.presenceHi = growU32(s.presenceHi, grown);
     for (const entry of s.allColumns) {
-      entry.backing.data = growNumericArray(entry.backing.data, grown * entry.backing.field.stride);
+      entry.backing.data = growNumericArray(entry.backing.data, grown);
     }
     s.capacity = grown;
     refreshTransformRefs(s);
@@ -227,7 +228,7 @@ export function attachEcsComponent(s: EcsStore, entity: EntityId, def: AnyCompon
   const ds = denseSlot(slot);
   for (const field of def.fieldList) {
     const entry = s.columnsByKey.get(field.key);
-    if (entry !== undefined) clearSlot(entry.backing.data, field.stride, ds);
+    if (entry !== undefined) clearSlot(entry.backing.data, ds);
   }
 }
 
@@ -241,7 +242,7 @@ export function detachEcsComponent(s: EcsStore, entity: EntityId, def: AnyCompon
   const ds = denseSlot(slot);
   for (const field of def.fieldList) {
     const entry = s.columnsByKey.get(field.key);
-    if (entry !== undefined) clearSlot(entry.backing.data, field.stride, ds);
+    if (entry !== undefined) clearSlot(entry.backing.data, ds);
   }
 }
 
@@ -288,6 +289,20 @@ export function runEcsQuery(s: EcsStore, spec: EntityQuerySpec): EntityQueryView
   return new GuardedQueryView(s, slots, start, found.count);
 }
 
+export function findEcsSingleton(s: EcsStore, def: AnyComponentDef): DenseSlot {
+  const bit = componentBitIndex(s, def);
+  const arr = bit < 32 ? s.presenceLo : s.presenceHi;
+  const mask = (1 << (bit & 31)) >>> 0;
+  const found = { slot: -1 };
+  for (let slot = 0; slot < s.count; slot += 1) {
+    if (((arr[slot] ?? 0) & mask) === 0) continue;
+    if (found.slot !== -1) throw new RangeError(`Expected singleton component "${def.name}", found multiple entities`);
+    found.slot = slot;
+  }
+  if (found.slot === -1) throw new RangeError(`Expected singleton component "${def.name}", found none`);
+  return denseSlot(found.slot);
+}
+
 export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number): void {
   const last = s.count - 1;
   if (slot !== last) {
@@ -298,13 +313,13 @@ export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number)
     s.slotByEntity.set(moved, slot);
     const fromSlot = denseSlot(last);
     const toSlot = denseSlot(slot);
-    for (const entry of s.allColumns) copySlot(entry.backing.data, entry.backing.field.stride, fromSlot, toSlot);
+    for (const entry of s.allColumns) copySlot(entry.backing.data, fromSlot, toSlot);
   }
   s.entities[last] = 0;
   s.presenceLo[last] = 0;
   s.presenceHi[last] = 0;
   const clearTarget = denseSlot(last);
-  for (const entry of s.allColumns) clearSlot(entry.backing.data, entry.backing.field.stride, clearTarget);
+  for (const entry of s.allColumns) clearSlot(entry.backing.data, clearTarget);
   s.slotByEntity.delete(entity);
   s.count -= 1;
   s.queryEpoch = (s.queryEpoch + 1) >>> 0;
@@ -328,6 +343,8 @@ export interface SnapshotInputs {
   readonly intents: IntentScheduler;
   readonly commands: CommandQueue;
   readonly windowEvents: WindowEventBuffer;
+  readonly events: EventStore;
+  readonly extraHash: (h: number) => number;
 }
 
 function computeEcsStateHash(
@@ -342,7 +359,7 @@ function computeEcsStateHash(
     acc.h = fnvMixU32(fnvMixU32(acc.h, s.presenceLo[slot] ?? 0), s.presenceHi[slot] ?? 0);
   }
   acc.h = inp.clock.hashState(acc.h, s.hashScratch);
-  acc.h = inp.spatial.hashState(acc.h, s.hashScratch);
+  acc.h = inp.spatial.hashState(acc.h);
   acc.h = inp.tags.hashState(acc.h, s.entities, entityCount);
   acc.h = inp.leasePool.hashState(acc.h, inp.tags);
   acc.h = inp.timedTags.hashState(acc.h, inp.tags);
@@ -351,6 +368,8 @@ function computeEcsStateHash(
   acc.h = inp.intents.hashState(acc.h, s.hashScratch);
   acc.h = inp.commands.hashState(acc.h, s.hashScratch);
   acc.h = inp.windowEvents.hashState(acc.h);
+  acc.h = inp.events.hashState(acc.h, s.hashScratch);
+  acc.h = inp.extraHash(acc.h);
   return hashSnapshotColumns(tick, entityCount, s.entities, hashCols, acc.h);
 }
 
@@ -365,10 +384,9 @@ export function buildEcsSnapshot(inp: SnapshotInputs): ReadonlySnapshot {
   const entityView = readonlyNumericView(s.entities, entityCount);
 
   for (const entry of s.allColumns) {
-    const len = entityCount * entry.backing.field.stride;
     const name = entry.backing.field.key;
-    views[name] = readonlyNumericView(entry.backing.data, len);
-    hashCols.push({ name, data: entry.backing.data, length: len });
+    views[name] = readonlyNumericView(entry.backing.data, entityCount);
+    hashCols.push({ name, data: entry.backing.data, length: entityCount });
   }
 
   const statNames = inp.stats.graph.names;

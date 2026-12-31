@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { controllerId, entityId, lit, seqNo, simTick } from "kairos/protocol/ids";
 import type { IntentEnvelope } from "kairos/protocol/intent";
 import { PHASE_ALL } from "kairos/protocol/phase";
-import { isValidVolumeShape, volumeContainsPoint, type VolumeShape } from "kairos/protocol/volume";
+import { isValidVolumeShape, shapeContainsPoint, type VolumeShape } from "kairos/protocol/volume";
 import { compileProfile, defineAction, definePatch, makeActionRuntime, type ActionDef, type WindowHooks } from "kairos/sim/actions";
 import { Col, Component, denseSlot, Transform, type FieldHandle } from "kairos/sim/columns";
 import type { EffectOp } from "kairos/sim/effects";
@@ -13,14 +13,14 @@ import type { StatModifier } from "kairos/sim/stats";
 import { System } from "kairos/sim/system";
 import { makeWorld, type World } from "kairos/sim/world";
 
-const Body = Component.define("body", { hp: Col.f64, heat: Col.f32, owner: Col.entity, vel: Col.vec3 });
+const Body = Component.define("body", { hp: Col.f64, heat: Col.f64, owner: Col.entity });
 const GUARD: StatModifier = { source: "act", stat: "atk", kind: "flat", value: 10 };
 
 const press = (actionId: string, extra: Partial<IntentEnvelope> = {}): IntentEnvelope => ({
   tick: simTick(0),
   controller: controllerId(1),
   seq: seqNo(0),
-  intent: { kind: "discrete", actionId, pressed: true },
+  intent: { kind: "discrete", actions: [actionId], pressed: true },
   ...extra,
 });
 
@@ -43,7 +43,7 @@ const rulesWorld = (): World =>
     ],
   });
 
-const forge = (field: string, kind: "u32" | "f64"): FieldHandle => ({ key: `body.${field}`, component: "body", field, kind, stride: 1 });
+const forge = (field: string, kind: "u32" | "f64"): FieldHandle => ({ accessKind: "field", key: `body.${field}`, component: "body", field, kind });
 
 const fourEntities = (): World => {
   const w = rulesWorld();
@@ -63,7 +63,7 @@ const ownerPrefabWorld = (attached: boolean): (() => World) => () =>
   });
 
 const at = (shape: VolumeShape, x: number, z = 0): boolean =>
-  volumeContainsPoint({ shape, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 }, { x: 0, y: 0, z: 0 }, { x, y: 0, z });
+  shapeContainsPoint(shape, { x: 0, y: 0, z: 0 }, 0, { x, y: 0, z });
 
 describe("StateHash soundness", () => {
   test("a tag cancelled while it is granted leaves no lease behind, so equal hashes keep equal futures", () => {
@@ -166,32 +166,31 @@ describe("Caller data cannot corrupt the World", () => {
   test("an include filter that despawns is rejected instead of returning dead targets", () => {
     const w = rulesWorld();
     const [first, second] = [w.spawn(), w.spawn()];
-    const volume = lit({ shape: lit({ shape: "sphere", radius: 5 }), anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 });
+    const shape = lit({ shape: "sphere", radius: 5 });
     expect(() =>
-      w.queryContacts(volume, PHASE_ALL, {
+      w.queryEntityContacts(first, shape, PHASE_ALL, {
         include(target): boolean {
           if (target === first) w.despawn(second);
           return true;
         },
       }),
     ).toThrow(RangeError);
-    expect(w.queryContacts(volume, PHASE_ALL).count).toBe(1);
+    expect(w.queryEntityContacts(first, shape, PHASE_ALL).count).toBe(1);
   });
 
-  test("a forged field handle cannot do arithmetic on entity or vec3 columns", () => {
+  test("a forged field handle cannot do arithmetic on entity columns", () => {
     const w = rulesWorld();
     const e = w.spawn();
     w.attach(e, Body);
-    for (const field of [forge("owner", "u32"), forge("vel", "f64")]) {
-      const effects: EffectOp[] = [{ op: "add", target: "target", field, value: 7 }];
-      expect(() => { w.applyEffects(e, e, effects); }).toThrow(RangeError);
-      expect(() => { w.setProfile(e, compileProfile([act("forged", { effects })], [])); }).toThrow(RangeError);
-    }
+    const field = forge("owner", "u32");
+    const effects: EffectOp[] = [{ op: "add", target: "target", field, value: 7 }];
+    expect(() => { w.applyEffects(e, e, effects); }).toThrow(RangeError);
+    expect(() => { w.setProfile(e, compileProfile([act("forged", { effects })], [])); }).toThrow(RangeError);
   });
 
   test("float overflow in an effect saturates and the World keeps stepping", () => {
     const boost: EffectOp[] = [
-      { op: "add", target: "target", field: Body.fields.heat, value: 3e38 },
+      { op: "add", target: "target", field: Body.fields.heat, value: Number.MAX_VALUE },
       { op: "add", target: "target", field: Body.fields.hp, value: Number.MAX_VALUE },
     ];
     const w = makeWorld({ plugins: [Plugin.make({ id: "sat", components: [Body], actions: [act("boost", { duration: 1, effects: boost })] })] });
@@ -202,20 +201,20 @@ describe("Caller data cannot corrupt the World", () => {
       w.intents.push(press("boost", { tick: simTick(i), seq: seqNo(i) }));
       w.step();
     }
-    expect(w.read(Body.fields.heat).get(denseSlot(0))).toBe(3.4028234663852886e38);
+    expect(w.read(Body.fields.heat).get(denseSlot(0))).toBe(Number.MAX_VALUE);
     expect(w.read(Body.fields.hp).get(denseSlot(0))).toBe(Number.MAX_VALUE);
   });
 
   test("raw and patched ActionDefs meet the same limits as defineAction", () => {
     const base = act("base", { params: { scale: 1 } });
-    const patched = (path: string, op: "set" | "add", value: number): (() => unknown) => () =>
-      compileProfile([base], [definePatch({ id: "p", target: "base", phase: 1, ops: [{ path, op, value }] })]);
+    const patched = (fn: (a: ActionDef) => ActionDef): (() => unknown) => () =>
+      compileProfile([base], [definePatch({ id: "p", target: "base", phase: 1, patch: fn })]);
     expect(() => act("huge", { duration: 0x1_0000_0000 })).toThrow(RangeError);
-    expect(patched("duration", "set", 0x1_0000_0000)).toThrow(RangeError);
-    expect(patched("duration", "set", 0)).toThrow(RangeError);
-    expect(patched("params.toString", "add", 1)).toThrow(RangeError);
-    expect(patched("params.__proto__", "set", 1)).toThrow(RangeError);
-    expect(patched("params.scale", "add", 1)).not.toThrow();
+    expect(patched((a) => ({ ...a, duration: 0x1_0000_0000 }))).toThrow(RangeError);
+    expect(patched((a) => ({ ...a, duration: 0 }))).toThrow(RangeError);
+    expect(patched((a) => ({ ...a, id: "renamed" }))).toThrow(RangeError);
+    expect(patched((a) => ({ ...a, params: { ...a.params, toString: 1 } }))).toThrow(RangeError);
+    expect(patched((a) => ({ ...a, params: { ...a.params, scale: (a.params.scale ?? 0) + 1 } }))).not.toThrow();
 
     const windows = Array.from({ length: 33 }, (_, i) => ({ key: `w${String(i)}`, fromTick: 0, toTick: 1, grantTags: [], limitPerTarget: 1, effects: [] }));
     expect(() => compileProfile([{ ...base, windows }], [])).toThrow(RangeError);

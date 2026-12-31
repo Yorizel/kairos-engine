@@ -6,11 +6,11 @@ import { compileProfile, defineAction, definePatch } from "kairos/sim/actions";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
 import { makeIntentScheduler } from "kairos/sim/intents";
 import { Plugin } from "kairos/sim/plugin";
-import { definePrefab, makeCommandQueue } from "kairos/sim/prefab";
+import { definePrefab, makeCommandQueue, part } from "kairos/sim/prefab";
 import { System } from "kairos/sim/system";
 import { makeWorld } from "kairos/sim/world";
 
-const StatsComp = Component.define("stats_c", { hpVal: Col.f64, vec: Col.vec3, ref: Col.entity });
+const StatsComp = Component.define("stats_c", { hpVal: Col.f64, ref: Col.entity });
 const TagComp = Component.define("tag_c", { kindId: Col.u32 });
 
 describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
@@ -33,7 +33,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       tick: simTick(0),
       controller: controllerId(1),
       seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "swing", pressed: true },
+      intent: { kind: "discrete", actions: ["swing"], pressed: true },
     });
     world.step(); // tick 0 -> 1
     const firstGen = world.actions.activeGen(actor);
@@ -47,7 +47,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       controller: controllerId(1),
       seq: seqNo(1),
       bufferTicks: 1,
-      intent: { kind: "discrete", actionId: "swing", pressed: true },
+      intent: { kind: "discrete", actions: ["swing"], pressed: true },
     });
     world.step(); // tick 2 -> 3: blocked by "acting", buffered until tick 3
     expect(world.intents.bufferedSize).toBe(1);
@@ -132,8 +132,8 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     expect(a.world.snapshot().stateHash).toBe(c.snapshot().stateHash);
   });
 
-  test("#4 events/TickEvents deleted and #5 tag cues always carry entity real position", () => {
-    const viewHasEvents = { value: true };
+  test("#4 SystemView has no public addTag lease and #5 tag cues always carry entity real position", () => {
+    const viewHasAddTag = { value: true };
     const viewCuesHasRead = { value: true };
     const world = makeWorld({
       plugins: [
@@ -148,16 +148,15 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
               owns: [],
               reads: [],
               run(v): void {
-                viewHasEvents.value = "events" in v;
+                viewHasAddTag.value = "addTag" in v;
                 viewCuesHasRead.value = "read" in v.cues;
-                if (v.entityCount > 0) v.addTag(v.entityAt(denseSlot(0)), "marked");
+                if (v.entityCount > 0) v.commands.addTag(v.entityAt(denseSlot(0)), "marked");
               },
             }),
           ],
         }),
       ],
     });
-    expect("events" in world).toBe(false);
     const e = world.spawn();
     const s = world.slotOf(e);
     if (s !== undefined) {
@@ -166,22 +165,13 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       world.write(Transform.fields.z).set(s, -4);
     }
     world.step();
-    expect(viewHasEvents.value).toBe(false);
+    expect(viewHasAddTag.value).toBe(false);
     expect(viewCuesHasRead.value).toBe(false);
     expect(world.cues.count).toBe(1);
     expect(world.cues.read(0).payload.point).toEqual({ x: 12, y: 3, z: -4 });
   });
 
-  test("#6 add/max EffectOps reject vec3/entity at assembly & runtime and skip missing component", () => {
-    expect(() =>
-      defineAction({
-        id: "bad_vec",
-        duration: 2,
-        effects: [{ op: "add", target: "source", field: StatsComp.fields.vec, value: 1 }],
-        windows: [],
-      }),
-    ).toThrow(RangeError);
-
+  test("#6 add/max EffectOps reject entity fields at assembly & runtime and skip missing component", () => {
     expect(() =>
       defineAction({
         id: "bad_ent",
@@ -199,9 +189,6 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     world.attach(withComp, StatsComp);
 
     expect(() => {
-      world.applyEffects(withComp, withComp, [{ op: "add", target: "target", field: StatsComp.fields.vec, value: 1 }]);
-    }).toThrow(RangeError);
-    expect(() => {
       world.applyEffects(withComp, withComp, [{ op: "max", target: "target", field: StatsComp.fields.ref, value: 1 }]);
     }).toThrow(RangeError);
 
@@ -214,7 +201,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     expect(sWith !== undefined && world.read(StatsComp.fields.hpVal).get(sWith)).toBe(25);
   });
 
-  test("#9 _action_patch strict validation: missing target, whole-volume op, trailing segments, non-finite result, full EffectOpSchema, wildcard op", () => {
+  test("#9 typed ActionPatch strict validation: missing target, id immutability, non-finite params, full EffectOps, passives", () => {
     const base = defineAction({
       id: "strike",
       duration: 10,
@@ -224,41 +211,44 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
 
     // Patch target matching no action throws
     expect(() =>
-      compileProfile([base], [definePatch({ id: "p_miss", target: "ghost", phase: 1, ops: [{ path: "duration", op: "set", value: 5 }] })]),
+      compileProfile([base], [definePatch({ id: "p_miss", target: "ghost", phase: 1, patch: (a) => ({ ...a, duration: 5 }) })]),
     ).toThrow(RangeError);
 
-    // Whole volume rejects mul/add/append, allows set/replace
-    for (const badOp of lit(["mul", "add", "append"])) {
-      expect(() =>
-        compileProfile(
-          [base],
-          [definePatch({ id: `p_${badOp}`, target: "strike", phase: 1, ops: [{ path: "windows.w.volume", op: badOp, value: { shape: "sphere", radius: 4 } }] })],
-        ),
-      ).toThrow(RangeError);
-    }
     const replacedVol = compileProfile(
       [base],
-      [definePatch({ id: "p_rep", target: "strike", phase: 1, ops: [{ path: "windows.w.volume", op: "replace", value: { shape: "sphere", radius: 4 } }] })],
+      [
+        definePatch({
+          id: "p_rep",
+          target: "strike",
+          phase: 1,
+          patch: (a) => ({
+            ...a,
+            windows: a.windows.map((win) => (win.key === "w" ? { ...win, volume: { shape: "sphere", radius: 4 } } : win)),
+          }),
+        }),
+      ],
     );
     expect(replacedVol.action("strike").windows[0]?.volume).toEqual({ shape: "sphere", radius: 4 });
 
-    // Trailing path segments rejected
+    // Non-finite numeric result rejected (including params & volume)
     expect(() =>
-      compileProfile([base], [definePatch({ id: "p_tr1", target: "strike", phase: 1, ops: [{ path: "windows.w.toTick.typo", op: "set", value: 4 }] })]),
+      compileProfile([base], [definePatch({ id: "p_inf", target: "strike", phase: 1, patch: (a) => ({ ...a, params: { scale: (a.params.scale ?? 0) * 10 } }) })]),
     ).toThrow(RangeError);
     expect(() =>
-      compileProfile([base], [definePatch({ id: "p_tr2", target: "strike", phase: 1, ops: [{ path: "windows.w.volume.radius.x", op: "set", value: 4 }] })]),
+      compileProfile(
+        [base],
+        [
+          definePatch({
+            id: "p_vol_inf",
+            target: "strike",
+            phase: 1,
+            patch: (a) => ({ ...a, windows: a.windows.map((win) => ({ ...win, volume: { shape: "sphere", radius: Number.POSITIVE_INFINITY } })) }),
+          }),
+        ],
+      ),
     ).toThrow(RangeError);
 
-    // Non-finite numeric result rejected (including params)
-    expect(() =>
-      compileProfile([base], [definePatch({ id: "p_inf", target: "strike", phase: 1, ops: [{ path: "params.scale", op: "mul", value: 10 }] })]),
-    ).toThrow(RangeError);
-    expect(() =>
-      compileProfile([base], [definePatch({ id: "p_vol_inf", target: "strike", phase: 1, ops: [{ path: "windows.w.volume.radius", op: "mul", value: 1e308 }] })]),
-    ).toThrow(RangeError);
-
-    // EffectOpSchema accepts full ops (ticks, when, count, offset, key, socket)
+    // Full typed EffectOps accepted
     const fullOps = compileProfile(
       [base],
       [
@@ -266,52 +256,27 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
           id: "p_full",
           target: "strike",
           phase: 1,
-          ops: [
-            {
-              path: "effects",
-              op: "append",
-              value: [
-                { op: "tag", target: "source", tag: "locked", ticks: 4, when: { all: ["ready"] } },
-                { op: "spawn", prefabId: "spark", count: 2, offset: { x: 1, y: 0, z: 2 }, when: { none: ["muted"] } },
-                { op: "cue", cueId: "vfx.x", key: "k", socket: socketId("tip"), when: { any: ["ready"] } },
-                { op: "add", target: "target", field: StatsComp.fields.hpVal, value: 5, when: { all: ["ready"] } },
-              ],
-            },
-          ],
+          patch: (a) => ({
+            ...a,
+            effects: [
+              ...a.effects,
+              { op: "tag", target: "source", tag: "locked", ticks: 4, when: { all: ["ready"] } },
+              { op: "spawn", prefabId: "spark", count: 2, offset: { x: 1, y: 0, z: 2 }, when: { none: ["muted"] } },
+              { op: "cue", cueId: "vfx.x", key: "k", socket: socketId("tip"), when: { any: ["ready"] } },
+              { op: "add", target: "target", field: StatsComp.fields.hpVal, value: 5, when: { all: ["ready"] } },
+            ],
+          }),
         }),
       ],
     );
     expect(fullOps.action("strike").effects.length).toBe(4);
 
-    // EffectOpSchema rejects typos and vec3/entity fields
+    // Entity field in numeric EffectOp rejected
     expect(() =>
       compileProfile(
         [base],
-        [definePatch({ id: "p_typo1", target: "strike", phase: 1, ops: [{ path: "effects", op: "append", value: [{ op: "tag", target: "source", tag: "locked", tikcs: 4 }] }] })],
+        [definePatch({ id: "p_ent", target: "strike", phase: 1, patch: (a) => ({ ...a, effects: [{ op: "add", target: "target", field: StatsComp.fields.ref, value: 1 }] }) })],
       ),
-    ).toThrow(RangeError);
-    expect(() =>
-      compileProfile(
-        [base],
-        [definePatch({ id: "p_typo2", target: "strike", phase: 1, ops: [{ path: "effects", op: "append", value: [{ op: "spawn", prefabId: "spark", offest: { x: 1, y: 0, z: 0 } }] }] })],
-      ),
-    ).toThrow(RangeError);
-    expect(() =>
-      compileProfile(
-        [base],
-        [definePatch({ id: "p_vec", target: "strike", phase: 1, ops: [{ path: "effects", op: "append", value: [{ op: "add", target: "target", field: StatsComp.fields.vec, value: 1 }] }] })],
-      ),
-    ).toThrow(RangeError);
-
-    // Wildcard patch op neither passive nor applicable is NOT ignored (empty & non-empty baseActions)
-    expect(() =>
-      compileProfile([], [definePatch({ id: "p_wild_empty", target: "*", phase: 1, ops: [{ path: "duration", op: "add", value: 1 }] })]),
-    ).toThrow(RangeError);
-    expect(() =>
-      compileProfile([], [definePatch({ id: "p_wild_bogus", target: "*", phase: 1, ops: [{ path: "bogus.path", op: "set", value: 1 }] })]),
-    ).toThrow(RangeError);
-    expect(() =>
-      compileProfile([base], [definePatch({ id: "p_wild_bad", target: "*", phase: 1, ops: [{ path: "bogus", op: "set", value: 1 }] })]),
     ).toThrow(RangeError);
   });
 
@@ -358,10 +323,8 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
                 checks["intents.possession.release"] = "release" in v.intents.possession;
 
                 checks["spatial.worldPosition"] = "worldPosition" in v.spatial;
-                checks["spatial.socketPosition"] = "socketPosition" in v.spatial;
                 checks["spatial.phaseOf"] = "phaseOf" in v.spatial;
                 checks["spatial.setPhase"] = "setPhase" in v.spatial;
-                checks["spatial.setSocket"] = "setSocket" in v.spatial;
                 checks["spatial.remove"] = "remove" in v.spatial;
                 checks["spatial.resetContacts"] = "resetContacts" in v.spatial;
 
@@ -428,7 +391,6 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     expect(checks["intents.possession.entityOf"]).toBe(true);
     expect(checks["intents.possession.controllerOf"]).toBe(true);
     expect(checks["spatial.worldPosition"]).toBe(true);
-    expect(checks["spatial.socketPosition"]).toBe(true);
     expect(checks["spatial.phaseOf"]).toBe(true);
     expect(checks["spatial.worldPosition.guarded"]).toBe(true);
     expect(checks["actions.profileOf"]).toBe(true);
@@ -468,7 +430,6 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     expect(checks["intents.possession.possess"]).toBe(false);
     expect(checks["intents.possession.release"]).toBe(false);
     expect(checks["spatial.setPhase"]).toBe(false);
-    expect(checks["spatial.setSocket"]).toBe(false);
     expect(checks["spatial.remove"]).toBe(false);
     expect(checks["spatial.resetContacts"]).toBe(false);
     expect(checks["actions.setProfile"]).toBe(false);
@@ -581,12 +542,16 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       windows: [],
     });
 
-    expect(() =>
-      compileProfile([slash1, slash2], [definePatch({ id: "bad", target: "slash_2", phase: 1, ops: [{ path: "params.mult", op: "mul", value: 1.5 }] })]),
-    ).toThrow(RangeError);
     const wildProf = compileProfile(
       [slash1, slash2],
-      [definePatch({ id: "ok_wild", target: "*", phase: 1, ops: [{ path: "params.mult", op: "mul", value: 1.5 }] })],
+      [
+        definePatch({
+          id: "ok_wild",
+          target: "*",
+          phase: 1,
+          patch: (a) => (Object.hasOwn(a.params, "mult") ? { ...a, params: { ...a.params, mult: (a.params["mult"] ?? 0) * 1.5 } } : a),
+        }),
+      ],
     );
     expect(wildProf.action("slash_1").params["mult"]).toBeCloseTo(3, 6);
     expect(Object.hasOwn(wildProf.action("slash_2").params, "mult")).toBe(false);
@@ -605,7 +570,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       ],
     });
 
-    const actor = world.spawnPrefab("bolt", { x: 5, y: 1, z: 2, values: { st_c: { v: 42 } } });
+    const actor = world.spawnPrefab("bolt", { x: 5, y: 1, z: 2, parts: [part(StatComp, { v: 42 })] });
     const slot = world.slotOf(actor);
     expect(slot !== undefined && world.read(StatComp.fields.v).get(slot)).toBe(42);
     world.possess(controllerId(1), actor);
@@ -614,7 +579,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       tick: simTick(0),
       controller: controllerId(1),
       seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "slash_1", actionIds: ["slash_2", "slash_1"], pressed: true },
+      intent: { kind: "discrete", actions: ["slash_2", "slash_1"], pressed: true },
     });
     world.step();
     expect(world.actions.activeAction(actor)).toBe("slash_1");
@@ -631,7 +596,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
       tick: simTick(1),
       controller: controllerId(1),
       seq: seqNo(1),
-      intent: { kind: "discrete", actionId: "slash_1", actionIds: ["slash_2", "slash_1"], pressed: true },
+      intent: { kind: "discrete", actions: ["slash_2", "slash_1"], pressed: true },
     });
     world.step();
     expect(world.actions.activeAction(actor)).toBe("slash_2");
@@ -642,20 +607,21 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     world.step();
     expect(world.tags.has(actor, "marked")).toBe(false);
 
-    // MUST-FIX #1: ActionPatch accepting spawn EffectOp with spreadRad!
+    // Typed ActionPatch accepting spawn EffectOp with spreadRad!
     const spreadProf = compileProfile(
       [burst],
-      [definePatch({ id: "sp", target: "burst", phase: 1, ops: [{ path: "effects", op: "set", value: [{ op: "spawn", prefabId: "bolt", count: 3, spreadRad: Math.PI / 2 }] }] })],
+      [definePatch({ id: "sp", target: "burst", phase: 1, patch: (a) => ({ ...a, effects: [{ op: "spawn", prefabId: "bolt", count: 3, spreadRad: Math.PI / 2 }] }) })],
     );
     expect(spreadProf.action("burst").effects[0]).toEqual({ op: "spawn", prefabId: "bolt", count: 3, spreadRad: Math.PI / 2 });
 
-    // MUST-FIX #2: SpawnOptions.values validation is atomic (leaves entityCount unchanged & rejects at commands.spawn enqueue)!
+    // SpawnOptions.parts validation is atomic (leaves entityCount unchanged & rejects at commands.spawn enqueue)!
     const ByteC = Component.define("bc", { b: Col.u8 });
+    const UnregC = Component.define("unreg", { x: Col.f64 });
     const wAtom = makeWorld({ plugins: [Plugin.make({ id: "atom", components: [ByteC], prefabs: [definePrefab({ id: "u" })] })] });
-    expect(() => wAtom.spawnPrefab("u", { values: { bc: { b: 999 } } })).toThrow(RangeError);
-    expect(() => wAtom.spawnPrefab("u", { values: { ghost: { x: 1 } } })).toThrow(RangeError);
+    expect(() => wAtom.spawnPrefab("u", { parts: [part(ByteC, { b: 999 })] })).toThrow(RangeError);
+    expect(() => wAtom.spawnPrefab("u", { parts: [part(UnregC, { x: 1 })] })).toThrow(RangeError);
     expect(wAtom.entityCount).toBe(0);
-    expect(() => { wAtom.commands.spawn("u", { values: { bc: { b: 999 } } }); }).toThrow(RangeError);
+    expect(() => { wAtom.commands.spawn("u", { parts: [part(ByteC, { b: 999 })] }); }).toThrow(RangeError);
     wAtom.step(); // World is NOT poisoned!
     expect(wAtom.entityCount).toBe(0);
 
@@ -737,10 +703,10 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     const wRep = makeWorld({ plugins: [Plugin.make({ id: "rep", actions: [repeatAct] })] });
     const actor = wRep.spawn();
     wRep.possess(controllerId(1), actor);
-    wRep.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "repeat", pressed: true } });
+    wRep.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["repeat"], pressed: true } });
     wRep.step();
     const g1 = wRep.actions.activeGen(actor);
-    wRep.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actionId: "repeat", pressed: true } });
+    wRep.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actions: ["repeat"], pressed: true } });
     wRep.step();
     expect(wRep.actions.activeGen(actor)).toBeGreaterThan(g1);
 

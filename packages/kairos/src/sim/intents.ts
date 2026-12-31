@@ -37,7 +37,10 @@ export interface IntentScheduler {
   hashState(h: number, scratch: DataView): number;
 }
 
-function makePossession(onChange: (controller: ControllerId) => void, isAlive?: (entity: EntityId) => boolean): Possession {
+function makePossession(
+  onChange: (controller: ControllerId, oldEntity: EntityId | 0) => void,
+  isAlive?: (entity: EntityId) => boolean,
+): Possession {
   const controllerToEntity = new Map<number, number>();
   const entityToController = new Map<number, number>();
   return {
@@ -48,23 +51,25 @@ function makePossession(onChange: (controller: ControllerId) => void, isAlive?: 
       const previousEntity = controllerToEntity.get(controller);
       if (previousEntity !== undefined && previousEntity !== entity) {
         entityToController.delete(previousEntity);
-        onChange(controller);
+        onChange(controller, entityId(previousEntity));
       }
       const previousController = entityToController.get(entity);
       if (previousController !== undefined && previousController !== controller) {
         controllerToEntity.delete(previousController);
-        onChange(controllerId(previousController));
+        onChange(controllerId(previousController), entity);
       }
       controllerToEntity.set(controller, entity);
       entityToController.set(entity, controller);
     },
     release(controller: ControllerId): void {
       const entity = controllerToEntity.get(controller);
+      controllerToEntity.delete(controller);
       if (entity !== undefined) {
         entityToController.delete(entity);
-        onChange(controller);
+        onChange(controller, entityId(entity));
+      } else {
+        onChange(controller, 0);
       }
-      controllerToEntity.delete(controller);
     },
     entityOf(controller: ControllerId): EntityId | 0 {
       const entity = controllerToEntity.get(controller);
@@ -95,12 +100,8 @@ function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number
   const intent = env.intent;
   switch (intent.kind) {
     case "discrete": {
-      const base = fnvMixU32(fnvMixString(fnvMixU32(head, 1), intent.actionId), intent.pressed ? 1 : 0);
-      const ids = intent.actionIds;
-      const withIds =
-        ids === undefined
-          ? fnvMixU32(base, 0)
-          : ids.reduce((acc, id) => fnvMixString(acc, id), fnvMixU32(fnvMixU32(base, 1), ids.length));
+      const base = fnvMixU32(fnvMixU32(head, 1), intent.pressed ? 1 : 0);
+      const withIds = intent.actions.reduce((acc, id) => fnvMixString(acc, id), fnvMixU32(base, intent.actions.length));
       return hashOptPoint(withIds, intent.point, scratch);
     }
     case "analog":
@@ -112,7 +113,11 @@ function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number
   }
 }
 
-export function makeIntentScheduler(capacity = 512, isAlive?: (entity: EntityId) => boolean): IntentScheduler {
+export function makeIntentScheduler(
+  capacity = 512,
+  isAlive?: (entity: EntityId) => boolean,
+  onPossessionChange?: (controller: ControllerId, oldEntity: EntityId | 0) => void,
+): IntentScheduler {
   if (!Number.isInteger(capacity) || capacity <= 0) {
     throw new RangeError(`Invalid IntentScheduler capacity: ${String(capacity)}`);
   }
@@ -123,7 +128,10 @@ export function makeIntentScheduler(capacity = 512, isAlive?: (entity: EntityId)
       if (buffered[i]?.envelope.controller === controller) buffered.splice(i, 1);
     }
   };
-  const possession = makePossession(clearCtrlBuffer, isAlive);
+  const possession = makePossession((controller, oldEntity) => {
+    clearCtrlBuffer(controller);
+    onPossessionChange?.(controller, oldEntity);
+  }, isAlive);
 
   return {
     get size(): number {

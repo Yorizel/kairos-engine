@@ -18,7 +18,7 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 4. **Sem guards manuais:** use `Schema` na borda e `Predicate.*` do `effect/Predicate` no resto.
 5. **Zero barrel `index.ts`:** use subpaths explícitos em `package.json` `exports`.
 6. **Hot loop 100% puro em `sim/`:** zero `Effect`, `Fiber`, `Promise`, `Math` não-determinístico ou alocação por tick. Em `client/`, não recriar geometria/material por quadro.
-7. **1 único `World` síncrono:** `Room` é o único `Context.Service` (`Layer.sync`) chamando `Effect.sync(() => world.step())`.
+7. **1 único `World` síncrono:** toda simulação roda diretamente sobre `World` síncrono SoA (`world.step()`, `world.snapshot()`).
 8. **Zero reimplementação:** use o que `effect@4.2.1` já entrega (`Graph`, `Schema`, `Arbitrary`, `Random`, `KeyValueStore`, `Predicate`).
 9. **Zero vocabulário de gênero:** toda a `kairos` (`protocol/`, `sim/`, `client/`) é 100% agnóstica de gênero.
 

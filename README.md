@@ -7,7 +7,7 @@ Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embuti
 
 - `packages/kairos` (`kairos`) — subpaths explícitos em `package.json` `exports`:
   - `kairos/protocol/*` — tipos de protocolo e matemática determinística (`0` deps runtime).
-  - `kairos/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `plugin`) + `Room` (`Context.Service` + `Layer.sync`).
+  - `kairos/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `events`, `fsm`, `plugin`).
   - `kairos/client/*` — primitivas WebGPU agnósticas (`renderer`, `camera`, `input`, `scene`, `vfx`, `ui`, `fx-clock`).
   - `kairos/cli/*` — `kairos dev` e `kairos build --target web` (`kairos.config.ts`).
   - `kairos/testing/*` — `scenario`, `shuffle`, `invariant`.
@@ -15,7 +15,7 @@ Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embuti
 
 ## Skills oficiais (`skills/`)
 
-- [`skills/kairos-game/SKILL.md`](./skills/kairos-game/SKILL.md) — `protocol/*`, `sim/*`, `Plugin`, `Actions`/`Effects`/`Prefabs`, `Room`, `kairos.config.ts`, `tsrs` e `@kairos/oxlint`
+- [`skills/kairos-game/SKILL.md`](./skills/kairos-game/SKILL.md) — `protocol/*`, `sim/*`, `Plugin`, `Actions`/`Effects`/`Prefabs`, `Event`, `FSM`, `kairos.config.ts`, `tsrs` e `@kairos/oxlint`
 - [`skills/kairos-client/SKILL.md`](./skills/kairos-client/SKILL.md) — WebGPU (`three/webgpu`), `makeStage`, `makeVfx`, `makeCameraStack`, `makeInputRouter`, `createFixedLoop` e `effect/ui` (`SendIntent`)
 - [`skills/kairos-testing/SKILL.md`](./skills/kairos-testing/SKILL.md) — testes 100% headless (`runScenario`, `proveScheduleInvariance`, `checkWorldProperty`, Three.js headless e `effect/ui` `HtmlPlay`)
 

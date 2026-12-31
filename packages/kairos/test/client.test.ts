@@ -70,7 +70,6 @@ const cubicShapes = (v: number): VolumeShape[] => [
   { shape: "obb", halfX: v, halfY: v, halfZ: v },
   { shape: "corridor", length: v, halfWidth: v, halfHeight: v },
   { shape: "cone", radius: v, halfAngleRad: 0, halfHeight: v },
-  { shape: "capsule", radius: v, halfHeight: v, pitch: 0 },
 ];
 
 describe("kairos/client/fx-clock", () => {
@@ -195,7 +194,7 @@ describe("kairos/client/input", () => {
   test("stamps optional 3D worldPoint and bufferTicks, guards IME keydown only, releases held keys on clearKeys", () => {
     const router = makeInputRouter({
       controller: controllerId(1),
-      discrete: [{ code: "KeyJ", actionId: "act_primary", bufferTicks: 5 }],
+      discrete: [{ code: "KeyJ", actions: ["act_primary"], bufferTicks: 5 }],
       axes: [{ axisId: "move", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS" }],
     });
 
@@ -222,7 +221,7 @@ describe("kairos/client/input", () => {
     expect(collected[0]?.bufferTicks).toBe(5);
     expect(collected[0]?.intent).toEqual({
       kind: "discrete",
-      actionId: "act_primary",
+      actions: ["act_primary"],
       pressed: true,
       point: { x: 7, y: 0, z: -3 },
     });
@@ -244,7 +243,7 @@ describe("kairos/client/input", () => {
     ).toBe(1);
     expect(released[0]?.intent).toEqual({
       kind: "discrete",
-      actionId: "act_primary",
+      actions: ["act_primary"],
       pressed: false,
       point: { x: 7, y: 0, z: -3 },
     });
@@ -257,11 +256,11 @@ describe("kairos/client/input", () => {
     const router = makeInputRouter({
       controller: controllerId(1),
       discrete: [
-        { code: "Mouse0", actionId: "b0" },
-        { code: "Mouse1", actionId: "b1" },
-        { code: "Mouse2", actionId: "b2" },
-        { code: "Mouse3", actionId: "b3" },
-        { code: "Mouse4", actionId: "b4" },
+        { code: "Mouse0", actions: ["b0"] },
+        { code: "Mouse1", actions: ["b1"] },
+        { code: "Mouse2", actions: ["b2"] },
+        { code: "Mouse3", actions: ["b3"] },
+        { code: "Mouse4", actions: ["b4"] },
       ],
     });
     const win = new HeadlessWindow();
@@ -270,7 +269,7 @@ describe("kairos/client/input", () => {
     const drainDiscrete = (): Array<{ readonly actionId: string; readonly pressed: boolean }> => {
       const out: Array<{ readonly actionId: string; readonly pressed: boolean }> = [];
       router.drain((env) => {
-        if (env.intent.kind === "discrete") out.push({ actionId: env.intent.actionId, pressed: env.intent.pressed });
+        if (env.intent.kind === "discrete") out.push({ actionId: env.intent.actions[0] ?? "", pressed: env.intent.pressed });
       });
       return out;
     };
@@ -348,8 +347,8 @@ describe("kairos/client/input", () => {
     const router = makeInputRouter({
       controller: controllerId(1),
       discrete: [
-        { code: "Mouse0", actionId: "fire" },
-        { code: "KeyW", actionId: "walk" },
+        { code: "Mouse0", actions: ["fire"] },
+        { code: "KeyW", actions: ["walk"] },
       ],
     });
     const win = new HeadlessWindow();
@@ -357,7 +356,7 @@ describe("kairos/client/input", () => {
     const drain = (): string[] => {
       const out: string[] = [];
       router.drain((env) => {
-        if (env.intent.kind === "discrete") out.push(`${env.intent.pressed ? "+" : "-"}${env.intent.actionId}`);
+        if (env.intent.kind === "discrete") out.push(`${env.intent.pressed ? "+" : "-"}${env.intent.actions[0] ?? ""}`);
       });
       return out;
     };
@@ -392,15 +391,15 @@ describe("kairos/client/input", () => {
       makeInputRouter({
         controller: controllerId(1),
         discrete: [
-          { code: "KeyJ", actionId: "a" },
-          { code: "KeyJ", actionId: "b" },
+          { code: "KeyJ", actions: ["a"] },
+          { code: "KeyJ", actions: ["b"] },
         ],
       }),
     ).toThrow(RangeError);
 
     const router = makeInputRouter({
       controller: controllerId(1),
-      discrete: [{ code: "KeyJ", actionId: "act" }],
+      discrete: [{ code: "KeyJ", actions: ["act"] }],
     });
     const win = new HeadlessWindow();
     const time = { tick: 0 };
@@ -408,7 +407,7 @@ describe("kairos/client/input", () => {
     const drainDiscrete = (): Array<{ readonly actionId: string; readonly pressed: boolean }> => {
       const out: Array<{ readonly actionId: string; readonly pressed: boolean }> = [];
       router.drain((env) => {
-        if (env.intent.kind === "discrete") out.push({ actionId: env.intent.actionId, pressed: env.intent.pressed });
+        if (env.intent.kind === "discrete") out.push({ actionId: env.intent.actions[0] ?? "", pressed: env.intent.pressed });
       });
       return out;
     };
@@ -839,7 +838,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
   test("InputRouter supports 1D AxisBinding, unnormalized 2D axes, isHeld, push, trigger, setBindings, and createFixedLoop", () => {
     const router = makeInputRouter({
       controller: controllerId(1),
-      discrete: [{ code: "Mouse2", actionId: "slash_1", actionIds: ["slash_2", "slash_1"], bufferTicks: 4 }],
+      discrete: [{ code: "Mouse2", actions: ["slash_2", "slash_1"], bufferTicks: 4 }],
       axes: [
         { axisId: "throttle", negative: ["KeyS", "ArrowDown"], positive: ["KeyW", "ArrowUp"] },
         { axisId: "drive", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS", normalize: false },
@@ -852,22 +851,22 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     expect(router.isHeld("KeyW")).toBe(true);
     router.sampleAxes(simTick(0));
     router.trigger("boost", simTick(0), 2);
-    router.push({ kind: "discrete", actionId: "horn", pressed: true }, simTick(0));
+    router.push({ kind: "discrete", actions: ["horn"], pressed: true }, simTick(0));
 
     const out: IntentEnvelope[] = [];
     router.drain((env) => { out.push(env); });
     expect(out[0]?.intent).toEqual({ kind: "analog", axisId: "throttle", x: 1, y: 0, magnitude: 1 });
     expect(out[1]?.intent).toEqual({ kind: "analog", axisId: "drive", x: 1, y: 1, magnitude: 1 });
-    expect(out[2]?.intent).toEqual({ kind: "discrete", actionId: "boost", pressed: true });
+    expect(out[2]?.intent).toEqual({ kind: "discrete", actions: ["boost"], pressed: true });
     expect(out[2]?.bufferTicks).toBe(2);
-    expect(out[3]?.intent).toEqual({ kind: "discrete", actionId: "horn", pressed: true });
+    expect(out[3]?.intent).toEqual({ kind: "discrete", actions: ["horn"], pressed: true });
     expect(out[3]?.seq).toBe(seqNo(3));
 
-    router.setBindings({ discrete: [{ code: "KeyR", actionId: "reset" }] });
+    router.setBindings({ discrete: [{ code: "KeyR", actions: ["reset"] }] });
     router.setKey("KeyR", true, simTick(1));
     const afterRebind: IntentEnvelope[] = [];
     router.drain((env) => { afterRebind.push(env); });
-    expect(afterRebind[0]?.intent).toEqual({ kind: "discrete", actionId: "reset", pressed: true });
+    expect(afterRebind[0]?.intent).toEqual({ kind: "discrete", actions: ["reset"], pressed: true });
 
     const counts = { captures: 0, steps: 0, lastAlpha: -1 };
     const fixed = createFixedLoop({
@@ -887,7 +886,7 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     const router = makeInputRouter({
       controller: controllerId(1),
       pointerLock: true,
-      discrete: [{ code: "Mouse0", actionId: "fire" }, { code: "KeyW", actionId: "fwd" }],
+      discrete: [{ code: "Mouse0", actions: ["fire"] }, { code: "KeyW", actions: ["fwd"] }],
       axes: [
         { axisId: "steer_1d", negative: "KeyA", positive: "KeyD" }, // default space: "raw"
         { axisId: "raw_2d", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS", space: "raw", normalize: false },

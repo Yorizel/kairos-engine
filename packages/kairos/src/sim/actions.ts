@@ -1,4 +1,4 @@
-// kairos/sim/actions — Minimal 100% genre-agnostic ActionDef, generic path-based ActionPatch, and zero-alloc SoA ActionRuntime.
+// kairos/sim/actions — Minimal 100% genre-agnostic ActionDef, pure typed ActionPatch, and zero-alloc SoA ActionRuntime.
 
 import type { EntityId, SimTick } from "../protocol/ids.ts";
 import {
@@ -12,8 +12,7 @@ import {
   type ActiveWindowInput,
   type CompiledProfile,
   type FieldGate,
-  type PatchOp,
-  type PatchOpKind,
+  type ProfilePassives,
 } from "./_action_patch.ts";
 import {
   advanceActivePool,
@@ -36,8 +35,7 @@ export {
   type ActiveWindowInput,
   type CompiledProfile,
   type FieldGate,
-  type PatchOp,
-  type PatchOpKind,
+  type ProfilePassives,
   type WindowHooks,
 };
 

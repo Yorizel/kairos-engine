@@ -1,8 +1,10 @@
-// kairos/sim/plugin — Declarative PluginDef (tags, stats, actions, prefabs, declarative cues, static typed tables, components, systems).
+// kairos/sim/plugin — Declarative PluginDef (tags, stats, actions, prefabs, cues, tables, inputs, events, fsms, components, systems).
 
 import type { SocketId } from "../protocol/ids.ts";
 import type { ActionDef } from "./actions.ts";
-import type { AnyComponentDef, TableKey } from "./columns.ts";
+import type { AnyComponentDef, FieldHandle, TableKey } from "./columns.ts";
+import type { AnyEventDef } from "./events.ts";
+import type { StateMachineDef } from "./fsm.ts";
 import type { PrefabDef } from "./prefab.ts";
 import type { Conversion, StatDef, StatEdge } from "./stats.ts";
 import type { SystemDef } from "./system.ts";
@@ -18,14 +20,14 @@ export interface TableEntry {
 export const Table = {
   define<T>(id: string): TableKey<T> {
     if (id.trim().length === 0 || id !== id.trim()) throw new RangeError(`Invalid TableKey id: "${id}"`);
-    const byWorld = new WeakMap<object, T>();
+    const byWorld = new WeakMap<object, Readonly<T>>();
     return {
       id,
       readFrom: (token) => byWorld.get(token),
       bindTo: (token, data) => { byWorld.set(token, data); },
     };
   },
-  entry<T>(key: TableKey<T>, data: T): TableEntry {
+  entry<T>(key: TableKey<T>, data: Readonly<T>): TableEntry {
     return {
       id: key.id,
       register: (token) => { key.bindTo(token, data); },
@@ -40,6 +42,23 @@ export interface PluginCueRule {
   readonly socket?: SocketId;
 }
 
+export interface HoldInputRule {
+  readonly action: string;
+  readonly tag: string;
+}
+
+export interface AxisInputRule {
+  readonly axisId: string;
+  readonly x: FieldHandle;
+  readonly y?: FieldHandle;
+  readonly magnitude?: FieldHandle;
+}
+
+export interface PluginInputBindings {
+  readonly holds?: ReadonlyArray<HoldInputRule>;
+  readonly axes?: ReadonlyArray<AxisInputRule>;
+}
+
 export interface PluginDef {
   readonly id: string;
   readonly tags?: ReadonlyArray<string>;
@@ -52,6 +71,9 @@ export interface PluginDef {
   readonly prefabs?: ReadonlyArray<PrefabDef>;
   readonly cues?: ReadonlyArray<PluginCueRule>;
   readonly tables?: ReadonlyArray<TableEntry>;
+  readonly inputs?: PluginInputBindings;
+  readonly events?: ReadonlyArray<AnyEventDef>;
+  readonly fsms?: ReadonlyArray<StateMachineDef>;
   readonly components?: ReadonlyArray<AnyComponentDef>;
   readonly systems?: ReadonlyArray<SystemDef>;
 }

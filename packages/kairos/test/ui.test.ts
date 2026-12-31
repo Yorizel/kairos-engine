@@ -119,6 +119,8 @@ describe("kairos/client/ui (100% headless effect/ui <-> ECS World bridge, ZERO C
               phase: 1,
               owns: [],
               reads: [],
+              ownsEvents: [],
+              readsEvents: [],
               run(v): void {
                 const e = v.entityAt(denseSlot(0));
                 observed.parentLeft = v.tags.ticksLeft(e, "parent");

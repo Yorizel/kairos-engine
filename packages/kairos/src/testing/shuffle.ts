@@ -2,6 +2,7 @@
 
 import { Array as Arr, Effect, Order, Random } from "effect";
 import type { StateHash } from "../protocol/ids.ts";
+import { internalSetWorldSystems } from "../sim/_world_internal.ts";
 import type { SystemDef } from "../sim/system.ts";
 import type { World } from "../sim/world.ts";
 
@@ -34,7 +35,7 @@ const shuffleSamePhase = Effect.fnUntraced(function* (systems: ReadonlyArray<Sys
 
 export function applyScheduleShuffle(world: World, seed: number): ScheduleShuffleOrder {
   const ordered = Effect.runSync(shuffleSamePhase(world.systems()).pipe(Random.withSeed(seed)));
-  world.setSystems(ordered);
+  internalSetWorldSystems(world, ordered);
   return { seed, order: ordered.map((s) => s.id) };
 }
 

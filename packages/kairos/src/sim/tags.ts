@@ -44,6 +44,7 @@ export interface RefTagSet {
   /** Longest live timed lease remaining for `tag` (including implied child tags); 0 if absent, permanent, or due on the next step. */
   ticksLeft(entity: EntityId, tag: string): number;
   matches(entity: EntityId, query: TagQuery): boolean;
+  matchesWithExtraBits(entity: EntityId, query: TagQuery, extraBits: ReadonlyArray<number>): boolean;
   applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>, onCancelBit?: (targetBit: number) => void): void;
   remove(entity: EntityId): void;
   hashState(h: number, entities: Uint32Array, entityCount: number): number;
@@ -53,11 +54,21 @@ export function compileTagGraph(
   tags: ReadonlyArray<string>,
   edges: ReadonlyArray<readonly [string, string]>,
 ): TagGraph {
-  const dag = compileDag(tags, edges, "TagGraph");
-  const wordCount = Math.ceil(tags.length / 32);
-  const impliedWords = new Uint32Array(tags.length * wordCount);
+  // Idempotent tag & edge declarations across plugins (first-seen order preserved, cycles still rejected by compileDag).
+  const uniqueTags = Array.from(new Set(tags));
+  const seenEdges = new Set<string>();
+  const uniqueEdges: Array<readonly [string, string]> = [];
+  for (const edge of edges) {
+    const k = `${edge[0]}\u0000${edge[1]}`;
+    if (seenEdges.has(k)) continue;
+    seenEdges.add(k);
+    uniqueEdges.push(edge);
+  }
+  const dag = compileDag(uniqueTags, uniqueEdges, "TagGraph");
+  const wordCount = Math.ceil(uniqueTags.length / 32);
+  const impliedWords = new Uint32Array(uniqueTags.length * wordCount);
 
-  for (let i = 0; i < tags.length; i += 1) {
+  for (let i = 0; i < uniqueTags.length; i += 1) {
     const startNode = dag.nodeIndices[i];
     if (startNode === undefined) continue;
     const rowBase = i * wordCount;
@@ -70,7 +81,7 @@ export function compileTagGraph(
   }
 
   return {
-    tags,
+    tags: uniqueTags,
     wordCount,
     bitOf(tag: string): number {
       const bit = dag.indexByName.get(tag);
@@ -123,18 +134,43 @@ function cancelMatchingBits(graph: TagGraph, state: EntityTags, targetBit: numbe
   return cancelled.count > 0;
 }
 
-function everyTag(graph: TagGraph, state: EntityTags | undefined, tags: ReadonlyArray<string>, present: boolean): boolean {
+function hasBitOrExtra(
+  graph: TagGraph,
+  state: EntityTags | undefined,
+  bit: number,
+  extraBits: ReadonlyArray<number> | undefined,
+): boolean {
+  if (hasBit(state, bit)) return true;
+  if (extraBits === undefined) return false;
+  for (const eb of extraBits) {
+    if (graph.implies(eb, bit)) return true;
+  }
+  return false;
+}
+
+function everyTag(
+  graph: TagGraph,
+  state: EntityTags | undefined,
+  tags: ReadonlyArray<string>,
+  present: boolean,
+  extraBits?: ReadonlyArray<number>,
+): boolean {
   for (const tag of tags) {
-    if (hasBit(state, graph.bitOf(tag)) !== present) return false;
+    if (hasBitOrExtra(graph, state, graph.bitOf(tag), extraBits) !== present) return false;
   }
   return true;
 }
 
-function matchesQuery(graph: TagGraph, state: EntityTags | undefined, query: TagQuery): boolean {
+function matchesQuery(
+  graph: TagGraph,
+  state: EntityTags | undefined,
+  query: TagQuery,
+  extraBits?: ReadonlyArray<number>,
+): boolean {
   const { all, any, none } = query;
-  if (all !== undefined && !everyTag(graph, state, all, true)) return false;
-  if (none !== undefined && !everyTag(graph, state, none, false)) return false;
-  return any === undefined || any.length === 0 || !everyTag(graph, state, any, false);
+  if (all !== undefined && !everyTag(graph, state, all, true, extraBits)) return false;
+  if (none !== undefined && !everyTag(graph, state, none, false, extraBits)) return false;
+  return any === undefined || any.length === 0 || !everyTag(graph, state, any, false, extraBits);
 }
 
 function compileCancelRules(graph: TagGraph, rules: ReadonlyArray<InteractionRule>): CompiledCancelRules {
@@ -252,6 +288,8 @@ export function makeRefTagSet(
       return getTicksLeft === undefined ? 0 : getTicksLeft(entity, bit);
     },
     matches: (entity, query) => matchesQuery(graph, entities.get(entity), query),
+    matchesWithExtraBits: (entity, query, extraBits) =>
+      extraBits.length === 0 ? matchesQuery(graph, entities.get(entity), query) : matchesQuery(graph, entities.get(entity), query, extraBits),
     applyRules(entity, rules, onCancelBit): void {
       if (rules.length === 0) return;
       const state = entities.get(entity);

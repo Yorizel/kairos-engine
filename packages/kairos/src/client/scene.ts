@@ -3,7 +3,7 @@
 
 import { Predicate } from "effect";
 import {
-  AnimationMixer, Box3, BoxGeometry, CapsuleGeometry, CircleGeometry, CylinderGeometry, DoubleSide,
+  AnimationMixer, Box3, BoxGeometry, CircleGeometry, CylinderGeometry, DoubleSide,
   Group, LoopOnce, LoopRepeat, Mesh, MeshBasicMaterial, PointLight, RingGeometry, SphereGeometry,
   Vector3, type AnimationAction, type AnimationClip, type BufferGeometry, type Material,
   type Object3D, type Scene, type SkinnedMesh,
@@ -691,7 +691,6 @@ function shapeCacheKey(shape: VolumeShape): string {
     case "obb": return `obb:${String(shape.halfX)}:${String(shape.halfY)}:${String(shape.halfZ)}`;
     case "corridor": return `cor:${String(shape.length)}:${String(shape.halfWidth)}:${String(shape.halfHeight)}`;
     case "cone": return `cone:${String(shape.radius)}:${String(shape.halfAngleRad)}:${String(shape.halfHeight)}`;
-    case "capsule": return `cap:${String(shape.radius)}:${String(shape.halfHeight)}:${String(shape.pitch)}`;
   }
 }
 
@@ -719,11 +718,6 @@ function geometryForShape(shape: VolumeShape): BufferGeometry {
       const half = Math.max(1e-4, Math.min(Math.PI, shape.halfAngleRad));
       const g = new CircleGeometry(clampDim(shape.radius), 24, -Math.PI / 2 - half, half * 2);
       g.rotateX(-Math.PI / 2);
-      return g;
-    }
-    case "capsule": {
-      const g = new CapsuleGeometry(clampDim(shape.radius), clampDim(shape.halfHeight) * 2, 8, 16);
-      g.rotateX(shape.pitch);
       return g;
     }
   }

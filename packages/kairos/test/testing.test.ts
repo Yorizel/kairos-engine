@@ -105,7 +105,7 @@ function buildArenaWorld(seed: number): World {
       tick: simTick(i),
       controller: controllerId(i + 1),
       seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "dash", pressed: true },
+      intent: { kind: "discrete", actions: ["dash"], pressed: true },
     });
   }
   return world;

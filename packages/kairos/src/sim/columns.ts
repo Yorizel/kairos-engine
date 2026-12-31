@@ -1,35 +1,33 @@
-// kairos/sim/columns — Typed SoA columns (8 pure numeric kinds), FieldHandle<Key>, Component.define, and built-in Transform.
+// kairos/sim/columns — Typed SoA columns (6 pure scalar numeric kinds), FieldHandle<Key>, Component.define, and built-in Transform/Visual/Attached.
 
 import { lit } from "../protocol/ids.ts";
 
-const COLUMN_KINDS = lit(["f32", "f64", "i32", "u32", "u16", "u8", "entity", "vec3"]);
+const COLUMN_KINDS = lit(["f64", "i32", "u32", "u16", "u8", "entity"]);
 export type ColumnKind = (typeof COLUMN_KINDS)[number];
 
 export interface ColKindSpec<K extends ColumnKind = ColumnKind> {
   readonly kind: K;
-  readonly stride: number;
 }
 
 export const Col = {
-  f32: lit({ kind: "f32", stride: 1 }),
-  f64: lit({ kind: "f64", stride: 1 }),
-  i32: lit({ kind: "i32", stride: 1 }),
-  u32: lit({ kind: "u32", stride: 1 }),
-  u16: lit({ kind: "u16", stride: 1 }),
-  u8: lit({ kind: "u8", stride: 1 }),
-  entity: lit({ kind: "entity", stride: 1 }),
-  vec3: lit({ kind: "vec3", stride: 3 }),
+  f64: lit({ kind: "f64" }),
+  i32: lit({ kind: "i32" }),
+  u32: lit({ kind: "u32" }),
+  u16: lit({ kind: "u16" }),
+  u8: lit({ kind: "u8" }),
+  entity: lit({ kind: "entity" }),
 };
 
-export interface FieldHandle<Key extends string = string> {
+export interface FieldHandle<Key extends string = string, Kind extends ColumnKind = ColumnKind> {
+  readonly accessKind: "field";
   readonly key: Key;
   readonly component: string;
   readonly field: string;
-  readonly kind: ColumnKind;
-  readonly stride: number;
+  readonly kind: Kind;
 }
 
 export type AnyComponentDef = {
+  readonly accessKind: "component";
   readonly name: string;
   readonly fieldList: ReadonlyArray<FieldHandle>;
 };
@@ -37,7 +35,7 @@ export type AnyComponentDef = {
 export type ComponentShape = Readonly<Record<string, ColKindSpec>>;
 
 export type ComponentFields<Name extends string, Shape extends ComponentShape> = {
-  readonly [F in keyof Shape & string]: FieldHandle<`${Name}.${F}`>;
+  readonly [F in keyof Shape & string]: FieldHandle<`${Name}.${F}`, Shape[F]["kind"]>;
 };
 
 export interface ComponentDef<Name extends string = string, Shape extends ComponentShape = ComponentShape>
@@ -63,13 +61,12 @@ export function denseSlot(value: number): DenseSlot {
 export interface ReadonlyNumericColumn {
   readonly kind: ColumnKind;
   readonly key: string;
-  readonly stride: number;
   readonly length: number;
-  get(slot: DenseSlot, lane?: number): number;
+  get(slot: DenseSlot): number;
 }
 
 export interface WriteNumericColumn extends ReadonlyNumericColumn {
-  set(slot: DenseSlot, value: number, lane?: number): void;
+  set(slot: DenseSlot, value: number): void;
 }
 
 function isComponentFields<Name extends string, Shape extends ComponentShape>(
@@ -95,11 +92,11 @@ function buildFields<Name extends string, Shape extends ComponentShape>(
       throw new RangeError(`Invalid field name "${field}" on component "${name}"`);
     }
     const handle: FieldHandle = {
+      accessKind: "field",
       key: `${name}.${field}`,
       component: name,
       field,
       kind: spec.kind,
-      stride: spec.stride,
     };
     fields[field] = handle;
     fieldList.push(handle);
@@ -123,7 +120,7 @@ export const Component = {
       throw new RangeError(`Component name "${name}" is reserved`);
     }
     const { fields, fieldList } = buildFields(name, shape);
-    return { name, fields, fieldList };
+    return { accessKind: "component", name, fields, fieldList };
   },
 };
 
@@ -147,6 +144,6 @@ export const Attached = Component.define("attached", {
 
 export interface TableKey<T = unknown> {
   readonly id: string;
-  readonly readFrom: (token: object) => T | undefined;
-  readonly bindTo: (token: object, data: T) => void;
+  readonly readFrom: (token: object) => Readonly<T> | undefined;
+  readonly bindTo: (token: object, data: Readonly<T>) => void;
 }

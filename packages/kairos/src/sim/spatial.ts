@@ -1,18 +1,13 @@
-// kairos/sim/spatial — Flat f64 SpatialIndex reading directly from ECS Transform (conservative AABB reject, re-entrant include, zero per-query closures).
+// kairos/sim/spatial — Flat f64 SpatialIndex reading directly from ECS Transform (conservative AABB reject, distance, nearest, filtered views).
 
-import { entityId, type EntityId, type SocketId } from "../protocol/ids.ts";
-import { detCos, detSin } from "../protocol/math.ts";
+import { entityId, type EntityId } from "../protocol/ids.ts";
 import { PHASE_ALL, phaseMaskIntersects, type PhaseMask } from "../protocol/phase.ts";
-import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
+import { fnvMixU32 } from "../protocol/snapshot.ts";
 import {
   fillVolumeContext,
-  isValidVolume,
   isValidVolumeShape,
   makeVolumeContext,
   shapeContainsDelta,
-  type SpatialVolume,
-  type Vec3,
-  type VolumeAnchor,
   type VolumeShape,
   type VolumeTestContext,
 } from "../protocol/volume.ts";
@@ -34,6 +29,9 @@ export interface ContactView {
   normalX(index: number): number;
   normalY(index: number): number;
   normalZ(index: number): number;
+  distance(index: number): number;
+  /** Index of the nearest contact (tie-broken by smallest EntityId), or -1 when empty. */
+  nearest(): number;
 }
 
 export interface SpatialTransform {
@@ -53,14 +51,12 @@ export interface SpatialSource {
 }
 
 export interface SpatialIndex {
-  setSocket(entity: EntityId, socket: SocketId, offset: Vec3): void;
   worldPosition(entity: EntityId, out: Float64Array): void;
-  socketPosition(entity: EntityId, socket: SocketId, out: Float64Array): void;
   setPhase(entity: EntityId, mask: PhaseMask): void;
   phaseOf(entity: EntityId): PhaseMask;
   remove(entity: EntityId): void;
   resetContacts(): void;
-  queryContacts(volume: SpatialVolume, phaseMask: PhaseMask, filter?: ContactFilter, tags?: RefTagSet): ContactView;
+  emptyContacts(): ContactView;
   queryEntityContacts(
     originEntity: EntityId,
     shape: VolumeShape,
@@ -68,7 +64,8 @@ export interface SpatialIndex {
     filter?: ContactFilter,
     tags?: RefTagSet,
   ): ContactView;
-  hashState(h: number, scratch: DataView): number;
+  filterView(source: ContactView, accept: (target: EntityId, index: number) => boolean): ContactView;
+  hashState(h: number): number;
 }
 
 interface ContactArena {
@@ -81,12 +78,12 @@ interface ContactArena {
   nx: Float64Array<ArrayBuffer>;
   ny: Float64Array<ArrayBuffer>;
   nz: Float64Array<ArrayBuffer>;
+  dist: Float64Array<ArrayBuffer>;
 }
 
 interface SpatialState {
   readonly source: SpatialSource;
   readonly phases: Map<number, PhaseMask>;
-  readonly sockets: Map<number, Map<string, Vec3>>;
   readonly arena: ContactArena;
   readonly ctx: VolumeTestContext;
   epoch: number;
@@ -103,6 +100,7 @@ function makeContactArena(cap: number): ContactArena {
     nx: new Float64Array(cap),
     ny: new Float64Array(cap),
     nz: new Float64Array(cap),
+    dist: new Float64Array(cap),
   };
 }
 
@@ -115,6 +113,7 @@ function growContactArena(c: ContactArena): void {
   c.nx = growF64(c.nx, c.cap);
   c.ny = growF64(c.ny, c.cap);
   c.nz = growF64(c.nz, c.cap);
+  c.dist = growF64(c.dist, c.cap);
 }
 
 class GuardedContactView implements ContactView {
@@ -139,44 +138,47 @@ class GuardedContactView implements ContactView {
     return this.len;
   }
 
-  private idx(i: number): number {
-    const count = this.count;
-    if ((i >>> 0) !== i || i >= count) {
-      throw new RangeError(`ContactView index out of bounds: ${String(i)} (count ${String(count)})`);
+  private idx(index: number): number {
+    if ((index >>> 0) !== index || index >= this.count) {
+      throw new RangeError(`ContactView index out of bounds: ${String(index)}`);
     }
-    return this.start + i;
+    return this.start + index;
   }
 
-  targetAt(i: number): EntityId {
-    return entityId(this.arena.targets[this.idx(i)] ?? 0);
-  }
+  targetAt(index: number): EntityId { return entityId(this.arena.targets[this.idx(index)] ?? 0); }
+  pointX(index: number): number { return this.arena.px[this.idx(index)] ?? 0; }
+  pointY(index: number): number { return this.arena.py[this.idx(index)] ?? 0; }
+  pointZ(index: number): number { return this.arena.pz[this.idx(index)] ?? 0; }
+  normalX(index: number): number { return this.arena.nx[this.idx(index)] ?? 0; }
+  normalY(index: number): number { return this.arena.ny[this.idx(index)] ?? 1; }
+  normalZ(index: number): number { return this.arena.nz[this.idx(index)] ?? 0; }
+  distance(index: number): number { return this.arena.dist[this.idx(index)] ?? 0; }
 
-  pointX(i: number): number {
-    return this.arena.px[this.idx(i)] ?? 0;
-  }
-
-  pointY(i: number): number {
-    return this.arena.py[this.idx(i)] ?? 0;
-  }
-
-  pointZ(i: number): number {
-    return this.arena.pz[this.idx(i)] ?? 0;
-  }
-
-  normalX(i: number): number {
-    return this.arena.nx[this.idx(i)] ?? 0;
-  }
-
-  normalY(i: number): number {
-    return this.arena.ny[this.idx(i)] ?? 1;
-  }
-
-  normalZ(i: number): number {
-    return this.arena.nz[this.idx(i)] ?? 0;
+  nearest(): number {
+    const n = this.count;
+    if (n === 0) return -1;
+    const base = this.start;
+    const best = { idx: 0, d: this.arena.dist[base] ?? 0, id: this.arena.targets[base] ?? 0 };
+    for (let i = 1; i < n; i += 1) {
+      const d = this.arena.dist[base + i] ?? 0;
+      const id = this.arena.targets[base + i] ?? 0;
+      if (d < best.d || (d === best.d && id < best.id)) {
+        best.idx = i;
+        best.d = d;
+        best.id = id;
+      }
+    }
+    return best.idx;
   }
 }
 
-function appendArenaContact(arena: ContactArena, tx: SpatialTransform, ctx: VolumeTestContext, target: number, slot: number): void {
+function appendArenaContact(
+  arena: ContactArena,
+  tx: SpatialTransform,
+  ctx: VolumeTestContext,
+  target: number,
+  slot: number,
+): void {
   if (arena.top >= arena.cap) growContactArena(arena);
   const k = arena.top;
   const { dx, dy, dz } = ctx;
@@ -190,6 +192,7 @@ function appendArenaContact(arena: ContactArena, tx: SpatialTransform, ctx: Volu
   arena.nx[k] = hasNormal ? dx / dist + 0 : 0;
   arena.ny[k] = hasNormal ? dy / dist + 0 : 1;
   arena.nz[k] = hasNormal ? dz / dist + 0 : 0;
+  arena.dist[k] = (Number.isFinite(dist) ? dist : 0) + 0;
   arena.top = k + 1;
 }
 
@@ -201,6 +204,7 @@ function copyArenaEntry(arena: ContactArena, from: number, to: number): void {
   arena.nx[to] = arena.nx[from] ?? 0;
   arena.ny[to] = arena.ny[from] ?? 1;
   arena.nz[to] = arena.nz[from] ?? 0;
+  arena.dist[to] = arena.dist[from] ?? 0;
 }
 
 function matchesEntityMeta(
@@ -277,7 +281,7 @@ function scanContacts(
 
 function requireTagsFor(filter: ContactFilter | undefined, tags: RefTagSet | undefined): void {
   if (filter?.requiredTags !== undefined && tags === undefined) {
-    throw new RangeError("queryContacts with requiredTags requires a RefTagSet");
+    throw new RangeError("queryEntityContacts with requiredTags requires a RefTagSet");
   }
 }
 
@@ -295,80 +299,25 @@ function requireTransformSlot(source: SpatialSource, entity: EntityId): number {
   return slot;
 }
 
-function resolveSocketPos(st: SpatialState, entity: EntityId, socket: SocketId, out: Float64Array): void {
-  const slot = requireTransformSlot(st.source, entity);
-  const off = st.sockets.get(entity)?.get(socket);
-  if (off === undefined) throw new RangeError(`Unknown SocketId "${socket}" on entity ${String(entity)}`);
-  const tx = st.source.transform;
-  const yaw = tx.yaw[slot] ?? 0;
-  const c = detCos(yaw);
-  const sn = detSin(yaw);
-  out[0] = (tx.x[slot] ?? 0) + off.x * c + off.z * sn;
-  out[1] = (tx.y[slot] ?? 0) + off.y;
-  out[2] = (tx.z[slot] ?? 0) - off.x * sn + off.z * c;
-}
-
-function resolveAnchorPos(st: SpatialState, anchor: VolumeAnchor, out: Float64Array): void {
-  switch (anchor.kind) {
-    case "world":
-      out[0] = anchor.x;
-      out[1] = anchor.y;
-      out[2] = anchor.z;
-      return;
-    case "entity": {
-      const slot = requireTransformSlot(st.source, anchor.entity);
-      const tx = st.source.transform;
-      out[0] = (tx.x[slot] ?? 0) + anchor.offsetX;
-      out[1] = (tx.y[slot] ?? 0) + anchor.offsetY;
-      out[2] = (tx.z[slot] ?? 0) + anchor.offsetZ;
-      return;
-    }
-    case "socket":
-      resolveSocketPos(st, anchor.entity, anchor.socket, out);
-      return;
-  }
-}
-
-function hashSockets(h: number, sockets: ReadonlyMap<string, Vec3> | undefined, scratch: DataView): number {
-  if (sockets === undefined) return fnvMixU32(h, 0);
-  const acc = { sum: 0 };
-  for (const [name, off] of sockets) {
-    const xy = fnvMixF64(fnvMixF64(fnvMixString(FNV_OFFSET_BASIS, name), off.x, scratch), off.y, scratch);
-    acc.sum = mixUnordered(acc.sum, fnvMixF64(xy, off.z, scratch));
-  }
-  return fnvMixU32(fnvMixU32(h, sockets.size), acc.sum);
-}
-
-function hashSpatialEntries(st: SpatialState, h: number, scratch: DataView): number {
+function hashSpatialEntries(st: SpatialState, h: number): number {
   const { count, entities } = st.source;
   for (let slot = 0, acc = fnvMixU32(h, count); ; slot += 1) {
     if (slot === count) return acc;
     const id = entities[slot] ?? 0;
-    acc = hashSockets(fnvMixU32(acc, st.phases.get(id) ?? PHASE_ALL), st.sockets.get(id), scratch);
+    acc = fnvMixU32(acc, st.phases.get(id) ?? PHASE_ALL);
   }
 }
 
 export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
-  const anchorBuf = new Float64Array(3);
   const st: SpatialState = {
     source,
     phases: new Map<number, PhaseMask>(),
-    sockets: new Map<number, Map<string, Vec3>>(),
     arena: makeContactArena(128),
     ctx: makeVolumeContext(),
     epoch: 0,
   };
 
   return {
-    setSocket(entity, socket, offset): void {
-      requireSlot(source, entity);
-      if (!Number.isFinite(offset.x) || !Number.isFinite(offset.y) || !Number.isFinite(offset.z)) {
-        throw new RangeError("Socket offset must be finite");
-      }
-      const map = st.sockets.get(entity) ?? new Map<string, Vec3>();
-      st.sockets.set(entity, map);
-      map.set(socket, { x: offset.x, y: offset.y, z: offset.z });
-    },
     worldPosition(entity, out): void {
       if (out.length < 3) throw new RangeError("worldPosition output must have length >= 3");
       const slot = requireTransformSlot(source, entity);
@@ -377,48 +326,62 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
       out[1] = tx.y[slot] ?? 0;
       out[2] = tx.z[slot] ?? 0;
     },
-    socketPosition(entity, socket, out): void {
-      if (out.length < 3) throw new RangeError("socketPosition output must have length >= 3");
-      resolveSocketPos(st, entity, socket, out);
-    },
     setPhase(entity, mask): void {
       requireSlot(source, entity);
-      st.phases.set(entity, mask >>> 0);
+      st.phases.set(entity, mask);
     },
-    phaseOf(entity): PhaseMask {
-      requireSlot(source, entity);
-      return st.phases.get(entity) ?? PHASE_ALL;
-    },
+    phaseOf: (entity) => st.phases.get(entity) ?? PHASE_ALL,
     remove(entity): void {
       st.phases.delete(entity);
-      st.sockets.delete(entity);
       st.epoch = (st.epoch + 1) >>> 0;
     },
     resetContacts(): void {
       st.arena.top = 0;
       st.epoch = (st.epoch + 1) >>> 0;
     },
-    queryContacts(volume, phaseMask, filter, tags): ContactView {
-      requireTagsFor(filter, tags);
-      if (!isValidVolume(volume)) return new GuardedContactView(st, st.arena, 0, 0);
-      resolveAnchorPos(st, volume.anchor, anchorBuf);
-      st.ctx.ox = anchorBuf[0] ?? 0;
-      st.ctx.oy = anchorBuf[1] ?? 0;
-      st.ctx.oz = anchorBuf[2] ?? 0;
-      fillVolumeContext(st.ctx, volume.shape, volume.yaw);
-      return scanContacts(st, volume.shape, phaseMask, filter, tags);
+    emptyContacts(): ContactView {
+      const arena = source.stepping ? st.arena : makeContactArena(0);
+      return new GuardedContactView(st, arena, arena.top, 0);
     },
     queryEntityContacts(originEntity, shape, phaseMask, filter, tags): ContactView {
+      if (!isValidVolumeShape(shape)) throw new RangeError(`Invalid VolumeShape: "${shape.shape}"`);
       requireTagsFor(filter, tags);
       const slot = requireTransformSlot(source, originEntity);
-      if (!isValidVolumeShape(shape)) return new GuardedContactView(st, st.arena, 0, 0);
       const tx = source.transform;
+      const yaw = tx.yaw[slot] ?? 0;
       st.ctx.ox = tx.x[slot] ?? 0;
       st.ctx.oy = tx.y[slot] ?? 0;
       st.ctx.oz = tx.z[slot] ?? 0;
-      fillVolumeContext(st.ctx, shape, tx.yaw[slot] ?? 0);
+      fillVolumeContext(st.ctx, shape, yaw);
       return scanContacts(st, shape, phaseMask, filter, tags);
     },
-    hashState: (h, scratch) => hashSpatialEntries(st, h, scratch),
+    filterView(src, accept): ContactView {
+      const n = src.count;
+      const keptIndices: number[] = [];
+      const epoch = st.epoch;
+      for (let i = 0; i < n; i += 1) {
+        const target = src.targetAt(i);
+        const keep = accept(target, i);
+        if (st.epoch !== epoch) throw new RangeError("Contact filter must not despawn entities or step the World");
+        if (keep) keptIndices.push(i);
+      }
+      const arena = source.stepping ? st.arena : makeContactArena(Math.max(4, keptIndices.length));
+      const start = arena.top;
+      for (const i of keptIndices) {
+        if (arena.top >= arena.cap) growContactArena(arena);
+        const k = arena.top;
+        arena.targets[k] = src.targetAt(i);
+        arena.px[k] = src.pointX(i);
+        arena.py[k] = src.pointY(i);
+        arena.pz[k] = src.pointZ(i);
+        arena.nx[k] = src.normalX(i);
+        arena.ny[k] = src.normalY(i);
+        arena.nz[k] = src.normalZ(i);
+        arena.dist[k] = src.distance(i);
+        arena.top = k + 1;
+      }
+      return new GuardedContactView(st, arena, start, arena.top - start);
+    },
+    hashState: (h) => hashSpatialEntries(st, h),
   };
 }

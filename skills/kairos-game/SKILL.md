@@ -1,6 +1,6 @@
 ---
 name: kairos-game
-description: Build a genre-agnostic, deterministic Kairos Engine game (protocol, SoA ECS sim, declarative Plugin, Actions/Effects/Prefabs, Room, kairos.config.ts, tsrs + @kairos/oxlint gates). Use when creating or editing Kairos simulation code, plugins, components, systems, actions, prefabs, or game config.
+description: Build a genre-agnostic, deterministic Kairos Engine game (protocol, SoA ECS sim, declarative Plugin, Actions/Effects/Prefabs, Event, FSM, kairos.config.ts, tsrs + @kairos/oxlint gates). Use when creating or editing Kairos simulation code, plugins, components, systems, actions, prefabs, or game config.
 ---
 
 # Kairos Game (`protocol` + `sim` + `cli`)
@@ -9,7 +9,7 @@ Kairos is a data-oriented SoA ECS + `effect@4.2.1` engine with **zero barrel `in
 
 ## Subpath Map (use exact imports)
 - `kairos/protocol/*`: `ids`, `math`, `phase`, `volume`, `intent`, `cue`, `snapshot` (0 runtime deps)
-- `kairos/sim/*`: `columns`, `clock`, `spatial`, `tags`, `stats`, `effects`, `prefab`, `actions`, `intents`, `system`, `plugin`, `world`, `room`
+- `kairos/sim/*`: `columns`, `clock`, `spatial`, `tags`, `stats`, `effects`, `prefab`, `actions`, `intents`, `events`, `fsm`, `system`, `plugin`, `world`
 - `kairos/cli/app`: `defineApp` for `kairos.config.ts` (`kairos dev`, `kairos build --target web`)
 
 ## Invariants & Mechanical Gates
@@ -19,26 +19,36 @@ Kairos is a data-oriented SoA ECS + `effect@4.2.1` engine with **zero barrel `in
    - `protocol/`: `kairos/no-nondeterministic-sim` (use `detSin`/`detCos`/`detAtan2`/`detHypot2` from `kairos/protocol/math` and `world.clock.stream("...")` instead of `Math.sin`/`Math.random`).
    - `sim/`: `kairos/no-nondeterministic-sim`, `kairos/no-module-state-in-sim`, `kairos/no-nonfinite-in-sim`, `kairos/no-effect-in-hot-loop`, `kairos/no-content-id-in-system`.
    - Optional strictness: `kairos/no-boxed-let`, `kairos/no-window-index`, `kairos/no-cue-branch`, `kairos/data-is-declarative`, `kairos/no-domain-jargon` (core only).
-3. **1 synchronous `World`:** hot loop in `sim/` is pure synchronous code — zero `Effect`, `Fiber`, `Promise`, or per-tick allocations. Only `Room` (`Context.Service` + `Layer.sync`) wraps `world.step()` at the `Effect` boundary.
-4. **Strict per-field `owns` / `reads`:** every `System.define` declares disjoint `owns` and `reads` arrays of `FieldHandle`s (`Transform.fields.x`, etc.); `w.write(field)` requires `owns`, `w.read(field)` requires `owns` or `reads`.
-5. **Non-spatial data entities:** set `spatial: false` on `PrefabDef` for pure data entities (recipes, timers, singletons) so they spawn without `Transform` and stay out of `world.queryContacts`.
+3. **1 synchronous `World`:** hot loop in `sim/` is pure synchronous code — zero `Effect`, `Fiber`, `Promise`, or per-tick allocations.
+4. **Strict `owns` / `reads`:** every `System.define` declares disjoint `owns` and `reads` arrays of whole components, `FieldHandle`s, or `EventDef`s (`owns: [Transform, Motion]`, `reads: [Charge]`); use `ViewOf<typeof MySystem>` for typed helper signatures.
+5. **Non-spatial data entities:** set `spatial: false` on `PrefabDef` for pure data entities (recipes, timers, singletons) so they spawn without `Transform` and stay out of `world.queryEntityContacts`.
 
 ## Declarative Plugin Pattern (`sim/`)
 
-Define numeric SoA components (`Component.define` with `Col.*`), typed static tables (`Table.define` + `Table.entry`), actions (`defineAction` with `ActionGate` tags/numeric `fields` + `EffectOp`), prefabs (`part()`), and top-level `System.define` (using top-level `lit(...)` query specs to avoid per-tick allocations):
+Define numeric SoA components (`Component.define` with `Col.*`), typed static tables (`Table.define` + `Table.entry`), typed SoA events (`Event.define`), declarative FSMs (`StateMachine.define`), declarative input rules (`inputs: { holds, axes }`), actions (`defineAction`), prefabs (`part()`), and top-level `System.define`:
 
 ```ts
 import { lit } from "kairos/protocol/ids";
 import { detAtan2 } from "kairos/protocol/math";
 import { defineAction } from "kairos/sim/actions";
 import { Col, Component, Transform } from "kairos/sim/columns";
+import { Event } from "kairos/sim/events";
+import { StateMachine } from "kairos/sim/fsm";
 import { part } from "kairos/sim/prefab";
 import { Plugin, Table } from "kairos/sim/plugin";
-import { System, type SystemDef } from "kairos/sim/system";
+import { System, type ViewOf } from "kairos/sim/system";
 import { makeWorld, type World } from "kairos/sim/world";
 
-export const Motion = Component.define("Motion", { vx: Col.f32, vz: Col.f32, speed: Col.f32 });
-export const Charge = Component.define("Charge", { value: Col.f32 });
+export const Motion = Component.define("Motion", { vx: Col.f64, vz: Col.f64, speed: Col.f64 });
+export const Charge = Component.define("Charge", { value: Col.f64 });
+export const DashEvent = Event.define("dash_event", { actor: Col.entity, speed: Col.f64 });
+
+export const RunnerFsm = StateMachine.define({
+  id: "runner",
+  states: lit(["idle", "active"]),
+  phase: 30,
+  transitions: [{ from: "idle", to: "active", minTicks: 1, when: { all: ["actor"] } }],
+});
 
 export interface ArenaConfig {
   readonly halfExtent: number;
@@ -63,45 +73,36 @@ const DashAction = defineAction({
   windows: [{ key: "active", fromTick: 1, toTick: 6 }],
 });
 
-export const MoveSystem: SystemDef = System.define({
+function stepMovers(w: ViewOf<typeof MoveSystem>): void {
+  const cfg = w.table(ArenaTable);
+  const dt = w.clock.fixedDt;
+  const tx = w.write(Transform.fields.x);
+  const tz = w.write(Transform.fields.z);
+  const tyaw = w.write(Transform.fields.yaw);
+  const vx = w.read(Motion.fields.vx);
+  const vz = w.read(Motion.fields.vz);
+  const speed = w.read(Motion.fields.speed);
+  const q = w.query(MOVERS);
+  for (let i = 0; i < q.count; i += 1) {
+    const s = q.slotAt(i);
+    const dx = vx.get(s) * speed.get(s);
+    const dz = vz.get(s) * speed.get(s);
+    tx.set(s, Math.max(-cfg.halfExtent, Math.min(cfg.halfExtent, tx.get(s) + dx * dt)));
+    tz.set(s, Math.max(-cfg.halfExtent, Math.min(cfg.halfExtent, tz.get(s) + dz * dt)));
+    if (dx !== 0 || dz !== 0) {
+      tyaw.set(s, detAtan2(dx, dz));
+      w.emit(DashEvent, { actor: q.entityAt(i), speed: speed.get(s) });
+    }
+  }
+}
+
+export const MoveSystem = System.define({
   id: "game.move",
   phase: 20,
-  owns: [Transform.fields.x, Transform.fields.z, Transform.fields.yaw, Motion.fields.vx, Motion.fields.vz],
-  reads: [Motion.fields.speed],
+  owns: [Transform.fields.x, Transform.fields.z, Transform.fields.yaw, DashEvent],
+  reads: [Motion],
   run(w) {
-    const cfg = w.table(ArenaTable);
-    const dt = w.clock.fixedDt;
-    const tx = w.write(Transform.fields.x);
-    const tz = w.write(Transform.fields.z);
-    const tyaw = w.write(Transform.fields.yaw);
-    const vx = w.write(Motion.fields.vx);
-    const vz = w.write(Motion.fields.vz);
-    const speed = w.read(Motion.fields.speed);
-
-    // Filter analog intents by cfg.moveAxis (never hardcode content IDs inside systems)
-    for (let i = 0; i < w.tickIntents.count; i += 1) {
-      const env = w.tickIntents.at(i);
-      if (env.intent.kind !== "analog" || env.intent.axisId !== cfg.moveAxis) continue;
-      const ent = w.intents.possession.entityOf(env.controller);
-      if (ent === 0) continue;
-      const slot = w.slotOf(ent);
-      if (slot === undefined) continue;
-      const spd = speed.get(slot);
-      vx.set(slot, env.intent.x * spd);
-      vz.set(slot, env.intent.y * spd);
-    }
-
-    const q = w.query(MOVERS);
-    for (let i = 0; i < q.count; i += 1) {
-      const s = q.slotAt(i);
-      const dx = vx.get(s);
-      const dz = vz.get(s);
-      const nx = Math.max(-cfg.halfExtent, Math.min(cfg.halfExtent, tx.get(s) + dx * dt));
-      const nz = Math.max(-cfg.halfExtent, Math.min(cfg.halfExtent, tz.get(s) + dz * dt));
-      tx.set(s, nx);
-      tz.set(s, nz);
-      if (dx !== 0 || dz !== 0) tyaw.set(s, detAtan2(dx, dz));
-    }
+    stepMovers(w);
   },
 });
 
@@ -113,15 +114,22 @@ export function createGameWorld(seed = 1): World {
         id: "game.core",
         tags: ["actor", "locked"],
         actions: [DashAction],
+        events: [DashEvent],
+        fsms: [RunnerFsm],
+        inputs: { axes: [{ axisId: "move", x: Motion.fields.vx, y: Motion.fields.vz }] },
         prefabs: [
           {
             id: "runner",
-            components: [part(Motion, { vx: 0, vz: 0, speed: 6 }), part(Charge, { value: 3 })],
+            components: [
+              part(Motion, { vx: 0, vz: 0, speed: 6 }),
+              part(Charge, { value: 3 }),
+              part(RunnerFsm.component, { state: RunnerFsm.state.idle, ticks: 0 }),
+            ],
             tags: ["actor"],
           },
           {
             id: "rules_singleton",
-            spatial: false, // omits Transform; excluded from queryContacts
+            spatial: false, // omits Transform; excluded from queryEntityContacts
             components: [part(Charge, { value: 0 })],
           },
         ],
@@ -132,7 +140,7 @@ export function createGameWorld(seed = 1): World {
     ],
   });
   world.spawnPrefab("rules_singleton");
-  world.spawnPrefab("runner", { x: 0, z: 0, values: { Charge: { value: 5 } } });
+  world.spawnPrefab("runner", { x: 0, z: 0, parts: [part(Charge, { value: 5 })] });
   return world;
 }
 ```
@@ -150,19 +158,6 @@ export default defineApp({
   lang: "en",
   port: 5173,
 });
-```
-
-## Effect Boundary (`Room`)
-
-```ts
-import { Effect } from "effect";
-import { Room } from "kairos/sim/room";
-
-export const stepOnce = Effect.gen(function* () {
-  const room = yield* Room;
-  yield* room.step;
-  return yield* room.snapshot;
-}).pipe(Effect.provide(Room.layerOf({ seed: 42 })));
 ```
 
 ## Key API Details

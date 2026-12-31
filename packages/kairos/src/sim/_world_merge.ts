@@ -1,14 +1,16 @@
-// Internal plugin merger and strict upfront validator (owns/reads, tags, fields, stats, prefabs, cues — zero late mid-tick crashes!).
+// Internal plugin merger and strict upfront validator (owns/reads for fields & events, tags, stats, prefabs, inputs, fsms, cues).
 
 import { cueBinding, type CueBinding } from "../protocol/cue.ts";
-import { validateColumnValue } from "./_storage.ts";
 import { validateActionDef } from "./_action_patch.ts";
+import { validateColumnValue } from "./_storage.ts";
 import type { ColumnEntry } from "./_world_ecs.ts";
 import type { ActionDef, CompiledProfile } from "./actions.ts";
 import type { AnyComponentDef, FieldHandle } from "./columns.ts";
-import type { EffectOp } from "./effects.ts";
-import type { PluginCueRule, PluginDef, TableEntry } from "./plugin.ts";
-import type { PrefabDef } from "./prefab.ts";
+import { validateEffectOp, validateTagQuery, type EffectOp } from "./effects.ts";
+import type { AnyEventDef } from "./events.ts";
+import type { StateMachineDef } from "./fsm.ts";
+import type { AxisInputRule, HoldInputRule, PluginCueRule, PluginDef, TableEntry } from "./plugin.ts";
+import type { PrefabDef, PrefabPart } from "./prefab.ts";
 import type { Conversion, StatDef, StatEdge, StatStore } from "./stats.ts";
 import type { SystemDef } from "./system.ts";
 import type { InteractionRule, TagGraph } from "./tags.ts";
@@ -24,11 +26,15 @@ export interface MergedPluginConfig {
   readonly prefabs: PrefabDef[];
   readonly cues: PluginCueRule[];
   readonly tables: TableEntry[];
+  readonly holds: HoldInputRule[];
+  readonly axes: AxisInputRule[];
+  readonly events: AnyEventDef[];
+  readonly fsms: StateMachineDef[];
   readonly components: AnyComponentDef[];
   readonly systems: SystemDef[];
 }
 
-function appendPlugin(cfg: MergedPluginConfig, p: PluginDef): void {
+function appendPluginData(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.tags !== undefined) cfg.tags.push(...p.tags);
   if (p.tagEdges !== undefined) cfg.tagEdges.push(...p.tagEdges);
   if (p.interactionRules !== undefined) cfg.rules.push(...p.interactionRules);
@@ -37,8 +43,19 @@ function appendPlugin(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.conversions !== undefined) cfg.conversions.push(...p.conversions);
   if (p.actions !== undefined) cfg.actions.push(...p.actions);
   if (p.prefabs !== undefined) cfg.prefabs.push(...p.prefabs);
+}
+
+function appendPluginRuntime(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.cues !== undefined) cfg.cues.push(...p.cues);
   if (p.tables !== undefined) cfg.tables.push(...p.tables);
+  if (p.inputs?.holds !== undefined) cfg.holds.push(...p.inputs.holds);
+  if (p.inputs?.axes !== undefined) cfg.axes.push(...p.inputs.axes);
+  if (p.events !== undefined) cfg.events.push(...p.events);
+  for (const fsm of p.fsms ?? []) {
+    cfg.fsms.push(fsm);
+    cfg.components.push(fsm.component);
+    cfg.systems.push(fsm.system);
+  }
   if (p.components !== undefined) cfg.components.push(...p.components);
   if (p.systems !== undefined) cfg.systems.push(...p.systems);
 }
@@ -46,56 +63,77 @@ function appendPlugin(cfg: MergedPluginConfig, p: PluginDef): void {
 export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginConfig {
   const cfg: MergedPluginConfig = {
     tags: [], tagEdges: [], rules: [], stats: [], statEdges: [], conversions: [],
-    actions: [], prefabs: [], cues: [], tables: [], components: [], systems: [],
+    actions: [], prefabs: [], cues: [], tables: [], holds: [], axes: [], events: [], fsms: [], components: [], systems: [],
   };
   const seen = new Set<string>();
   for (const p of plugins) {
     if (seen.has(p.id)) throw new RangeError(`Duplicate plugin id "${p.id}"`);
     seen.add(p.id);
-    appendPlugin(cfg, p);
+    appendPluginData(cfg, p);
+    appendPluginRuntime(cfg, p);
   }
   return cfg;
 }
 
-function validateSystemAccess(
-  systems: ReadonlyArray<SystemDef>,
-  knownFieldKeys: ReadonlySet<string>,
-): void {
-  const ownsByPhase = new Map<number, Set<string>>();
-  const readsByPhase = new Map<number, Set<string>>();
+interface PhaseAccessCheck {
+  readonly label: string;
+  readonly sysId: string;
+  readonly phase: number;
+  readonly ownKeys: ReadonlyArray<string>;
+  readonly readKeys: ReadonlyArray<string>;
+  readonly known: ReadonlySet<string>;
+  readonly ownsByPhase: Map<number, Set<string>>;
+  readonly readsByPhase: Map<number, Set<string>>;
+}
 
-  for (const sys of systems) {
-    const owned = ownsByPhase.get(sys.phase) ?? new Set<string>();
-    const read = readsByPhase.get(sys.phase) ?? new Set<string>();
-    ownsByPhase.set(sys.phase, owned);
-    readsByPhase.set(sys.phase, read);
-    for (const f of sys.owns) {
-      if (!knownFieldKeys.has(f.key)) throw new RangeError(`System "${sys.id}" owns unknown field "${f.key}"`);
-      if (owned.has(f.key)) throw new RangeError(`Phase ${String(sys.phase)} has conflicting writers on "${f.key}" (system "${sys.id}")`);
-      if (read.has(f.key)) throw new RangeError(`Phase ${String(sys.phase)} has reader + writer conflict on "${f.key}" (system "${sys.id}")`);
-      owned.add(f.key);
-    }
-    for (const f of sys.reads) {
-      if (!knownFieldKeys.has(f.key)) throw new RangeError(`System "${sys.id}" reads unknown field "${f.key}"`);
-      if (owned.has(f.key)) throw new RangeError(`Phase ${String(sys.phase)} has reader + writer conflict on "${f.key}" (system "${sys.id}")`);
-      read.add(f.key);
-    }
+function checkPhaseKeys(c: PhaseAccessCheck): void {
+  const owned = c.ownsByPhase.get(c.phase) ?? new Set<string>();
+  const read = c.readsByPhase.get(c.phase) ?? new Set<string>();
+  c.ownsByPhase.set(c.phase, owned);
+  c.readsByPhase.set(c.phase, read);
+  for (const k of c.ownKeys) {
+    if (!c.known.has(k)) throw new RangeError(`System "${c.sysId}" owns unknown ${c.label} "${k}"`);
+    if (owned.has(k)) throw new RangeError(`Phase ${String(c.phase)} has conflicting writers on ${c.label} "${k}" (system "${c.sysId}")`);
+    if (read.has(k)) throw new RangeError(`Phase ${String(c.phase)} has reader + writer conflict on ${c.label} "${k}" (system "${c.sysId}")`);
+    owned.add(k);
+  }
+  for (const k of c.readKeys) {
+    if (!c.known.has(k)) throw new RangeError(`System "${c.sysId}" reads unknown ${c.label} "${k}"`);
+    if (owned.has(k)) throw new RangeError(`Phase ${String(c.phase)} has reader + writer conflict on ${c.label} "${k}" (system "${c.sysId}")`);
+    read.add(k);
   }
 }
 
-export function validateSpawnValuesForStore(
+function validateSystemAccess(
+  systems: ReadonlyArray<SystemDef>,
+  knownFields: ReadonlySet<string>,
+  knownEvents: ReadonlySet<string>,
+): void {
+  const fieldOwns = new Map<number, Set<string>>();
+  const fieldReads = new Map<number, Set<string>>();
+  const eventOwns = new Map<number, Set<string>>();
+  const eventReads = new Map<number, Set<string>>();
+  for (const sys of systems) {
+    checkPhaseKeys({ label: "field", sysId: sys.id, phase: sys.phase, ownKeys: sys.owns.map((f) => f.key), readKeys: sys.reads.map((f) => f.key), known: knownFields, ownsByPhase: fieldOwns, readsByPhase: fieldReads });
+    checkPhaseKeys({ label: "event", sysId: sys.id, phase: sys.phase, ownKeys: sys.ownsEvents.map((e) => e.name), readKeys: sys.readsEvents.map((e) => e.name), known: knownEvents, ownsByPhase: eventOwns, readsByPhase: eventReads });
+  }
+}
+
+export function validateSpawnPartsForStore(
   compDefByName: ReadonlyMap<string, AnyComponentDef>,
   columnsByKey: ReadonlyMap<string, ColumnEntry>,
-  values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined,
+  parts: ReadonlyArray<PrefabPart> | undefined,
 ): void {
-  if (values === undefined) return;
-  for (const [compName, fieldMap] of Object.entries(values)) {
-    if (!compDefByName.has(compName)) {
-      throw new RangeError(`SpawnOptions.values references unknown component "${compName}"`);
+  if (parts === undefined) return;
+  for (const p of parts) {
+    const reg = compDefByName.get(p.component.name);
+    if (reg !== p.component) {
+      throw new RangeError(`SpawnOptions.parts references unregistered component "${p.component.name}"`);
     }
-    for (const [fieldName, val] of Object.entries(fieldMap)) {
-      const entry = columnsByKey.get(`${compName}.${fieldName}`);
-      if (entry === undefined) throw new RangeError(`SpawnOptions.values references unknown field "${compName}.${fieldName}"`);
+    if (p.values === undefined) continue;
+    for (const [fieldName, val] of Object.entries(p.values)) {
+      const entry = columnsByKey.get(`${p.component.name}.${fieldName}`);
+      if (entry === undefined) throw new RangeError(`SpawnOptions.parts references unknown field "${p.component.name}.${fieldName}"`);
       validateColumnValue(entry.backing.field.kind, val);
     }
   }
@@ -115,8 +153,9 @@ export function bindStaticTables(entries: ReadonlyArray<TableEntry>): object {
 export function registerSystems(
   rawSystems: ReadonlyArray<SystemDef>,
   knownFields: ReadonlySet<string>,
+  knownEvents: ReadonlySet<string>,
 ): { readonly systemsById: Map<string, SystemDef>; readonly systems: SystemDef[] } {
-  validateSystemAccess(rawSystems, knownFields);
+  validateSystemAccess(rawSystems, knownFields, knownEvents);
   const systemsById = new Map<string, SystemDef>();
   const systems: SystemDef[] = [];
   for (const sys of rawSystems) {
@@ -154,7 +193,6 @@ export interface WorldRefEnv {
   readonly prefabsById: ReadonlyMap<string, PrefabDef>;
 }
 
-/** A handle is caller data: only the registered column says what kind the field really is. */
 function requireRegisteredField(field: FieldHandle, env: WorldRefEnv): void {
   const registered = env.columnsByKey.get(field.key)?.backing.field;
   if (registered === undefined) throw new RangeError(`Reference to unknown field "${field.key}"`);
@@ -233,6 +271,38 @@ function validateOnePrefab(prefab: PrefabDef, env: WorldRefEnv): void {
   if (prefab.profile !== undefined) validateProfileRefs(prefab.profile, env);
 }
 
+function requireF64AxisField(field: FieldHandle, env: WorldRefEnv): void {
+  requireRegisteredField(field, env);
+  if (field.kind !== "f64") {
+    throw new RangeError(`Plugin axis input field "${field.key}" must have kind "f64", got "${field.kind}"`);
+  }
+}
+
+function validatePluginInputs(cfg: MergedPluginConfig, env: WorldRefEnv): void {
+  for (const h of cfg.holds) {
+    if (h.action.trim().length === 0) throw new RangeError("Plugin hold input requires non-empty action");
+    env.tagGraph.bitOf(h.tag);
+  }
+  for (const a of cfg.axes) {
+    if (a.axisId.trim().length === 0) throw new RangeError("Plugin axis input requires non-empty axisId");
+    requireF64AxisField(a.x, env);
+    if (a.y !== undefined) requireF64AxisField(a.y, env);
+    if (a.magnitude !== undefined) requireF64AxisField(a.magnitude, env);
+  }
+}
+
+function validateFsms(fsms: ReadonlyArray<StateMachineDef>, env: WorldRefEnv): void {
+  for (const fsm of fsms) {
+    for (const tr of fsm.transitions) {
+      validateTagQuery(tr.when, env.tagGraph);
+      for (const ef of tr.onEnter ?? []) {
+        validateEffectOp(ef, env.tagGraph);
+        validateEffectRefs(ef, env);
+      }
+    }
+  }
+}
+
 export function validateWorldDefinitions(
   cfg: MergedPluginConfig,
   prefabsById: Map<string, PrefabDef>,
@@ -248,6 +318,8 @@ export function validateWorldDefinitions(
   }
   for (const prefab of cfg.prefabs) validateOnePrefab(prefab, env);
   for (const action of cfg.actions) validateActionRefs(action, env);
+  validatePluginInputs(cfg, env);
+  validateFsms(cfg.fsms, env);
   for (const cue of cfg.cues) {
     if (cue.key.trim().length === 0 || cue.cueId.trim().length === 0) {
       throw new RangeError(`Invalid PluginCueRule key="${cue.key}" cueId="${cue.cueId}"`);

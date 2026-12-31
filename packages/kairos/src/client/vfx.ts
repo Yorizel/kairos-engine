@@ -154,7 +154,6 @@ export function volumeRadius(v: VolumeShape | undefined): number {
     case "sphere":
     case "cylinder":
     case "cone":
-    case "capsule":
       return v.radius;
   }
 }

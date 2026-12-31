@@ -17,7 +17,7 @@ import { compareIntentEnvelope, type IntentEnvelope } from "kairos/protocol/inte
 import { detAtan2, detCos, detHypot2, detSin } from "kairos/protocol/math";
 import { PHASE_ALL, phaseMask, phaseMaskIntersects } from "kairos/protocol/phase";
 import { hashSnapshotColumns, readonlyNumericView } from "kairos/protocol/snapshot";
-import { isValidVolume, volumeContainsPoint, type SpatialVolume } from "kairos/protocol/volume";
+import { isValidVolumeShape, shapeContainsPoint, type VolumeShape } from "kairos/protocol/volume";
 
 describe("kairos/protocol/ids", () => {
   test("creates and strictly validates branded IDs (EntityId & ControllerId >= 1, never 0)", () => {
@@ -86,41 +86,36 @@ describe("kairos/protocol/phase (pure u32)", () => {
   });
 });
 
-describe("kairos/protocol/volume (unified { shape, anchor, yaw })", () => {
-  test("contains points consistently across all 7 canonical shapes including non-orthogonal yaw", () => {
-    const worldOrigin = lit({ kind: "world", x: 0, y: 0, z: 0 });
+describe("kairos/protocol/volume (6 deterministic VolumeShape variants)", () => {
+  test("contains points consistently across all 6 canonical shapes including non-orthogonal yaw", () => {
     const zero = { x: 0, y: 0, z: 0 };
     const shapes: ReadonlyArray<{
-      readonly volume: SpatialVolume;
+      readonly shape: VolumeShape;
+      readonly yaw: number;
       readonly inside: readonly [number, number, number];
       readonly outside: readonly [number, number, number];
     }> = [
-      { volume: { shape: { shape: "sphere", radius: 5 }, anchor: worldOrigin, yaw: 0 }, inside: [3, 4, 0], outside: [4, 4, 0] },
-      { volume: { shape: { shape: "cylinder", radius: 3, halfHeight: 2 }, anchor: worldOrigin, yaw: 0 }, inside: [2, 1.5, 2], outside: [2, 2.5, 0] },
-      { volume: { shape: { shape: "annulus", innerRadius: 2, outerRadius: 5, halfHeight: 1 }, anchor: worldOrigin, yaw: 0 }, inside: [3, 0.5, 0], outside: [1, 0, 0] },
-      { volume: { shape: { shape: "obb", halfX: 1, halfY: 1, halfZ: 5 }, anchor: worldOrigin, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
-      { volume: { shape: { shape: "corridor", length: 10, halfWidth: 1, halfHeight: 2 }, anchor: worldOrigin, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
-      { volume: { shape: { shape: "cone", radius: 10, halfAngleRad: Math.PI / 6, halfHeight: 2 }, anchor: worldOrigin, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
-      { volume: { shape: { shape: "capsule", halfHeight: 3, radius: 1, pitch: 0 }, anchor: worldOrigin, yaw: 0 }, inside: [0, 3.5, 0], outside: [2, 0, 0] },
+      { shape: { shape: "sphere", radius: 5 }, yaw: 0, inside: [3, 4, 0], outside: [4, 4, 0] },
+      { shape: { shape: "cylinder", radius: 3, halfHeight: 2 }, yaw: 0, inside: [2, 1.5, 2], outside: [2, 2.5, 0] },
+      { shape: { shape: "annulus", innerRadius: 2, outerRadius: 5, halfHeight: 1 }, yaw: 0, inside: [3, 0.5, 0], outside: [1, 0, 0] },
+      { shape: { shape: "obb", halfX: 1, halfY: 1, halfZ: 5 }, yaw: Math.PI / 4, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { shape: { shape: "corridor", length: 10, halfWidth: 1, halfHeight: 2 }, yaw: Math.PI / 4, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { shape: { shape: "cone", radius: 10, halfAngleRad: Math.PI / 6, halfHeight: 2 }, yaw: Math.PI / 4, inside: [3, 0, 3], outside: [-3, 0, 3] },
     ];
 
     for (const entry of shapes) {
       const [ix, iy, iz] = entry.inside;
       const [ox, oy, oz] = entry.outside;
-      expect(isValidVolume(entry.volume)).toBe(true);
-      expect(volumeContainsPoint(entry.volume, zero, { x: ix, y: iy, z: iz })).toBe(true);
-      expect(volumeContainsPoint(entry.volume, zero, { x: ox, y: oy, z: oz })).toBe(false);
+      expect(isValidVolumeShape(entry.shape)).toBe(true);
+      expect(shapeContainsPoint(entry.shape, zero, entry.yaw, { x: ix, y: iy, z: iz })).toBe(true);
+      expect(shapeContainsPoint(entry.shape, zero, entry.yaw, { x: ox, y: oy, z: oz })).toBe(false);
     }
 
-    const fullCone: SpatialVolume = {
-      shape: { shape: "cone", radius: 5, halfAngleRad: Math.PI, halfHeight: 1 },
-      anchor: worldOrigin,
-      yaw: 0,
-    };
-    expect(volumeContainsPoint(fullCone, zero, { x: 0, y: 0, z: -4 })).toBe(true);
+    const fullCone: VolumeShape = { shape: "cone", radius: 5, halfAngleRad: Math.PI, halfHeight: 1 };
+    expect(shapeContainsPoint(fullCone, zero, 0, { x: 0, y: 0, z: -4 })).toBe(true);
 
-    const badSphere: SpatialVolume = { shape: { shape: "sphere", radius: -5 }, anchor: worldOrigin, yaw: 0 };
-    expect(volumeContainsPoint(badSphere, zero, { x: 3, y: 4, z: 0 })).toBe(false);
+    const badSphere: VolumeShape = { shape: "sphere", radius: -5 };
+    expect(shapeContainsPoint(badSphere, zero, 0, { x: 3, y: 4, z: 0 })).toBe(false);
   });
 });
 
@@ -131,7 +126,7 @@ describe("kairos/protocol/intent and cue", () => {
       controller: controllerId(1),
       seq: seqNo(0),
       bufferTicks: 6,
-      intent: { kind: "discrete", actionId: "dash", pressed: true, point: { x: 3, y: 0, z: 4 } },
+      intent: { kind: "discrete", actions: ["dash"], pressed: true, point: { x: 3, y: 0, z: 4 } },
     };
     const b: IntentEnvelope = {
       tick: simTick(1),
@@ -143,7 +138,7 @@ describe("kairos/protocol/intent and cue", () => {
       tick: simTick(1),
       controller: controllerId(2),
       seq: seqNo(1),
-      intent: { kind: "discrete", actionId: "act", pressed: true },
+      intent: { kind: "discrete", actions: ["act"], pressed: true },
     };
     expect([a, b, c].toSorted(compareIntentEnvelope)).toEqual([c, b, a]);
   });

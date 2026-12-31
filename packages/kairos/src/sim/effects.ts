@@ -123,8 +123,8 @@ export function validateEffectOp(effect: EffectOp, tagGraph?: TagGraph): EffectO
   switch (effect.op) {
     case "add":
     case "max":
-      if (effect.field.kind === "vec3" || effect.field.kind === "entity") {
-        throw new RangeError(`Numeric EffectOp "${effect.op}" cannot target "${effect.field.kind}" field "${effect.field.key}"`);
+      if (effect.field.kind === "entity") {
+        throw new RangeError(`Numeric EffectOp "${effect.op}" cannot target "entity" field "${effect.field.key}"`);
       }
       validateLinearValue(effect.value);
       return effect;

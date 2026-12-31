@@ -1,22 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { Effect } from "effect";
 import { cueBinding } from "kairos/protocol/cue";
-import { controllerId, entityId, lit, seqNo, simTick, socketId } from "kairos/protocol/ids";
+import { controllerId, entityId, lit, seqNo, simTick } from "kairos/protocol/ids";
 import { phaseMask } from "kairos/protocol/phase";
 import { compileProfile, defineAction, definePatch, makeActionRuntime } from "kairos/sim/actions";
 import { makeSimClock } from "kairos/sim/clock";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
+import { Event } from "kairos/sim/events";
+import { StateMachine } from "kairos/sim/fsm";
 import { makeIntentScheduler } from "kairos/sim/intents";
 import { Plugin, Table } from "kairos/sim/plugin";
 import { definePrefab, part } from "kairos/sim/prefab";
-import { Room, RoomStepError } from "kairos/sim/room";
 import { compileStatGraph, makeStatStore } from "kairos/sim/stats";
-import { System, type ValidateDisjoint } from "kairos/sim/system";
+import { System, type ValidateDisjoint, type ViewOf } from "kairos/sim/system";
 import { canAddTag, compileTagGraph, makeRefTagSet } from "kairos/sim/tags";
 import { makeWorld } from "kairos/sim/world";
 import { runSharedWorldHashes } from "./_determinism_fixture.ts";
 
-const Body = Component.define("body", { f: Col.f32, x: Col.f64, vel: Col.vec3, flags: Col.u8, delta: Col.i32 });
+const Body = Component.define("body", { f: Col.f64, x: Col.f64, flags: Col.u8, delta: Col.i32 });
 const Marker = Component.define("marker", { weight: Col.f64 });
 const Motion = Component.define("motion", { vx: Col.f64 });
 const Meter = Component.define("meter", { value: Col.f64, peak: Col.f64, owner: Col.entity });
@@ -94,13 +94,10 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested arena queries, i
     expect(xCol.length).toBe(3);
     expect(xCol.get(denseSlot(0))).toBe(40);
     expect(world.entityAt(denseSlot(0))).toBe(e4);
-    // v0.7.0: detaching Transform turns an entity into a pure data entity excluded from queryContacts!
+    // Detaching Transform turns an entity into a pure data entity excluded from queryEntityContacts!
     world.detach(e2, Transform);
     expect(world.has(e2, Transform)).toBe(false);
-    const hitsAtOrigin = world.queryContacts(
-      { shape: { shape: "sphere", radius: 1 }, anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 },
-      phaseMask(0),
-    );
+    const hitsAtOrigin = world.queryEntityContacts(e3, { shape: "sphere", radius: 1 }, phaseMask(0));
     const hitIds = Array.from({ length: hitsAtOrigin.count }, (_, i) => hitsAtOrigin.targetAt(i));
     expect(hitIds.includes(e2)).toBe(false);
     expect(() => { world.spatial.worldPosition(e2, new Float64Array(3)); }).toThrow(RangeError);
@@ -131,13 +128,14 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested arena queries, i
               owns: [],
               reads: [],
               run(v): void {
-                v.queryContacts({ shape: { shape: "sphere", radius: 5 }, anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 }, phaseMask(0));
+                v.queryEntityContacts(v.entityAt(denseSlot(0)), { shape: "sphere", radius: 5 }, phaseMask(0));
               },
             }),
           ],
         }),
       ],
     });
+    wSpatialGuard.spawn();
     expect(() => { wSpatialGuard.step(); }).toThrow(RangeError);
   });
 });
@@ -177,15 +175,11 @@ describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested cont
     world.addTag(t1, "solid");
     world.addTag(t2, "evading");
 
-    const mutableOffset = { x: 0, y: 0, z: 1 };
-    world.spatial.setSocket(src, socketId("tip"), mutableOffset);
-    mutableOffset.z = 999;
-    const pos = new Float64Array(3);
-    world.spatial.socketPosition(src, socketId("tip"), pos);
-    expect(pos[2]).toBeCloseTo(1, 6);
-
     const outerContacts = world.queryEntityContacts(src, { shape: "cone", radius: 5, halfAngleRad: Math.PI / 4, halfHeight: 1 }, p0, { excludeSource: src });
     expect(outerContacts.count).toBe(2);
+    expect(outerContacts.nearest()).toBe(1); // t2 at z=2 is nearer than t1 at z=3!
+    expect(outerContacts.distance(1)).toBeCloseTo(2, 6);
+    expect(outerContacts.distance(0)).toBeCloseTo(3, 6);
     const seenTargets: number[] = [];
     for (let i = 0; i < outerContacts.count; i += 1) {
       const target = outerContacts.targetAt(i);
@@ -235,7 +229,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
       controller: controllerId(1),
       seq: seqNo(0),
       bufferTicks: 4,
-      intent: { kind: "discrete", actionId: "sweep", pressed: true },
+      intent: { kind: "discrete", actions: ["sweep"], pressed: true },
     });
     world.step(); // tick 0: locked -> buffered
     expect(world.actions.isActive(actor)).toBe(false);
@@ -253,7 +247,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
       controller: controllerId(1),
       seq: seqNo(1),
       bufferTicks: 5,
-      intent: { kind: "discrete", actionId: "sweep", pressed: true },
+      intent: { kind: "discrete", actions: ["sweep"], pressed: true },
     });
     world.step(); // tick 3: buffered
     expect(world.intents.bufferedSize).toBe(1);
@@ -289,16 +283,17 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     });
     const actor = world.spawn();
 
-    // Upfront tag validation rejects unknown tags at compileProfile time!
+    // Upfront tag validation rejects unknown tags at compileProfile time (4-arg fixed signature: passives, tagGraph)!
     expect(() =>
       compileProfile(
         [base],
-        [definePatch({ id: "bad_tag", target: "strike", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["nonexistent"] }] })],
+        [definePatch({ id: "bad_tag", target: "strike", phase: 1, patch: (a) => ({ ...a, grantTags: [...a.grantTags, "nonexistent"] }) })],
+        undefined,
         world.tagGraph,
       ),
     ).toThrow(RangeError);
 
-    // Arbitrary integer phases sorted deterministically: 5 -> 15 -> 25
+    // Arbitrary integer phases sorted deterministically: 5 -> 25 + typed passives!
     const profA = compileProfile(
       [base],
       [
@@ -306,31 +301,31 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
           id: "p25",
           target: "strike",
           phase: 25,
-          ops: [
-            { path: "windows.arc.volume.radius", op: "mul", value: 2 },
-            { path: "windows.arc.limitPerTarget", op: "set", value: 3 },
-          ],
+          patch: (a) => ({
+            ...a,
+            windows: a.windows.map((win) =>
+              win.key === "arc" && win.volume?.shape === "cone"
+                ? { ...win, volume: { ...win.volume, radius: win.volume.radius * 2 }, limitPerTarget: 3 }
+                : win,
+            ),
+          }),
         }),
         definePatch({
           id: "p5",
           target: "strike",
           phase: 5,
-          ops: [
-            { path: "duration", op: "add", value: 4 },
-            { path: "params.scale", op: "set", value: 2.5 },
-            { path: "grantTags", op: "append", value: ["acting"] },
-          ],
-        }),
-        definePatch({
-          id: "p15_wild",
-          target: "*",
-          phase: 15,
-          ops: [
-            { path: "grantTags", op: "append", value: ["empowered"] },
-            { path: "statModifiers", op: "append", value: [{ source: "profA", stat: "rate", kind: "flat", value: 5 }] },
-          ],
+          patch: (a) => ({
+            ...a,
+            duration: a.duration + 4,
+            params: { ...a.params, scale: 2.5 },
+            grantTags: [...a.grantTags, "acting"],
+          }),
         }),
       ],
+      {
+        tags: ["empowered"],
+        modifiers: [{ source: "profA", stat: "rate", kind: "flat", value: 5 }],
+      },
       world.tagGraph,
     );
     const compiled = profA.action("strike");
@@ -338,7 +333,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     expect(compiled.params["scale"]).toBe(2.5);
     expect(compiled.windows[0]?.volume).toEqual({ shape: "cone", radius: 6, halfAngleRad: Math.PI / 4, halfHeight: 1.5 });
     expect(compiled.windows[0]?.limitPerTarget).toBe(3);
-    expect(profA.appliedPatchIds).toEqual(["p5", "p15_wild", "p25"]);
+    expect(profA.appliedPatchIds).toEqual(["p5", "p25"]);
 
     // setProfile automatically applies AND reverts passive modifiers & tags!
     world.setProfile(actor, profA);
@@ -350,8 +345,8 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     expect(world.stats.get(actor, "rate")).toBe(10);
 
     // Content hash distinguishes same patch ID with different values
-    const prof1 = compileProfile([base], [definePatch({ id: "same", target: "strike", phase: 1, ops: [{ path: "duration", op: "add", value: 1 }] })]);
-    const prof2 = compileProfile([base], [definePatch({ id: "same", target: "strike", phase: 1, ops: [{ path: "duration", op: "add", value: 20 }] })]);
+    const prof1 = compileProfile([base], [definePatch({ id: "same", target: "strike", phase: 1, patch: (a) => ({ ...a, duration: a.duration + 1 }) })]);
+    const prof2 = compileProfile([base], [definePatch({ id: "same", target: "strike", phase: 1, patch: (a) => ({ ...a, duration: a.duration + 20 }) })]);
     expect(prof1.contentHash).not.toBe(prof2.contentHash);
   });
 
@@ -536,14 +531,14 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     wSwapB.step();
     expect(wSwapA.snapshot().stateHash).not.toBe(wSwapB.snapshot().stateHash); // #4: in-flight window toTick differs!
     wSwapA.setProfile(sa, compileProfile([a100], []));
-    expect(wSwapA.emitWindowContacts(sa, 0, phaseMask(0))).toBe(1);
+    expect(wSwapA.emitWindowContacts(sa, 0, phaseMask(0)).count).toBe(1);
     expect(wSwapA.read(Bag.fields.count).get(denseSlot(1))).toBe(1); // #3: ran original add 1, NOT swapped add 100!
 
     // #5: bufferTicks undefined vs 0 hash differently!
     const wBufU = makeWorld({ defaultBufferTicks: 5 });
     const wBuf0 = makeWorld({ defaultBufferTicks: 5 });
-    wBufU.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "x", pressed: true } });
-    wBuf0.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), bufferTicks: 0, intent: { kind: "discrete", actionId: "x", pressed: true } });
+    wBufU.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["x"], pressed: true } });
+    wBuf0.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), bufferTicks: 0, intent: { kind: "discrete", actions: ["x"], pressed: true } });
     expect(wBufU.snapshot().stateHash).not.toBe(wBuf0.snapshot().stateHash);
 
     // #6 + #7 + #8: profile passive cancel rules fire, cancelling passive buff does NOT kill unrelated action, cancel bumps generation so old timer cannot kill new tag!
@@ -563,8 +558,8 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
       ],
     });
     const et = wTags.spawn();
-    const buffProf = compileProfile([actFree, actTagged], [definePatch({ id: "b", target: "*", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["buff"] }] })], wTags.tagGraph);
-    const haltProf = compileProfile([actFree, actTagged], [definePatch({ id: "h", target: "*", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["halted"] }] })], wTags.tagGraph);
+    const buffProf = compileProfile([actFree, actTagged], [], { tags: ["buff"] }, wTags.tagGraph);
+    const haltProf = compileProfile([actFree, actTagged], [], { tags: ["halted"] }, wTags.tagGraph);
     wTags.setProfile(et, buffProf);
     wTags.actions.start(et, "free", simTick(0));
     const firstDispel = wTags.addTag(et, "dispel");
@@ -608,14 +603,9 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     expect(wMod.stats.get(eu, "atk")).toBe(15); // #9: prefab "gear" (+5) preserved when action "gear" (+3) reverted!
 
     // Bad profile modifier throws upfront without leaking first modifier!
-    const badProf = compileProfile([actMod], [
-      definePatch({
-        id: "bp",
-        target: "*",
-        phase: 1,
-        ops: [{ path: "statModifiers", op: "append", value: [{ source: "ok", stat: "atk", kind: "flat", value: 9 }, { source: "bad", stat: "missing_stat", kind: "flat", value: 1 }] }],
-      }),
-    ]);
+    const badProf = compileProfile([actMod], [], {
+      modifiers: [{ source: "ok", stat: "atk", kind: "flat", value: 9 }, { source: "bad", stat: "missing_stat", kind: "flat", value: 1 }],
+    });
     expect(() => { wMod.setProfile(eu, badProf); }).toThrow(RangeError);
     expect(wMod.stats.get(eu, "atk")).toBe(15); // zero leak!
 
@@ -650,7 +640,10 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     wCue.write(Transform.fields.x).set(denseSlot(1), 3);
     wCue.actions.start(cs, "jab", simTick(0));
     wCue.step();
-    expect(wCue.emitWindowContacts(cs, 0, phaseMask(0))).toBe(1);
+    const emittedCueContacts = wCue.emitWindowContacts(cs, 0, phaseMask(0));
+    expect(emittedCueContacts.count).toBe(1);
+    expect(emittedCueContacts.targetAt(0)).toBe(ct);
+    expect(emittedCueContacts.distance(0)).toBeCloseTo(3, 6);
     expect(wCue.cues.count).toBe(1); // emitted ONCE (not twice!)
     expect(wCue.cues.read(0).payload.target).toBe(ct);
     expect(wCue.cues.read(0).payload.point.x).toBeCloseTo(3, 6); // target contact point, NOT source x=0!
@@ -663,16 +656,16 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     const b2 = wB.spawn();
     wB.possess(controllerId(1), b1);
     wB.addTag(b1, "lock", { ticks: 2 });
-    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
-    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(1), bufferTicks: 5, intent: { kind: "discrete", actionId: "unknown_id", pressed: true } });
+    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actions: ["a"], pressed: true } });
+    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(1), bufferTicks: 5, intent: { kind: "discrete", actions: ["unknown_id"], pressed: true } });
     wB.step(); // tick 0: a buffered, unknown_id ignored (does NOT evict a!)
     expect(wB.intents.bufferedSize).toBe(1);
-    wB.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(2), intent: { kind: "discrete", actionId: "b", pressed: true } });
+    wB.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(2), intent: { kind: "discrete", actions: ["b"], pressed: true } });
     wB.step(); // tick 1: b starts -> clears old buffered a!
     expect(wB.actions.activeAction(b1)).toBe("b");
     expect(wB.intents.bufferedSize).toBe(0);
     wB.addTag(b1, "lock", { ticks: 3 });
-    wB.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(3), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wB.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(3), bufferTicks: 5, intent: { kind: "discrete", actions: ["a"], pressed: true } });
     wB.step();
     expect(wB.intents.bufferedSize).toBe(1);
     wB.possess(controllerId(1), b2); // possession change clears old buffer!
@@ -687,8 +680,8 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     wTwo.possess(controllerId(2), p2);
     wTwo.addTag(p1, "lock", { ticks: 2 });
     wTwo.addTag(p2, "lock", { ticks: 2 });
-    wTwo.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
-    wTwo.intents.push({ tick: simTick(0), controller: controllerId(2), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wTwo.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actions: ["a"], pressed: true } });
+    wTwo.intents.push({ tick: simTick(0), controller: controllerId(2), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actions: ["a"], pressed: true } });
     wTwo.step(); // tick 0: both buffered
     wTwo.step(); // tick 1: both still buffered
     expect(wTwo.intents.bufferedSize).toBe(2);
@@ -796,7 +789,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     const q2 = wPoss.spawn();
     wPoss.intents.possession.possess(controllerId(1), q1);
     wPoss.addTag(q1, "lock", { ticks: 5 });
-    wPoss.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wPoss.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actions: ["a"], pressed: true } });
     wPoss.step();
     expect(wPoss.intents.bufferedSize).toBe(1);
     wPoss.intents.possession.possess(controllerId(1), q2);
@@ -841,8 +834,8 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
     const sched = makeIntentScheduler(16);
     const seen: number[] = [];
     for (const env of [
-      { tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: lit({ kind: "discrete", actionId: "a", pressed: true }) },
-      { tick: simTick(1), controller: controllerId(2), seq: seqNo(0), intent: lit({ kind: "discrete", actionId: "a", pressed: true }) },
+      { tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: lit({ kind: "discrete", actions: ["a"], pressed: true }) },
+      { tick: simTick(1), controller: controllerId(2), seq: seqNo(0), intent: lit({ kind: "discrete", actions: ["a"], pressed: true }) },
     ]) {
       sched.push(env);
     }
@@ -909,35 +902,18 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
       ],
     });
 
-    const snap = await Effect.runPromise(
-      Effect.gen(function* () {
-        const room = yield* Room;
-        const ent = room.world.spawn();
-        room.world.attach(ent, Motion);
-        room.world.possess(controllerId(1), ent);
-        room.world.intents.push({
-          tick: simTick(0),
-          controller: controllerId(1),
-          seq: seqNo(0),
-          intent: { kind: "analog", axisId: "move", x: 1, y: 0, magnitude: 1 },
-        });
-        yield* room.step;
-        return yield* room.snapshot;
-      }).pipe(Effect.provide(Room.layerOf({ fixedDt: 1 / 60, plugins: [motionPlugin] }))),
-    );
-    expect(snap.columns["transform.x"]?.get(0)).toBeCloseTo(1, 6);
-
-    const boomPlugin = Plugin.make({
-      id: "boom_p",
-      systems: [System.define({ id: "boom", phase: 1, owns: [], reads: [], run: () => { throw new Error("boom"); } })],
+    const wMotion = makeWorld({ fixedDt: 1 / 60, plugins: [motionPlugin] });
+    const ent = wMotion.spawn();
+    wMotion.attach(ent, Motion);
+    wMotion.possess(controllerId(1), ent);
+    wMotion.intents.push({
+      tick: simTick(0),
+      controller: controllerId(1),
+      seq: seqNo(0),
+      intent: { kind: "analog", axisId: "move", x: 1, y: 0, magnitude: 1 },
     });
-    const err = await Effect.runPromise(
-      Effect.gen(function* () {
-        const room = yield* Room;
-        return yield* room.step.pipe(Effect.flip);
-      }).pipe(Effect.provide(Room.layerOf({ plugins: [boomPlugin] }))),
-    );
-    expect(err).toBeInstanceOf(RoomStepError);
+    wMotion.step();
+    expect(wMotion.snapshot().columns["transform.x"]?.get(0)).toBeCloseTo(1, 6);
 
     // Run the EXACT SAME shared fixture in Bun (JSC) AND Node (V8) — assert EVERY TICK matches!
     const bunHashes = runSharedWorldHashes(600);
@@ -1001,15 +977,12 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
     const s = world.slotOf(spatialActor);
     if (s !== undefined) world.write(Resources.fields.herbs).set(s, 1);
 
-    const contactsAtZero = world.queryContacts(
-      { shape: { shape: "sphere", radius: 5 }, anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 },
-      phaseMask(0),
-    );
+    const contactsAtZero = world.queryEntityContacts(spatialActor, { shape: "sphere", radius: 5 }, phaseMask(0));
     expect(contactsAtZero.count).toBe(1);
     expect(contactsAtZero.targetAt(0)).toBe(spatialActor);
 
     world.possess(controllerId(1), spatialActor);
-    world.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "brew", pressed: true } });
+    world.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["brew"], pressed: true } });
     world.step();
     expect(world.actions.isActive(spatialActor)).toBe(false);
     expect(s !== undefined && world.read(Resources.fields.potions).get(s)).toBe(0);
@@ -1018,17 +991,17 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
     expect(() => world.table(MissingTable)).toThrow(RangeError);
 
     if (s !== undefined) world.write(Resources.fields.herbs).set(s, 3);
-    world.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actionId: "brew", pressed: true } });
+    world.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actions: ["brew"], pressed: true } });
     world.step();
     expect(world.actions.isActive(spatialActor)).toBe(true);
     expect(s !== undefined && world.read(Resources.fields.herbs).get(s)).toBe(1);
     expect(s !== undefined && world.read(Resources.fields.potions).get(s)).toBe(1);
 
-    const cheapBrew = compileProfile([brew], [definePatch({ id: "cheap", target: "brew", phase: 1, ops: [{ path: "gate.fields", op: "set", value: [{ field: Resources.fields.herbs, min: 1 }] }] })]);
+    const cheapBrew = compileProfile([brew], [definePatch({ id: "cheap", target: "brew", phase: 1, patch: (a) => ({ ...a, gate: { ...a.gate, fields: [{ field: Resources.fields.herbs, min: 1 }] } }) })]);
     expect(cheapBrew.action("brew").gate?.fields?.[0]?.min).toBe(1);
 
-    // MUST-FIX #2 & #3 + f32 gate: spawn effect from non-Transform source & emitWindowContacts after detach(Transform) do NOT brick World!
-    const FloatComp = Component.define("fc", { ratio: Col.f32 });
+    // Spawn effect from non-Transform source & emitWindowContacts after detach(Transform) do NOT brick World!
+    const FloatComp = Component.define("fc", { ratio: Col.f64 });
     const nonSpatialAct = defineAction({
       id: "data_spawn",
       duration: 4,
@@ -1044,11 +1017,270 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
     const nsSlot = wSafe.slotOf(ns);
     if (nsSlot !== undefined) wSafe.write(FloatComp.fields.ratio).set(nsSlot, 0.7);
     wSafe.possess(controllerId(1), ns);
-    wSafe.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "data_spawn", pressed: true } });
-    wSafe.step(); // f32 0.7 passes min/max 0.7, spawn effect from non-Transform entity succeeds without bricking World!
+    wSafe.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["data_spawn"], pressed: true } });
+    wSafe.step();
     expect(wSafe.actions.isActive(ns)).toBe(true);
     expect(wSafe.entityCount).toBe(2);
-    expect(wSafe.emitWindowContacts(ns, 0, phaseMask(0))).toBe(0); // returns 0 cleanly without throwing!
+    expect(wSafe.emitWindowContacts(ns, 0, phaseMask(0)).count).toBe(0); // returns empty ContactView cleanly!
     wSafe.step(); // World still healthy!
+  });
+
+  test("v0.9.0 primitives: whole-component owns/reads + ViewOf, Event.define 1-tick lifetime, inputs.holds/axes 0-tick latency, canStart/tryStart, idempotent tags, extraTargetTags, ref/single/get, StateMachine FSM", () => {
+    const Motor = Component.define("motor", { ix: Col.f64, iz: Col.f64, link: Col.entity });
+    const Config = Component.define("cfg_single", { mult: Col.f64 });
+    const HitEvent = Event.define("impact", { source: Col.entity, target: Col.entity, amount: Col.f64 });
+
+    const ai = StateMachine.define({
+      id: "guard",
+      states: ["idle", "alert", "engage"] as const,
+      phase: 30,
+      transitions: [
+        { from: "idle", to: "alert", minTicks: 2, when: { all: ["spotted"] }, onEnter: [{ op: "tag", target: "source", tag: "warned" }] },
+        { from: "alert", to: "engage", minTicks: 1, when: { all: ["spotted"] } },
+      ],
+    });
+
+    const emitSys = System.define({
+      id: "v9.emit",
+      phase: 10,
+      owns: [Transform, HitEvent],
+      reads: [Motor, Config],
+      run(w): void {
+        stepMoveHelper(w);
+      },
+    });
+    function stepMoveHelper(w: ViewOf<typeof emitSys>): void {
+      const cfgSlot = w.single(Config);
+      const mult = w.read(Config.fields.mult).get(cfgSlot);
+      const q = w.query({ all: [Transform, Motor] });
+      const tx = w.write(Transform.fields.x);
+      const ix = w.read(Motor.fields.ix);
+      for (let i = 0; i < q.count; i += 1) {
+        const s = q.slotAt(i);
+        const ent = q.entityAt(i);
+        const dx = ix.get(s) * mult;
+        tx.set(s, tx.get(s) + dx);
+        const linked = w.ref(Motor.fields.link, s);
+        if (dx !== 0) w.emit(HitEvent, { source: ent, target: linked, amount: dx });
+      }
+    }
+
+    const seenByEarly: number[] = [];
+    const seenByLate: number[] = [];
+    const earlyReader = System.define({
+      id: "v9.early",
+      phase: 5,
+      owns: [],
+      reads: [HitEvent],
+      run(w): void {
+        seenByEarly.push(w.events(HitEvent).count);
+      },
+    });
+    const lateReader = System.define({
+      id: "v9.late",
+      phase: 20,
+      owns: [],
+      reads: [HitEvent],
+      run(w): void {
+        const ev = w.events(HitEvent);
+        seenByLate.push(ev.count);
+      },
+    });
+
+    const holdDash = defineAction({
+      id: "hold_dash",
+      duration: 3,
+      gate: { all: ["charging"] },
+      windows: [{ key: "w", fromTick: 0, toTick: 2 }],
+    });
+
+    const p1 = Plugin.make({
+      id: "v9.p1",
+      tags: ["charging", "spotted", "warned", "shared_tag", "crit"],
+      components: [Motor, Config],
+      events: [HitEvent],
+      actions: [holdDash],
+      inputs: {
+        holds: [{ action: "charge", tag: "charging" }],
+        axes: [{ axisId: "move", x: Motor.fields.ix, y: Motor.fields.iz }],
+      },
+      systems: [earlyReader, emitSys, lateReader],
+    });
+    // Second plugin redeclaring "shared_tag" MUST be idempotent (no duplicate throw)!
+    const p2 = Plugin.make({
+      id: "v9.p2",
+      tags: ["shared_tag", "bonus_hit"],
+      tagEdges: [["crit", "bonus_hit"]],
+      fsms: [ai],
+      prefabs: [definePrefab({ id: "unit", components: [part(Motor, { ix: 0, iz: 0, link: 0 }), part(ai.component, { state: ai.state.idle, ticks: 0 })] })],
+    });
+
+    const w = makeWorld({ plugins: [p1, p2] });
+    const cfgEnt = w.spawn({ transform: false });
+    w.attach(cfgEnt, Config);
+    const cfgS = w.slotOf(cfgEnt);
+    if (cfgS !== undefined) w.write(Config.fields.mult).set(cfgS, 2);
+
+    const ally = w.spawn();
+    const u = w.spawnPrefab("unit", { x: 1, parts: [part(Motor, { link: ally })] });
+    expect(w.get(u, Transform.fields.x)).toBe(1);
+    expect(w.ref(Motor.fields.link, w.slotOf(u) ?? denseSlot(0))).toBe(ally);
+    w.despawn(ally);
+    expect(w.ref(Motor.fields.link, w.slotOf(u) ?? denseSlot(0))).toBe(0); // dead ref returns 0!
+
+    // Extra contact tags on applyEffects (including implied parent tags in tagGraph)!
+    w.applyEffects(u, u, [{ op: "add", target: "target", field: Motor.fields.iz, value: 9, when: { all: ["bonus_hit"] } }], ["crit"]);
+    expect(w.get(u, Motor.fields.iz)).toBe(9);
+    expect(w.tags.has(u, "crit")).toBe(false); // transient only — zero mutation!
+
+    // Hold + axis applied BEFORE action gates on the EXACT SAME TICK (0-tick latency)!
+    w.possess(controllerId(1), u);
+    expect(w.canStart(u, "hold_dash")).toBe(false);
+    w.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["charge"], pressed: true } });
+    w.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actions: ["hold_dash"], pressed: true } });
+    w.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(2), intent: { kind: "analog", axisId: "move", x: 3, y: 0, magnitude: 1 } });
+    w.step(); // tick 0: hold adds "charging" -> hold_dash starts same tick! axis sets ix=3 -> x += 6 -> 7, emits 1 HitEvent at phase 10!
+    expect(w.tags.has(u, "charging")).toBe(true);
+    expect(w.actions.activeAction(u)).toBe("hold_dash");
+    expect(w.get(u, Transform.fields.x)).toBeCloseTo(7, 6);
+    expect(seenByEarly).toEqual([0]); // phase 5 ran before phase 10 on tick 0
+    expect(seenByLate).toEqual([1]); // phase 20 saw tick 0's event
+
+    // Tick 1 with axis=0 -> earlyReader (phase 5) STILL sees tick 0's event (1 full tick!), then phase 10 clears it!
+    w.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(3), intent: { kind: "discrete", actions: ["charge"], pressed: false } });
+    w.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(4), intent: { kind: "analog", axisId: "move", x: 0, y: 0, magnitude: 0 } });
+    w.addTag(u, "spotted");
+    w.step(); // tick 1: hold released -> "charging" gone; earlyReader sees 1 event, phase 10 clears & emits 0, lateReader sees 0; FSM ticks=2 -> idle->alert!
+    expect(w.tags.has(u, "charging")).toBe(false);
+    expect(seenByEarly).toEqual([0, 1]);
+    expect(seenByLate).toEqual([1, 0]);
+    expect(w.get(u, ai.component.fields.state)).toBe(ai.state.alert);
+    expect(w.tags.has(u, "warned")).toBe(true);
+
+    // Tick 2: FSM alert -> engage (minTicks=1) + tryStart when gate met!
+    w.step();
+    expect(w.get(u, ai.component.fields.state)).toBe(ai.state.engage);
+    expect(w.tryStart(u, "hold_dash")).toBe(false); // charging released
+    w.addTag(u, "charging");
+    expect(w.tryStart(u, "hold_dash")).toBe(true);
+  });
+
+  test("v0.9.0 adversarial regressions (#1..#7): multi-hold same action, possession swap/release clears holds+axes, hold StateHash soundness, f64-only axes, FSM wildcard no self-reentry, 4-arg compileProfile, upfront extraTargetTags", () => {
+    const AxisInt = Component.define("ax_int", { x: Col.i32 });
+    const AxisF64 = Component.define("ax_f64", { x: Col.f64, hp: Col.f64 });
+
+    // #4: non-f64 axis field rejected upfront in makeWorld!
+    expect(() =>
+      makeWorld({
+        plugins: [Plugin.make({ id: "bad_ax", components: [AxisInt], inputs: { axes: [{ axisId: "move", x: AxisInt.fields.x }] } })],
+      }),
+    ).toThrow(RangeError);
+
+    // #6: FSM wildcard `from: "*"` does NOT re-enter its own target every tick!
+    const fleeFsm = StateMachine.define({
+      id: "flee_test",
+      states: lit(["calm", "flee", "rest"]),
+      phase: 10,
+      transitions: [
+        { from: "*", to: "flee", when: { all: ["scared"] }, onEnter: [{ op: "add", target: "source", field: AxisF64.fields.hp, value: 1 }] },
+        { from: "flee", to: "rest", minTicks: 2, when: { all: ["scared"] } },
+      ],
+    });
+    expect(() =>
+      StateMachine.define({ id: "bad_p", states: lit(["a"]), phase: 1.5, transitions: [] }),
+    ).toThrow(RangeError);
+    expect(() =>
+      StateMachine.define({ id: "bad_m", states: lit(["a"]), phase: 1, transitions: [{ from: "a", to: "a", minTicks: 70000 }] }),
+    ).toThrow(RangeError);
+
+    const makeHoldWorld = () =>
+      makeWorld({
+        plugins: [
+          Plugin.make({
+            id: "r1",
+            tags: ["charging", "aiming", "dispel", "scared"],
+            interactionRules: [{ when: "dispel", target: "charging", kind: "cancels" }],
+            components: [AxisF64],
+            fsms: [fleeFsm],
+            inputs: {
+              holds: [{ action: "rmb", tag: "charging" }, { action: "rmb", tag: "aiming" }],
+              axes: [{ axisId: "move", x: AxisF64.fields.x }],
+            },
+          }),
+        ],
+      });
+
+    // #1: two holds on the same action BOTH apply and BOTH release!
+    const w1 = makeHoldWorld();
+    const e1 = w1.spawn();
+    const e2 = w1.spawn();
+    w1.attach(e1, AxisF64);
+    w1.attach(e2, AxisF64);
+    w1.attach(e1, fleeFsm.component);
+    w1.possess(controllerId(1), e1);
+    w1.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["rmb"], pressed: true } });
+    w1.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(1), intent: { kind: "analog", axisId: "move", x: 1, y: 0, magnitude: 1 } });
+    w1.addTag(e1, "scared");
+    w1.step();
+    expect([w1.tags.has(e1, "charging"), w1.tags.has(e1, "aiming")]).toEqual([true, true]);
+    expect(w1.get(e1, AxisF64.fields.x)).toBe(1);
+    expect(w1.get(e1, fleeFsm.component.fields.state)).toBe(fleeFsm.state.flee);
+    expect(w1.get(e1, AxisF64.fields.hp)).toBe(1);
+
+    // #6 continued: ticking in flee stays in flee without re-entering onEnter, then advances flee -> rest at minTicks=2!
+    w1.step(); // ticks=1 in flee, hp still 1!
+    expect(w1.get(e1, AxisF64.fields.hp)).toBe(1);
+    w1.step(); // ticks=2 in flee -> transitions to rest, hp still 1!
+    expect(w1.get(e1, fleeFsm.component.fields.state)).toBe(fleeFsm.state.rest);
+    expect(w1.get(e1, AxisF64.fields.hp)).toBe(1);
+
+    // #2 & #5: controller 2 stealing e1 from controller 1 releases controller 1's holds AND zeros e1's axis fields!
+    w1.possess(controllerId(2), e1);
+    expect([w1.tags.has(e1, "charging"), w1.tags.has(e1, "aiming")]).toEqual([false, false]);
+    expect(w1.get(e1, AxisF64.fields.x)).toBe(0);
+    // And possessing a dead entity throws BEFORE dropping controller 2's holds!
+    w1.intents.push({ tick: simTick(3), controller: controllerId(2), seq: seqNo(2), intent: { kind: "discrete", actions: ["rmb"], pressed: true } });
+    w1.step();
+    expect(w1.tags.has(e1, "charging")).toBe(true);
+    expect(() => { w1.possess(controllerId(2), entityId(999)); }).toThrow(RangeError);
+    expect(w1.tags.has(e1, "charging")).toBe(true);
+    // Public possession.release also drops holds!
+    w1.intents.possession.release(controllerId(2));
+    expect(w1.tags.has(e1, "charging")).toBe(false);
+
+    // #3: Hold StateHash soundness — cancelled hold lets next press re-acquire, and old tag generation doesn't alter hash!
+    const wA = makeHoldWorld();
+    const wB = makeHoldWorld();
+    const a1 = wA.spawn();
+    const b1 = wB.spawn();
+    wA.possess(controllerId(1), a1);
+    wB.possess(controllerId(1), b1);
+    // Bump generation on b1 via add+revoke before pressing hold
+    const tmpLease = wB.addTag(b1, "charging");
+    tmpLease?.revoke();
+    wA.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["rmb"], pressed: true } });
+    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actions: ["rmb"], pressed: true } });
+    wA.step();
+    wB.step();
+    expect(wA.snapshot().stateHash).toBe(wB.snapshot().stateHash); // same observable hold state -> identical StateHash!
+
+    // Cancel charging on wA -> re-pressing rmb MUST re-acquire charging!
+    const disp = wA.addTag(a1, "dispel");
+    disp?.revoke();
+    expect(wA.tags.has(a1, "charging")).toBe(false);
+    wA.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actions: ["rmb"], pressed: true } });
+    wA.step();
+    expect(wA.tags.has(a1, "charging")).toBe(true);
+
+    // #7: compileProfile(actions, patches, undefined, tagGraph) validates tags against tagGraph!
+    const baseAct = defineAction({ id: "t", duration: 2, grantTags: ["ghost_tag"], windows: [] });
+    expect(() => compileProfile([baseAct], [], undefined, wA.tagGraph)).toThrow(RangeError);
+
+    // Upfront extraTargetTags validation rejects unknown tag BEFORE applying earlier effects!
+    const hpBefore = w1.get(e1, AxisF64.fields.hp);
+    expect(() => {
+      w1.applyEffects(e1, e1, [{ op: "add", target: "target", field: AxisF64.fields.hp, value: 99 }], ["no_such_tag"]);
+    }).toThrow(RangeError);
+    expect(w1.get(e1, AxisF64.fields.hp)).toBe(hpBefore);
   });
 });

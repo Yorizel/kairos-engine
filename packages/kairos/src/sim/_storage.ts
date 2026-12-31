@@ -21,10 +21,7 @@ export interface CountSource {
 
 export function allocateTypedArray(kind: ColumnKind, length: number): NumericTypedArray {
   switch (kind) {
-    case "f32":
-      return new Float32Array(length);
     case "f64":
-    case "vec3":
       return new Float64Array(length);
     case "i32":
       return new Int32Array(length);
@@ -61,17 +58,15 @@ export function growNumericArray(source: NumericTypedArray, nextLength: number):
     throw new RangeError(`Cannot shrink typed array from ${String(source.length)} to ${String(nextLength)}`);
   }
   const out =
-    source instanceof Float32Array
-      ? new Float32Array(nextLength)
-      : source instanceof Float64Array
-        ? new Float64Array(nextLength)
-        : source instanceof Int32Array
-          ? new Int32Array(nextLength)
-          : source instanceof Uint32Array
-            ? new Uint32Array(nextLength)
-            : source instanceof Uint16Array
-              ? new Uint16Array(nextLength)
-              : new Uint8Array(nextLength);
+    source instanceof Float64Array
+      ? new Float64Array(nextLength)
+      : source instanceof Int32Array
+        ? new Int32Array(nextLength)
+        : source instanceof Uint32Array
+          ? new Uint32Array(nextLength)
+          : source instanceof Uint16Array
+            ? new Uint16Array(nextLength)
+            : new Uint8Array(nextLength);
   out.set(source);
   return out;
 }
@@ -88,19 +83,11 @@ function checkEntityValue(n: number, raw: number): number {
   return n === 0 ? 0 : entityId(n);
 }
 
-function checkF32Value(n: number, raw: number): number {
-  if (!Number.isFinite(Math.fround(n))) throw new RangeError(`f32 column value overflow: ${String(raw)}`);
-  return n;
-}
-
 export function validateColumnValue(kind: ColumnKind, value: number): number {
   const n = value === 0 ? 0 : value;
   if (!Number.isFinite(n)) throw new RangeError(`Non-finite column write: ${String(value)}`);
   switch (kind) {
-    case "f32":
-      return checkF32Value(n, value);
     case "f64":
-    case "vec3":
       return n;
     case "i32":
       return checkIntRange(n, -0x8000_0000, 0x7fff_ffff, "i32");
@@ -118,7 +105,6 @@ export function validateColumnValue(kind: ColumnKind, value: number): number {
 export class LiveReadColumn implements ReadonlyNumericColumn {
   readonly kind: ColumnKind;
   readonly key: string;
-  readonly stride: number;
   protected readonly backing: LiveColumnBacking;
   protected readonly source: CountSource;
 
@@ -127,59 +113,43 @@ export class LiveReadColumn implements ReadonlyNumericColumn {
     this.source = source;
     this.kind = backing.field.kind;
     this.key = backing.field.key;
-    this.stride = backing.field.stride;
   }
 
   get length(): number {
     return this.source.count;
   }
 
-  get(slot: DenseSlot, lane = 0): number {
+  get(slot: DenseSlot): number {
     const count = this.source.count;
     if ((slot >>> 0) !== slot || slot >= count) {
       throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
     }
-    const stride = this.stride;
-    if ((lane >>> 0) !== lane || lane >= stride) {
-      throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
-    }
-    return this.backing.data[slot * stride + lane] ?? 0;
+    return this.backing.data[slot] ?? 0;
   }
 }
 
 export class LiveWriteColumn extends LiveReadColumn implements WriteNumericColumn {
-  set(slot: DenseSlot, value: number, lane = 0): void {
+  set(slot: DenseSlot, value: number): void {
     const count = this.source.count;
     if ((slot >>> 0) !== slot || slot >= count) {
       throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
     }
-    const stride = this.stride;
-    if ((lane >>> 0) !== lane || lane >= stride) {
-      throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
-    }
     const kind = this.kind;
-    this.backing.data[slot * stride + lane] =
-      (kind === "f64" || kind === "vec3") && Number.isFinite(value)
+    this.backing.data[slot] =
+      kind === "f64" && Number.isFinite(value)
         ? (value === 0 ? 0 : value)
         : validateColumnValue(kind, value);
   }
 }
 
-export function copySlot(data: NumericTypedArray, stride: number, fromSlot: DenseSlot, toSlot: DenseSlot): void {
-  const src = fromSlot * stride;
-  const dst = toSlot * stride;
-  for (let lane = 0; lane < stride; lane += 1) data[dst + lane] = data[src + lane] ?? 0;
+export function copySlot(data: NumericTypedArray, fromSlot: DenseSlot, toSlot: DenseSlot): void {
+  data[toSlot] = data[fromSlot] ?? 0;
 }
-
-const F32_MAX = 3.4028234663852886e38;
 
 export function saturateColumnValue(kind: ColumnKind, raw: number): number {
   const n = Object.is(raw, -0) ? 0 : raw;
   switch (kind) {
-    case "f32":
-      return Math.max(-F32_MAX, Math.min(F32_MAX, n));
     case "f64":
-    case "vec3":
       return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, n));
     case "u8":
       return Math.max(0, Math.min(0xff, Math.round(n)));
@@ -193,7 +163,6 @@ export function saturateColumnValue(kind: ColumnKind, raw: number): number {
   }
 }
 
-export function clearSlot(data: NumericTypedArray, stride: number, slot: DenseSlot): void {
-  const base = slot * stride;
-  for (let lane = 0; lane < stride; lane += 1) data[base + lane] = 0;
+export function clearSlot(data: NumericTypedArray, slot: DenseSlot): void {
+  data[slot] = 0;
 }

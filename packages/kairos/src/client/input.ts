@@ -12,8 +12,7 @@ export type AxisSpace = "basis" | "raw";
 
 export interface DiscreteBinding {
   readonly code: string;
-  readonly actionId: string;
-  readonly actionIds?: ReadonlyArray<string>;
+  readonly actions: ReadonlyArray<string>;
   readonly bufferTicks?: number;
 }
 
@@ -74,7 +73,7 @@ export interface InputRouter {
   setKey(code: string, pressed: boolean, tick: SimTick): void;
   isHeld(code: string): boolean;
   push(intent: Intent, tick: SimTick, bufferTicks?: number): void;
-  trigger(actionId: string, tick: SimTick, bufferTicks?: number): void;
+  trigger(actions: string | ReadonlyArray<string>, tick: SimTick, bufferTicks?: number): void;
   setBindings(bindings: InputBindings): void;
   setPointerNdc(ndcX: number, ndcY: number): void;
   setWorldPoint(point: Vec3 | undefined): void;
@@ -354,12 +353,10 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
 
   function enqueueDiscrete(binding: DiscreteBinding, pressed: boolean, tick: SimTick): void {
     const pt = copyPoint();
-    const ids = binding.actionIds;
     enqueue(
       {
         kind: "discrete",
-        actionId: binding.actionId,
-        ...(ids === undefined ? {} : { actionIds: ids }),
+        actions: binding.actions,
         pressed,
         ...(pt === undefined ? {} : { point: pt }),
       },
@@ -379,10 +376,11 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     },
     isHeld: (code) => held.has(code),
     push(intent, tick, bufferTicks): void { enqueue(intent, tick, bufferTicks); },
-    trigger(actionId, tick, bufferTicks): void {
+    trigger(actions, tick, bufferTicks): void {
+      const list = typeof actions === "string" ? [actions] : actions;
       const pt = copyPoint();
       enqueue(
-        pt === undefined ? { kind: "discrete", actionId, pressed: true } : { kind: "discrete", actionId, pressed: true, point: pt },
+        pt === undefined ? { kind: "discrete", actions: list, pressed: true } : { kind: "discrete", actions: list, pressed: true, point: pt },
         tick,
         bufferTicks,
       );

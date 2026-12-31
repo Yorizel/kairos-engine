@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { controllerId, entityId, type EntityId, lit, seqNo, simTick, stateHash } from "kairos/protocol/ids";
 import { PHASE_ALL, phaseMask } from "kairos/protocol/phase";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53, hashSnapshotColumns } from "kairos/protocol/snapshot";
-import { volumeContainsPoint, type SpatialVolume, type VolumeShape } from "kairos/protocol/volume";
+import { shapeContainsPoint, type VolumeShape } from "kairos/protocol/volume";
 import { defineAction, makeActionRuntime } from "kairos/sim/actions";
 import { makeSimClock } from "kairos/sim/clock";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
@@ -21,26 +21,34 @@ describe("spatial.ts P0-1: nested contact queries inside filter.include", () => 
     const nestedViews: ContactView[] = [];
     const nestedSnapshotTargets: EntityId[][] = [];
 
+    const origins: { outer?: EntityId; inner?: EntityId } = {};
+
     const probe = System.define({
       id: "nested_probe",
       phase: 1,
       owns: [],
-      reads: [Transform.fields.x, Transform.fields.y, Transform.fields.z, Transform.fields.yaw],
+      reads: [Transform],
       run(w): void {
         outerTargets.length = 0;
         outerNormalsX.length = 0;
         nestedViews.length = 0;
         nestedSnapshotTargets.length = 0;
+        if (origins.outer === undefined || origins.inner === undefined) return;
+        const innerOrig = origins.inner;
 
-        const outer = w.queryContacts(
-          { shape: { shape: "sphere", radius: 10 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 },
+        const outer = w.queryEntityContacts(
+          origins.outer,
+          { shape: "sphere", radius: 10 },
           PHASE_ALL,
           {
+            excludeSource: origins.outer,
             include(target): boolean {
               // Nested query at a DIFFERENT origin (+100, 0, 0) large enough to force ContactArena regrowth (> 128)
-              const inner = w.queryContacts(
-                { shape: { shape: "sphere", radius: 50 }, anchor: { kind: "world", x: 100, y: 0, z: 0 }, yaw: 0 },
+              const inner = w.queryEntityContacts(
+                innerOrig,
+                { shape: "sphere", radius: 50 },
                 PHASE_ALL,
+                { excludeSource: innerOrig },
               );
               nestedViews.push(inner);
               const snap: EntityId[] = [];
@@ -75,6 +83,10 @@ describe("spatial.ts P0-1: nested contact queries inside filter.include", () => 
     });
 
     const w = makeWorld({ capacity: 200, plugins: [Plugin.make({ id: "p", systems: [probe] })] });
+    origins.outer = w.spawn();
+    origins.inner = w.spawn();
+    const sInnerOrig = w.slotOf(origins.inner);
+    if (sInnerOrig !== undefined) w.write(Transform.fields.x).set(sInnerOrig, 100);
     // 4 outer targets near x=-5 (normalX from outer origin 0 MUST be -1, NOT overwritten by inner origin 100)
     const outerIds: EntityId[] = [];
     for (let i = 0; i < 4; i += 1) {
@@ -104,25 +116,33 @@ describe("spatial.ts P0-1: nested contact queries inside filter.include", () => 
 
   test("preserves outer & nested contact views outside step() without touching shared arena", () => {
     const w = makeWorld({ capacity: 16 });
+    const orig0 = w.spawn();
+    const orig48 = w.spawn();
     const e1 = w.spawn();
     const e2 = w.spawn();
     const e3 = w.spawn();
+    const s48 = w.slotOf(orig48);
     const s1 = w.slotOf(e1);
     const s2 = w.slotOf(e2);
     const s3 = w.slotOf(e3);
+    if (s48 !== undefined) w.write(Transform.fields.x).set(s48, 48);
     if (s1 !== undefined) w.write(Transform.fields.x).set(s1, -4);
     if (s2 !== undefined) w.write(Transform.fields.x).set(s2, -6);
     if (s3 !== undefined) w.write(Transform.fields.x).set(s3, 50);
 
     const nested: { value: ContactView | undefined } = { value: undefined };
-    const outer = w.queryContacts(
-      { shape: { shape: "sphere", radius: 10 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 },
+    const outer = w.queryEntityContacts(
+      orig0,
+      { shape: "sphere", radius: 10 },
       PHASE_ALL,
       {
+        excludeSource: orig0,
         include(target): boolean {
-          nested.value = w.queryContacts(
-            { shape: { shape: "sphere", radius: 5 }, anchor: { kind: "world", x: 48, y: 0, z: 0 }, yaw: 0 },
+          nested.value = w.queryEntityContacts(
+            orig48,
+            { shape: "sphere", radius: 5 },
             PHASE_ALL,
+            { excludeSource: orig48 },
           );
           return target === e2;
         },
@@ -152,10 +172,8 @@ function randomShape(nextFloat: () => number, kindIdx: number): VolumeShape {
       return { shape: "obb", halfX: nextFloat() * 10, halfY: nextFloat() * 6, halfZ: nextFloat() * 10 };
     case 4:
       return { shape: "corridor", length: nextFloat() * 15, halfWidth: nextFloat() * 6, halfHeight: nextFloat() * 6 };
-    case 5:
-      return { shape: "cone", radius: nextFloat() * 12, halfAngleRad: nextFloat() * Math.PI, halfHeight: nextFloat() * 6 };
     default:
-      return { shape: "capsule", halfHeight: nextFloat() * 8, radius: nextFloat() * 6, pitch: (nextFloat() - 0.5) * Math.PI * 2 };
+      return { shape: "cone", radius: nextFloat() * 12, halfAngleRad: nextFloat() * Math.PI, halfHeight: nextFloat() * 6 };
   }
 }
 
@@ -220,37 +238,46 @@ describe("spatial.ts P0-2: conservative AABB reject property test vs brute-force
       }
     }
 
-    // Test 140 random volumes across all 7 shapes (20 per shape) + exact boundary checks
-    const testVolumes: SpatialVolume[] = [
-      { shape: { shape: "sphere", radius: 5 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 },
-      { shape: { shape: "sphere", radius: 0 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 },
-      { shape: { shape: "obb", halfX: 5, halfY: 5, halfZ: 5 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: Math.PI / 4 },
-      { shape: { shape: "corridor", length: 5, halfWidth: 5, halfHeight: 5 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: Math.PI / 4 },
-      { shape: { shape: "cylinder", radius: 5, halfHeight: 5 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 },
-      { shape: { shape: "annulus", innerRadius: 5, outerRadius: 5, halfHeight: 5 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 0 },
-      { shape: { shape: "cone", radius: 5, halfAngleRad: Math.PI / 4, halfHeight: 5 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: Math.PI / 4 },
-      { shape: { shape: "capsule", halfHeight: 3, radius: 2, pitch: Math.PI / 3 }, anchor: { kind: "world", x: 0, y: 0, z: 0 }, yaw: 1.1 },
+    const probe = w.spawn();
+    const probeSlot = w.slotOf(probe);
+    const yawCol = w.write(Transform.fields.yaw);
+
+    // Test 120 random volumes across all 6 shapes (20 per shape) + exact boundary checks
+    const testVolumes: Array<{ readonly shape: VolumeShape; readonly ox: number; readonly oy: number; readonly oz: number; readonly yaw: number }> = [
+      { shape: { shape: "sphere", radius: 5 }, ox: 0, oy: 0, oz: 0, yaw: 0 },
+      { shape: { shape: "sphere", radius: 0 }, ox: 0, oy: 0, oz: 0, yaw: 0 },
+      { shape: { shape: "obb", halfX: 5, halfY: 5, halfZ: 5 }, ox: 0, oy: 0, oz: 0, yaw: Math.PI / 4 },
+      { shape: { shape: "corridor", length: 5, halfWidth: 5, halfHeight: 5 }, ox: 0, oy: 0, oz: 0, yaw: Math.PI / 4 },
+      { shape: { shape: "cylinder", radius: 5, halfHeight: 5 }, ox: 0, oy: 0, oz: 0, yaw: 0 },
+      { shape: { shape: "annulus", innerRadius: 5, outerRadius: 5, halfHeight: 5 }, ox: 0, oy: 0, oz: 0, yaw: 0 },
+      { shape: { shape: "cone", radius: 5, halfAngleRad: Math.PI / 4, halfHeight: 5 }, ox: 0, oy: 0, oz: 0, yaw: Math.PI / 4 },
     ];
-    for (let trial = 0; trial < 140; trial += 1) {
-      const shape = randomShape(() => rng.nextFloat(), trial % 7);
+    for (let trial = 0; trial < 120; trial += 1) {
+      const shape = randomShape(() => rng.nextFloat(), trial % 6);
       const ox = (rng.nextFloat() - 0.5) * 16;
       const oy = (rng.nextFloat() - 0.5) * 8;
       const oz = (rng.nextFloat() - 0.5) * 16;
       const yaw = (rng.nextFloat() - 0.5) * Math.PI * 4;
-      testVolumes.push({ shape, anchor: { kind: "world", x: ox, y: oy, z: oz }, yaw });
+      testVolumes.push({ shape, ox, oy, oz, yaw });
     }
 
     for (const vol of testVolumes) {
-      const origin = vol.anchor.kind === "world" ? { x: vol.anchor.x, y: vol.anchor.y, z: vol.anchor.z } : { x: 0, y: 0, z: 0 };
+      if (probeSlot !== undefined) {
+        xCol.set(probeSlot, vol.ox);
+        yCol.set(probeSlot, vol.oy);
+        zCol.set(probeSlot, vol.oz);
+        yawCol.set(probeSlot, vol.yaw);
+      }
+      const origin = { x: vol.ox, y: vol.oy, z: vol.oz };
       const expected: EntityId[] = [];
       for (let i = 0; i < ids.length; i += 1) {
         const pt = pts[i];
         const id = ids[i];
-        if (pt !== undefined && id !== undefined && volumeContainsPoint(vol, origin, pt)) {
+        if (pt !== undefined && id !== undefined && shapeContainsPoint(vol.shape, origin, vol.yaw, pt)) {
           expected.push(id);
         }
       }
-      const view = w.queryContacts(vol, PHASE_ALL);
+      const view = w.queryEntityContacts(probe, vol.shape, PHASE_ALL, { excludeSource: probe });
       const actual: EntityId[] = [];
       for (let k = 0; k < view.count; k += 1) actual.push(view.targetAt(k));
       expect(actual).toEqual(expected);
@@ -348,14 +375,12 @@ describe("TargetLimitPool per-entity index & canonical hash", () => {
 describe("Column views (shared read/write implementation & validation)", () => {
   test("shares get implementation, exposes no set on read view, and preserves validation errors", () => {
     const Sample = Component.define("sample", {
-      f32: Col.f32,
       f64: Col.f64,
       i32: Col.i32,
       u32: Col.u32,
       u16: Col.u16,
       u8: Col.u8,
       ent: Col.entity,
-      v3: Col.vec3,
     });
     const w = makeWorld({ plugins: [Plugin.make({ id: "col_test", components: [Sample] })] });
     const e = w.spawn();
@@ -375,19 +400,10 @@ describe("Column views (shared read/write implementation & validation)", () => {
     wF64.set(s, 42.5);
     expect(rF64.get(s)).toBe(42.5);
 
-    const wV3 = w.write(Sample.fields.v3);
-    wV3.set(s, 1, 0);
-    wV3.set(s, 2, 1);
-    wV3.set(s, 3, 2);
-    expect(w.read(Sample.fields.v3).get(s, 2)).toBe(3);
-
     expect(() => rF64.get(denseSlot(1))).toThrow(RangeError);
     expect(() => wF64.set(denseSlot(1), 1)).toThrow(RangeError);
-    expect(() => wV3.get(s, 3)).toThrow(RangeError);
-    expect(() => wV3.set(s, 1, -1)).toThrow(RangeError);
     expect(() => wF64.set(s, Number.NaN)).toThrow(RangeError);
     expect(() => wF64.set(s, Number.POSITIVE_INFINITY)).toThrow(RangeError);
-    expect(() => w.write(Sample.fields.f32).set(s, 1e39)).toThrow(RangeError);
     expect(() => w.write(Sample.fields.u8).set(s, 256)).toThrow(RangeError);
     expect(() => w.write(Sample.fields.u16).set(s, -1)).toThrow(RangeError);
     expect(() => w.write(Sample.fields.i32).set(s, 0x8000_0000)).toThrow(RangeError);
@@ -442,7 +458,7 @@ describe("ActionRuntime P1 #2, #12 & contract 6, 7: expire, start after advance 
       tick: simTick(1),
       controller: controllerId(1),
       seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "pulse", pressed: true },
+      intent: { kind: "discrete", actions: ["pulse"], pressed: true },
     });
 
     const wSys = makeWorld({ plugins: [Plugin.make({ id: "ps", actions: [pulse], systems: [startAndRecord] })] });
@@ -618,7 +634,6 @@ describe("P1 #15: lazy memoized snapshot.stateHash & exact direct typed-array ha
     const f64Vals = new Float64Array([1.25, -3.5, 1e100]);
     const u32 = new Uint32Array([0, 7, 0xffff_ffff]);
     const i32 = new Int32Array([-123456, 0, 99999]);
-    const f32 = new Float32Array([0, 1.5, -0.25]);
     const u16 = new Uint16Array([0, 512, 65535]);
     const u8 = new Uint8Array([0, 42, 255]);
 
@@ -627,7 +642,6 @@ describe("P1 #15: lazy memoized snapshot.stateHash & exact direct typed-array ha
       { name: "b_f64_vals", data: f64Vals, length: 3 },
       { name: "c_u32", data: u32, length: 3 },
       { name: "d_i32", data: i32, length: 3 },
-      { name: "e_f32", data: f32, length: 3 },
       { name: "f_u16", data: u16, length: 3 },
       { name: "g_u8", data: u8, length: 3 },
     ];
@@ -658,7 +672,6 @@ describe("P1 #15: lazy memoized snapshot.stateHash & exact direct typed-array ha
       '  { name: "b_f64_vals", data: new Float64Array([1.25, -3.5, 1e100]), length: 3 },',
       '  { name: "c_u32", data: new Uint32Array([0, 7, 0xffff_ffff]), length: 3 },',
       '  { name: "d_i32", data: new Int32Array([-123456, 0, 99999]), length: 3 },',
-      '  { name: "e_f32", data: new Float32Array([0, 1.5, -0.25]), length: 3 },',
       '  { name: "f_u16", data: new Uint16Array([0, 512, 65535]), length: 3 },',
       '  { name: "g_u8", data: new Uint8Array([0, 42, 255]), length: 3 },',
       "];",

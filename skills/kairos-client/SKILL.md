@@ -147,7 +147,7 @@ export async function mountClient(container: HTMLElement): Promise<() => Promise
   world.possess(ctrl, player);
   const router = makeInputRouter({
     controller: ctrl,
-    discrete: [{ code: "Space", actionId: "dash", bufferTicks: 4 }],
+    discrete: [{ code: "Space", actions: ["dash"], bufferTicks: 4 }],
     axes: [{ axisId: "move", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS", space: "basis", normalize: true }],
   });
   const detachWindow = router.attachWindow(window, () => world.clock.tick, renderer.canvas);

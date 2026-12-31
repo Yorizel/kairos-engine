@@ -1,4 +1,4 @@
-// kairos/sim/prefab — Declarative PrefabDef & deterministic inter-phase CommandQueue (canonical system-id flush & hash order).
+// kairos/sim/prefab — Declarative PrefabDef, typed PrefabPart (`part()`), & deterministic inter-phase CommandQueue.
 
 import { isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { PhaseMask } from "../protocol/phase.ts";
@@ -7,7 +7,7 @@ import type { CompiledProfile } from "./_action_patch.ts";
 import type { AnyComponentDef, ComponentDef, ComponentShape, FieldHandle } from "./columns.ts";
 import type { StatModifier } from "./stats.ts";
 
-export interface PrefabComponentSpec {
+export interface PrefabPart {
   readonly component: AnyComponentDef;
   readonly values?: Readonly<Record<string, number>>;
 }
@@ -15,7 +15,7 @@ export interface PrefabComponentSpec {
 export function part<const Name extends string, const Shape extends ComponentShape>(
   component: ComponentDef<Name, Shape>,
   values?: { readonly [K in keyof Shape & string]?: number },
-): PrefabComponentSpec {
+): PrefabPart {
   if (values === undefined) return { component };
   const clean: Record<string, number> = {};
   for (const [k, v] of Object.entries(values)) {
@@ -30,7 +30,7 @@ export interface PrefabDef {
   readonly id: string;
   /** Set `false` for pure data entities (recipes, species, singletons) so they spawn without Transform and stay out of spatial queries. */
   readonly spatial?: boolean;
-  readonly components?: ReadonlyArray<PrefabComponentSpec>;
+  readonly components?: ReadonlyArray<PrefabPart>;
   readonly tags?: ReadonlyArray<PrefabTagSpec>;
   readonly stats?: Readonly<Record<string, number>>;
   readonly modifiers?: ReadonlyArray<StatModifier>;
@@ -45,7 +45,7 @@ export interface SpawnOptions {
   readonly z?: number;
   readonly yaw?: number;
   readonly owner?: EntityId;
-  readonly values?: Readonly<Record<string, Readonly<Record<string, number>>>>;
+  readonly parts?: ReadonlyArray<PrefabPart>;
 }
 
 export type WorldCommand =
@@ -78,39 +78,36 @@ interface QueuedCommand {
 const compareQueued = (a: QueuedCommand, b: QueuedCommand): number =>
   a.source < b.source ? -1 : a.source > b.source ? 1 : 0;
 
-function cloneSpawnValues(
-  values: Readonly<Record<string, Readonly<Record<string, number>>>>,
-): Record<string, Record<string, number>> {
-  const out: Record<string, Record<string, number>> = {};
-  for (const [comp, fields] of Object.entries(values)) out[comp] = { ...fields };
-  return out;
+function cloneSpawnParts(parts: ReadonlyArray<PrefabPart>): ReadonlyArray<PrefabPart> {
+  return parts.map((p) => (p.values === undefined ? { component: p.component } : { component: p.component, values: { ...p.values } }));
 }
 
 const compareStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-function hashSpawnValues(
+function hashSpawnParts(
   h: number,
-  values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined,
+  parts: ReadonlyArray<PrefabPart> | undefined,
   sc: DataView,
 ): number {
-  if (values === undefined) return fnvMixU32(h, 0);
-  const compNames = Object.keys(values).toSorted(compareStr);
-  return compNames.reduce((acc, compName) => {
-    const fields = values[compName];
-    if (fields === undefined) return acc;
-    const keys = Object.keys(fields).toSorted(compareStr);
+  if (parts === undefined) return fnvMixU32(h, 0);
+  return parts.reduce((acc, p) => {
+    const withComp = fnvMixString(acc, p.component.name);
+    const vals = p.values;
+    if (vals === undefined) return fnvMixU32(withComp, 0);
+    const keys = Object.keys(vals).toSorted(compareStr);
     return keys.reduce(
-      (inner, k) => fnvMixF64(fnvMixString(inner, k), fields[k] ?? 0, sc),
-      fnvMixU32(fnvMixString(acc, compName), keys.length),
+      (inner, k) => fnvMixF64(fnvMixString(inner, k), vals[k] ?? 0, sc),
+      fnvMixU32(withComp, keys.length),
     );
-  }, fnvMixU32(fnvMixU32(h, 1), compNames.length));
+  }, fnvMixU32(fnvMixU32(h, 1), parts.length));
 }
 
-function validateSpawnValues(values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined): void {
-  if (values === undefined) return;
-  for (const [comp, fields] of Object.entries(values)) {
-    for (const [k, v] of Object.entries(fields)) {
-      if (!Number.isFinite(v)) throw new RangeError(`Non-finite spawn value "${comp}.${k}": ${String(v)}`);
+function validateSpawnParts(parts: ReadonlyArray<PrefabPart> | undefined): void {
+  if (parts === undefined) return;
+  for (const p of parts) {
+    if (p.values === undefined) continue;
+    for (const [k, v] of Object.entries(p.values)) {
+      if (!Number.isFinite(v)) throw new RangeError(`Non-finite spawn part "${p.component.name}.${k}": ${String(v)}`);
     }
   }
 }
@@ -124,7 +121,7 @@ export function validateSpawnOptions(opts: SpawnOptions | undefined): void {
   if (opts.owner !== undefined && !isEntityId(opts.owner)) {
     throw new RangeError(`Invalid spawn owner EntityId: ${String(opts.owner)}`);
   }
-  validateSpawnValues(opts.values);
+  validateSpawnParts(opts.parts);
 }
 
 function hashSpawnOpts(h: number, opts: SpawnOptions | undefined, sc: DataView): number {
@@ -135,13 +132,13 @@ function hashSpawnOpts(h: number, opts: SpawnOptions | undefined, sc: DataView):
     (opts.z === undefined ? 0 : 4) |
     (opts.yaw === undefined ? 0 : 8) |
     (opts.owner === undefined ? 0 : 16) |
-    (opts.values === undefined ? 0 : 32);
+    (opts.parts === undefined ? 0 : 32);
   const pose = [opts.x, opts.y, opts.z, opts.yaw].reduce<number>(
     (acc, v) => (v === undefined ? acc : fnvMixF64(acc, v, sc)),
     fnvMixU32(fnvMixU32(h, 1), mask),
   );
   const withOwner = opts.owner === undefined ? pose : fnvMixU32(pose, opts.owner);
-  return hashSpawnValues(withOwner, opts.values, sc);
+  return hashSpawnParts(withOwner, opts.parts, sc);
 }
 
 function hashCommand(h: number, cmd: WorldCommand, sc: DataView): number {
@@ -188,7 +185,7 @@ export function makeCommandQueue(
       const copied =
         opts === undefined
           ? undefined
-          : { ...opts, ...(opts.values === undefined ? {} : { values: cloneSpawnValues(opts.values) }) };
+          : { ...opts, ...(opts.parts === undefined ? {} : { parts: cloneSpawnParts(opts.parts) }) };
       const cmd: WorldCommand = copied === undefined ? { kind: "spawn", prefabId } : { kind: "spawn", prefabId, opts: copied };
       queue.push({ source: sourceOf(), cmd });
     },

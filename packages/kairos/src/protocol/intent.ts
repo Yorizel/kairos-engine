@@ -1,12 +1,11 @@
-// kairos/protocol/intent — Deterministic IntentEnvelope with optional 3D world point and input bufferTicks.
+// kairos/protocol/intent — Deterministic IntentEnvelope with unified DiscreteIntent.actions, 3D world point, and bufferTicks.
 
 import type { ControllerId, SeqNo, SimTick } from "./ids.ts";
 import type { Vec3 } from "./volume.ts";
 
 export interface DiscreteIntent {
   readonly kind: "discrete";
-  readonly actionId: string;
-  readonly actionIds?: ReadonlyArray<string>;
+  readonly actions: ReadonlyArray<string>;
   readonly pressed: boolean;
   readonly point?: Vec3;
 }
