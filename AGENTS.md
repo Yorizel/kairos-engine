@@ -10,6 +10,7 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 - **Hardware local:** GPU **AMD** (nunca assuma NVIDIA/CUDA).
 - **🚫 BANIMENTO ABSOLUTO DE CHROME/PLAYWRIGHT/PUPPETEER:** é **PROIBIDO** abrir Chrome, Chromium, Playwright, Puppeteer ou qualquer navegador headless para testes, playtests, Hill-Climb, screenshots, vídeos `.mp4` ou benchmarks! Agentes validam lógica com `bun test` + `kairos/testing/*` + `effect@4.2.1` (ZERO mocks) e 100% do ciclo visual/GPU (3D e 2D) via CLI nativo Dawn sem Chrome: **`kairos preview`**, **`kairos shot` (PNG / `.mp4` + overlay SVG/PNG)**, **`kairos doctor`** e **`kairos bench`**. Só o dono abre o navegador (`kairos dev`) para jogar.
 - **Isolamento:** esta repo mexe apenas em `/home/yorizel/Documents/kairos-engine`.
+- **Geração de imagens (`nano-banana`):** siga a seção `Images` em `/home/yorizel/AGENTS.md` (`nano-banana -o out.png "prompt"`, drafts com `-m gemini-3.1-flash-image`, brutos em `~/.cache/ci-tmp/kairos-engine/`).
 
 ## Regras Anti-Bloat
 1. **Regra do consumidor real:** nada entra na engine sem o jogo chamar no mesmo ciclo; o que ficou sem uso sai.
