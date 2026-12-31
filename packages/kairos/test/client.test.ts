@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { defineApp } from "kairos/cli/app";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
@@ -12,8 +12,8 @@ import { controllerId, entityId, lit, simTick, socketId } from "kairos/protocol/
 import type { IntentEnvelope } from "kairos/protocol/intent";
 import { Transform } from "kairos/sim/columns";
 import { makeWorld } from "kairos/sim/world";
-import { BoxGeometry, BufferGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, Scene } from "three";
-import { parseKairosCli } from "../src/cli/main.ts";
+import { BoxGeometry, BufferGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, Scene } from "three/webgpu";
+import { KAIROS_CLI_HELP, parseKairosCli } from "../src/cli/main.ts";
 import { buildWebTarget, renderAppHtml } from "../src/cli/web.ts";
 
 describe("kairos/client/fx-clock", () => {
@@ -196,7 +196,44 @@ describe("kairos/client/scene (generic param springs + declarative CuePresenter 
       }
       expect(maxZ).toBeGreaterThan(3.5);
       expect(minZ).toBeGreaterThanOrEqual(-1e-5);
+
+      // v0.4.1 DX: VolumeOverlay.setPose updates pose & scale in place without recreating mesh/geometry/material!
+      const geomRef = coneMesh.geometry;
+      const matRef = coneMesh.material;
+      overlay.setPose("cone_z", { x: 25, y: 1, z: -4, yaw: Math.PI / 2 }, 1.5);
+      expect(coneMesh.geometry).toBe(geomRef);
+      expect(coneMesh.material).toBe(matRef);
+      expect(coneMesh.position.x).toBeCloseTo(25, 6);
+      expect(coneMesh.position.y).toBeCloseTo(1.04, 6); // preserves elevationY=0.04!
+      expect(coneMesh.position.z).toBeCloseTo(-4, 6);
+      expect(coneMesh.rotation.y).toBeCloseTo(Math.PI / 2, 6);
+      expect(coneMesh.scale.x).toBeCloseTo(1.5, 6);
+      overlay.setPose("cone_z", { x: 25, y: 1, z: -4, yaw: 0 }, { x: 2, y: 1, z: 3 });
+      expect(coneMesh.scale.z).toBeCloseTo(3, 6);
+      expect(() => { overlay.setPose("cone_z", { x: 99, y: 0, z: 0, yaw: 0 }, 0); }).toThrow(RangeError);
+      expect(coneMesh.position.x).toBeCloseTo(25, 6); // failed setPose did NOT partially mutate mesh!
     }
+
+    // v0.4.1 DX: VisualPool.refreshMaterials picks up async-loaded child meshes (even mid-flash) and restores removed ones!
+    const asyncRoot = new Group();
+    const oldMat = new MeshStandardMaterial({ color: 0x334455, emissive: 0xffffff, emissiveIntensity: 0.4 });
+    const oldMesh = new Mesh(new BoxGeometry(1, 1, 1), oldMat);
+    asyncRoot.add(oldMesh);
+    const asyncEnt = entityId(12);
+    pool.attach(asyncEnt, asyncRoot);
+    pool.setParamSpring(asyncEnt, "emissive", 1.8, 12);
+    expect(oldMat.emissiveIntensity).toBeCloseTo(2.2, 6);
+    asyncRoot.remove(oldMesh);
+    const glbMat = new MeshStandardMaterial({ color: 0xaabbcc, emissive: 0xffffff, emissiveIntensity: 0.25 });
+    const glbMesh = new Mesh(new BoxGeometry(1, 1, 1), glbMat);
+    asyncRoot.add(glbMesh);
+    pool.refreshMaterials(asyncEnt);
+    expect(oldMat.emissiveIntensity).toBeCloseTo(0.4, 6); // removed material restored immediately!
+    expect(glbMat.emissiveIntensity).toBeCloseTo(2.05, 6); // active emissive spring immediately applied!
+    const dtAsync = fx.advance(1.0);
+    pool.stepPresentation(fx, dtAsync);
+    expect(glbMat.emissiveIntensity).toBeCloseTo(0.25, 6); // restores authored 0.25!
+    pool.detach(asyncEnt);
 
     // MUST-FIX #14: shared material ref-counted restore, mid-flash detach restore, and authored rest scale!
     const sharedMat = new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.5 });
@@ -241,7 +278,17 @@ describe("kairos/cli (Schema-validated defineApp + zero-temp-file Vite 8 web bui
 
     expect(parseKairosCli(["dev", "--port", "5200"]).port).toBe(5200);
     expect(parseKairosCli(["build", "--target", "web"]).target).toBe("web");
+    expect(parseKairosCli(["--help"]).command).toBe("help");
+    expect(parseKairosCli(["-h"]).command).toBe("help");
+    expect(parseKairosCli(["dev", "--help"]).command).toBe("help");
     expect(() => parseKairosCli(["unknown"])).toThrow(RangeError);
+
+    // v0.4.1 CLI: entrypoint is executable (+x) and handles --help cleanly with exit 0!
+    const mainPath = resolve(import.meta.dir, "../src/cli/main.ts");
+    expect((statSync(mainPath).mode & 0o111) !== 0).toBe(true);
+    const helpProc = Bun.spawnSync([mainPath, "--help"], { stdout: "pipe", stderr: "pipe" });
+    expect(helpProc.exitCode).toBe(0);
+    expect(new TextDecoder().decode(helpProc.stdout).trim()).toBe(KAIROS_CLI_HELP);
 
     const base = process.env.TMPDIR ?? join(homedir(), ".cache/ci-tmp/kairos-engine");
     mkdirSync(base, { recursive: true });

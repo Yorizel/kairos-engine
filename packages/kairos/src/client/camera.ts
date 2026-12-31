@@ -1,6 +1,6 @@
 // kairos/client/camera — Composable genre-agnostic CameraStack with decoupled InputBasis and generic sub-stepped parameter springs/waves.
 
-import type { PerspectiveCamera } from "three";
+import type { PerspectiveCamera } from "three/webgpu";
 import type { Vec3 } from "../protocol/volume.ts";
 
 export interface CameraPose {

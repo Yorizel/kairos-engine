@@ -75,6 +75,7 @@ export async function startWebDev(
   const server = await createServer({
     root: absRoot,
     configFile: false,
+    resolve: { dedupe: ["three"] },
     server: {
       port: config.port,
       strictPort: false,
@@ -105,6 +106,7 @@ export async function buildWebTarget(rootDir: string, config: ResolvedAppConfig)
     base: "./",
     configFile: false,
     logLevel: "error",
+    resolve: { dedupe: ["three"] },
     plugins: [makeVirtualHtmlPlugin(absRoot, config)],
     build: {
       outDir,

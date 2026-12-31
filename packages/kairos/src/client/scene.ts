@@ -15,7 +15,7 @@ import {
   type BufferGeometry,
   type Object3D,
   type Scene,
-} from "three";
+} from "three/webgpu";
 import type { EntityId, SocketId } from "../protocol/ids.ts";
 import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
 import type { VolumeShape } from "../protocol/volume.ts";
@@ -66,6 +66,7 @@ export interface VisualPool {
   attachToSocket(entity: EntityId, socket: SocketId, child: Object3D): void;
   registerSubMesh(entity: EntityId, subMesh: Object3D, zoneBit: number): void;
   setVisibilityMask(entity: EntityId, maskU32: number): void;
+  refreshMaterials(entity: EntityId): void;
   setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay?: number): void;
   stepPresentation(fxClock: FxClock, frameDtSec: number): void;
   dispose(): void;
@@ -233,6 +234,18 @@ export function makeVisualPool(scene: Scene): VisualPool {
       if (entry === undefined) return;
       for (const sub of entry.subMeshes) sub.obj.visible = ((maskU32 >>> sub.bit) & 1) === 1;
     },
+    refreshMaterials(entity): void {
+      const entry = entries.get(entity);
+      if (entry === undefined) return;
+      if (entry.materials !== undefined) {
+        for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, 0);
+      }
+      entry.materials = collectStandardMaterials(entry.root);
+      const activeEmissive = entry.springs.get("emissive");
+      if (activeEmissive !== undefined) {
+        for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, activeEmissive.value);
+      }
+    },
     setParamSpring(entity, param, peak, decay = 16): void {
       if (!Number.isFinite(peak) || !Number.isFinite(decay) || decay < 0) {
         throw new RangeError(`Invalid spring parameters on "${param}"`);
@@ -324,8 +337,11 @@ export interface VolumeOverlaySpec {
   readonly style: OverlayStyle;
 }
 
+export type OverlayScale = number | { readonly x: number; readonly y: number; readonly z: number };
+
 export interface VolumeOverlay {
   show(spec: VolumeOverlaySpec): void;
+  setPose(id: string, pose: VisualPose, scale?: OverlayScale): void;
   hide(id: string): void;
   clear(): void;
   readonly activeCount: number;
@@ -362,8 +378,25 @@ function geometryForShape(shape: VolumeShape): BufferGeometry {
   }
 }
 
+function validateOverlayScale(scale: OverlayScale | undefined): void {
+  if (scale === undefined) return;
+  if (typeof scale === "number") {
+    if (!Number.isFinite(scale) || scale <= 0) throw new RangeError(`Invalid overlay scale: ${String(scale)}`);
+    return;
+  }
+  if (!Number.isFinite(scale.x) || !Number.isFinite(scale.y) || !Number.isFinite(scale.z) || scale.x <= 0 || scale.y <= 0 || scale.z <= 0) {
+    throw new RangeError("Invalid overlay scale vector");
+  }
+}
+
+function applyOverlayScale(mesh: Mesh, scale: OverlayScale | undefined): void {
+  if (scale === undefined) return;
+  if (typeof scale === "number") mesh.scale.set(scale, scale, scale);
+  else mesh.scale.set(scale.x, scale.y, scale.z);
+}
+
 export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
-  const meshes = new Map<string, Mesh>();
+  const overlays = new Map<string, { readonly mesh: Mesh; readonly elevationY: number }>();
 
   return {
     show(spec): void {
@@ -378,25 +411,37 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
         fog: false,
         side: DoubleSide,
       });
+      const elevationY = spec.style.elevationY ?? 0.04;
       const mesh = new Mesh(geom, mat);
-      mesh.position.set(spec.pose.x, spec.pose.y + (spec.style.elevationY ?? 0.04), spec.pose.z);
+      mesh.position.set(spec.pose.x, spec.pose.y + elevationY, spec.pose.z);
       mesh.rotation.y = spec.pose.yaw;
       scene.add(mesh);
-      meshes.set(spec.id, mesh);
+      overlays.set(spec.id, { mesh, elevationY });
+    },
+    setPose(id, pose, scale): void {
+      const existing = overlays.get(id);
+      if (existing === undefined) return;
+      if (!Number.isFinite(pose.x) || !Number.isFinite(pose.y) || !Number.isFinite(pose.z) || !Number.isFinite(pose.yaw)) {
+        throw new RangeError("Overlay pose coordinates must be finite");
+      }
+      validateOverlayScale(scale);
+      existing.mesh.position.set(pose.x, pose.y + existing.elevationY, pose.z);
+      existing.mesh.rotation.y = pose.yaw;
+      applyOverlayScale(existing.mesh, scale);
     },
     hide(id: string): void {
-      const existing = meshes.get(id);
+      const existing = overlays.get(id);
       if (existing === undefined) return;
-      scene.remove(existing);
-      existing.geometry.dispose();
-      if (existing.material instanceof MeshBasicMaterial) existing.material.dispose();
-      meshes.delete(id);
+      scene.remove(existing.mesh);
+      existing.mesh.geometry.dispose();
+      if (existing.mesh.material instanceof MeshBasicMaterial) existing.mesh.material.dispose();
+      overlays.delete(id);
     },
     clear(): void {
-      for (const id of Array.from(meshes.keys())) this.hide(id);
+      for (const id of Array.from(overlays.keys())) this.hide(id);
     },
     get activeCount(): number {
-      return meshes.size;
+      return overlays.size;
     },
   };
 }
