@@ -1,305 +1,369 @@
-// Internal phased ActionPatch profile compiler (0: Base -> 10: Delivery -> 20: Volume -> 30: Contact -> 40: Effects).
-// 100% genre-agnostic, compiled once at profile swap — zero branches in tick!
+// Internal minimal ActionDef + generic path-based ActionPatch compiler (zero genre/combat fields, phase is plain integer!).
+// Validates every tag, window, volume, and EffectOp upfront at compileProfile() time — never explodes mid-tick!
 
+import { Predicate, Schema } from "effect";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
+import { hashEffectOp, hashTagQuery, validateEffectOp, validateTagQuery, type EffectOp } from "./effects.ts";
 import type { StatModifier } from "./stats.ts";
-
-export const PATCH_PHASE_BASE = 0;
-export const PATCH_PHASE_DELIVERY = 10;
-export const PATCH_PHASE_VOLUME = 20;
-export const PATCH_PHASE_CONTACT = 30;
-export const PATCH_PHASE_EFFECTS = 40;
-
-export type ActionDelivery =
-  | { readonly kind: "direct" }
-  | {
-      readonly kind: "spawn_entity";
-      readonly templateId: string;
-      readonly count: number;
-      readonly lifetimeTicks: number;
-    };
-
-export interface ContactHook {
-  readonly id: string;
-  readonly key: string;
-  readonly magnitude: number;
-  readonly tag?: string;
-}
+import type { TagGraph, TagQuery } from "./tags.ts";
 
 export interface ActiveWindow {
   readonly key: string;
   readonly fromTick: number;
   readonly toTick: number;
   readonly grantTags: ReadonlyArray<string>;
+  readonly volume?: VolumeShape;
   readonly limitPerTarget: number;
+  readonly effects: ReadonlyArray<EffectOp>;
 }
 
-export interface ActiveWindowSpec {
+export interface ActiveWindowInput {
   readonly key: string;
   readonly fromTick: number;
   readonly toTick: number;
   readonly grantTags?: ReadonlyArray<string>;
+  readonly volume?: VolumeShape;
   readonly limitPerTarget?: number;
+  readonly effects?: ReadonlyArray<EffectOp>;
 }
 
 export interface ActionDef {
   readonly id: string;
   readonly duration: number;
-  readonly lockTicks: number;
-  readonly windows: ReadonlyArray<ActiveWindow>;
-  readonly delivery: ActionDelivery;
-  readonly volume: VolumeShape | undefined;
-  readonly cardinality: number;
-  readonly magnitudeScale: number;
-  readonly resourceScale: number;
-  readonly contactHooks: ReadonlyArray<ContactHook>;
+  readonly gate?: TagQuery;
   readonly grantTags: ReadonlyArray<string>;
-  readonly blockedByTags: ReadonlyArray<string>;
+  readonly params: Readonly<Record<string, number>>;
+  readonly windows: ReadonlyArray<ActiveWindow>;
+  readonly effects: ReadonlyArray<EffectOp>;
   readonly statModifiers: ReadonlyArray<StatModifier>;
-  readonly slotCapacity: number;
+}
+
+export type PatchOpKind = "set" | "add" | "mul" | "append" | "replace";
+
+export interface PatchOp {
+  readonly path: string;
+  readonly op: PatchOpKind;
+  readonly value: unknown;
 }
 
 export interface ActionPatch {
   readonly id: string;
-  readonly actionId: string;
+  readonly target: string;
   readonly phase: number;
-  readonly durationDelta?: number;
-  readonly lockDelta?: number;
-  readonly setSlotCapacity?: number;
-  readonly setDelivery?: ActionDelivery;
-  readonly setVolume?: VolumeShape;
-  readonly volumeScale?: number;
-  readonly cardinalityDelta?: number;
-  readonly limitPerTarget?: number;
-  readonly magnitudeScaleMul?: number;
-  readonly resourceScaleMul?: number;
-  readonly replaceWindows?: ReadonlyArray<ActiveWindowSpec>;
-  readonly addContactHooks?: ReadonlyArray<ContactHook>;
-  readonly addGrantTags?: ReadonlyArray<string>;
-  readonly addBlockedByTags?: ReadonlyArray<string>;
-  readonly addStatModifiers?: ReadonlyArray<StatModifier>;
-}
-
-export interface CompiledAction {
-  readonly id: string;
-  readonly duration: number;
-  readonly lockTicks: number;
-  readonly windows: ReadonlyArray<ActiveWindow>;
-  readonly delivery: ActionDelivery;
-  readonly volume: VolumeShape | undefined;
-  readonly cardinality: number;
-  readonly magnitudeScale: number;
-  readonly resourceScale: number;
-  readonly contactHooks: ReadonlyArray<ContactHook>;
-  readonly grantTags: ReadonlyArray<string>;
-  readonly blockedByTags: ReadonlyArray<string>;
-  readonly statModifiers: ReadonlyArray<StatModifier>;
-  readonly slotCapacity: number;
+  readonly ops: ReadonlyArray<PatchOp>;
 }
 
 export interface CompiledProfile {
-  readonly actions: ReadonlyArray<CompiledAction>;
+  readonly actions: ReadonlyArray<ActionDef>;
   readonly passiveModifiers: ReadonlyArray<StatModifier>;
   readonly passiveTags: ReadonlyArray<string>;
   readonly appliedPatchIds: ReadonlyArray<string>;
-  readonly slotCapacity: number;
   readonly contentHash: number;
   has(id: string): boolean;
-  action(id: string): CompiledAction;
+  action(id: string): ActionDef;
 }
 
-function validateDelivery(delivery: ActionDelivery): void {
-  if (delivery.kind === "direct") return;
-  if (delivery.templateId.trim().length === 0) throw new RangeError("Invalid ActionDelivery templateId");
-  if (!Number.isInteger(delivery.count) || delivery.count <= 0) {
-    throw new RangeError(`Invalid spawn count: ${String(delivery.count)}`);
-  }
-  if (!Number.isInteger(delivery.lifetimeTicks) || delivery.lifetimeTicks <= 0) {
-    throw new RangeError(`Invalid lifetimeTicks: ${String(delivery.lifetimeTicks)}`);
-  }
-}
+const isFiniteNum = (v: unknown): v is number => Predicate.isNumber(v) && Number.isFinite(v);
 
-function scaleShape(shape: VolumeShape, factor: number): VolumeShape {
-  switch (shape.shape) {
-    case "sphere":
-      return { shape: "sphere", radius: shape.radius * factor };
-    case "cone":
-      return { shape: "cone", radius: shape.radius * factor, halfAngleRad: shape.halfAngleRad, halfHeight: shape.halfHeight };
-    case "corridor":
-      return { shape: "corridor", length: shape.length * factor, halfWidth: shape.halfWidth * factor, halfHeight: shape.halfHeight };
-    case "annulus":
-      return { shape: "annulus", innerRadius: shape.innerRadius * factor, outerRadius: shape.outerRadius * factor, halfHeight: shape.halfHeight };
-    case "cylinder":
-      return { shape: "cylinder", radius: shape.radius * factor, halfHeight: shape.halfHeight };
-    case "obb":
-      return { shape: "obb", halfX: shape.halfX * factor, halfY: shape.halfY, halfZ: shape.halfZ * factor };
-    case "capsule":
-      return { shape: "capsule", halfHeight: shape.halfHeight * factor, radius: shape.radius * factor, pitch: shape.pitch };
-  }
-}
+const NonEmptyStrSchema = Schema.String.check(Schema.isMinLength(1));
+const StringListSchema = Schema.Array(NonEmptyStrSchema);
 
-function checkOptInt(val: number | undefined, min: number | undefined, label: string): void {
-  if (val === undefined) return;
-  if (!Number.isInteger(val) || (min !== undefined && val < min)) {
-    throw new RangeError(`Invalid ${label}: ${String(val)}`);
-  }
-}
+const StatModSchema = Schema.Union([
+  Schema.Struct({
+    source: NonEmptyStrSchema,
+    stat: NonEmptyStrSchema,
+    kind: Schema.Literals(["flat", "inc", "more", "override", "clampMin", "clampMax"]),
+    value: Schema.Finite,
+  }),
+  Schema.Struct({
+    source: NonEmptyStrSchema,
+    stat: NonEmptyStrSchema,
+    kind: Schema.Literals(["convert", "gain"]),
+    value: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    convertTo: NonEmptyStrSchema,
+  }),
+]);
 
-function checkOptFinite(val: number | undefined, min: number, exclusive: boolean, label: string): void {
-  if (val === undefined) return;
-  if (!Number.isFinite(val) || (exclusive ? val <= min : val < min)) {
-    throw new RangeError(`Invalid ${label}: ${String(val)}`);
-  }
-}
+const VolumeShapeSchema = Schema.Union([
+  Schema.Struct({ shape: Schema.Literal("sphere"), radius: Schema.Finite }),
+  Schema.Struct({ shape: Schema.Literal("cylinder"), radius: Schema.Finite, halfHeight: Schema.Finite }),
+  Schema.Struct({ shape: Schema.Literal("annulus"), innerRadius: Schema.Finite, outerRadius: Schema.Finite, halfHeight: Schema.Finite }),
+  Schema.Struct({ shape: Schema.Literal("obb"), halfX: Schema.Finite, halfY: Schema.Finite, halfZ: Schema.Finite }),
+  Schema.Struct({ shape: Schema.Literal("corridor"), length: Schema.Finite, halfWidth: Schema.Finite, halfHeight: Schema.Finite }),
+  Schema.Struct({ shape: Schema.Literal("cone"), radius: Schema.Finite, halfAngleRad: Schema.Finite, halfHeight: Schema.Finite }),
+  Schema.Struct({ shape: Schema.Literal("capsule"), halfHeight: Schema.Finite, radius: Schema.Finite, pitch: Schema.Finite }),
+]);
 
-function validateReplaceWindows(windows: ReadonlyArray<ActiveWindowSpec>, patchId: string): void {
-  if (windows.length > 32) throw new RangeError(`Patch "${patchId}" exceeds max 32 windows`);
-  for (const w of windows) {
-    if (w.key.trim().length === 0) throw new RangeError(`Invalid window key on patch "${patchId}"`);
-    if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0 || w.toTick < w.fromTick) {
-      throw new RangeError(`Invalid window bounds on patch "${patchId}"`);
-    }
-    const lim = w.limitPerTarget ?? 1;
-    if (!Number.isInteger(lim) || lim <= 0) throw new RangeError(`Invalid limitPerTarget on patch "${patchId}"`);
-  }
-}
+const FieldHandleSchema = Schema.Struct({
+  key: NonEmptyStrSchema,
+  component: NonEmptyStrSchema,
+  field: NonEmptyStrSchema,
+  kind: Schema.Literals(["f32", "f64", "i32", "u32", "u16", "u8", "entity", "vec3"]),
+  stride: Schema.Finite,
+});
 
-function validatePatchModifiers(mods: ReadonlyArray<StatModifier> | undefined, patchId: string): void {
-  if (mods === undefined) return;
-  for (const mod of mods) {
-    if (mod.source.trim().length === 0 || !Number.isFinite(mod.value)) {
-      throw new RangeError(`Invalid StatModifier on patch "${patchId}"`);
-    }
-    if ((mod.kind === "convert" || mod.kind === "gain") && mod.value < 0) {
-      throw new RangeError(`Negative ${mod.kind} ratio on patch "${patchId}"`);
-    }
-  }
-}
+const LinearValueSchema = Schema.Union([
+  Schema.Finite,
+  Schema.Struct({
+    base: Schema.Finite,
+    terms: Schema.optional(Schema.Array(Schema.Struct({ of: Schema.Literals(["source", "target"]), stat: NonEmptyStrSchema, mul: Schema.Finite }))),
+  }),
+]);
 
-function validatePatchLists(patch: ActionPatch): void {
-  for (const hook of patch.addContactHooks ?? []) {
-    if (hook.id.trim().length === 0 || hook.key.trim().length === 0 || !Number.isFinite(hook.magnitude)) {
-      throw new RangeError(`Invalid ContactHook on patch "${patch.id}"`);
-    }
-  }
-  validatePatchModifiers(patch.addStatModifiers, patch.id);
-  for (const tag of [...(patch.addGrantTags ?? []), ...(patch.addBlockedByTags ?? [])]) {
-    if (tag.trim().length === 0) throw new RangeError(`Blank tag on patch "${patch.id}"`);
+const EffectOpSchema = Schema.Union([
+  Schema.Struct({ op: Schema.Literals(["add", "max"]), target: Schema.Literals(["source", "target"]), field: FieldHandleSchema, value: LinearValueSchema }),
+  Schema.Struct({ op: Schema.Literal("tag"), target: Schema.Literals(["source", "target"]), tag: NonEmptyStrSchema }),
+  Schema.Struct({ op: Schema.Literal("spawn"), prefabId: NonEmptyStrSchema }),
+  Schema.Struct({ op: Schema.Literal("cue"), cueId: NonEmptyStrSchema }),
+]);
+
+const isStringList = (v: unknown): v is ReadonlyArray<string> =>
+  Schema.is(StringListSchema)(v) && v.every((item) => item.trim().length > 0);
+const isStatMod = Schema.is(StatModSchema);
+const isVolumeShapeObj = Schema.is(VolumeShapeSchema);
+const isEffectOp = (v: unknown): v is EffectOp => Schema.is(EffectOpSchema)(v);
+
+function shapeFieldList(shapeName: string): ReadonlyArray<string> | undefined {
+  switch (shapeName) {
+    case "sphere": return ["radius"];
+    case "cylinder": return ["radius", "halfHeight"];
+    case "annulus": return ["innerRadius", "outerRadius", "halfHeight"];
+    case "obb": return ["halfX", "halfY", "halfZ"];
+    case "corridor": return ["length", "halfWidth", "halfHeight"];
+    case "cone": return ["radius", "halfAngleRad", "halfHeight"];
+    case "capsule": return ["halfHeight", "radius", "pitch"];
+    default: return undefined;
   }
 }
 
-export function validateActionPatch(patch: ActionPatch): ActionPatch {
-  if (patch.id.trim().length === 0 || patch.actionId.trim().length === 0) {
-    throw new RangeError("Invalid ActionPatch id or actionId");
-  }
-  if (!Number.isInteger(patch.phase)) throw new RangeError(`Invalid ActionPatch phase: ${String(patch.phase)}`);
-  checkOptInt(patch.durationDelta, undefined, "durationDelta");
-  checkOptInt(patch.lockDelta, undefined, "lockDelta");
-  checkOptInt(patch.cardinalityDelta, undefined, "cardinalityDelta");
-  checkOptInt(patch.setSlotCapacity, 0, "setSlotCapacity");
-  checkOptInt(patch.limitPerTarget, 1, "limitPerTarget");
-  checkOptFinite(patch.volumeScale, 0, true, "volumeScale");
-  checkOptFinite(patch.magnitudeScaleMul, 0, true, "magnitudeScaleMul");
-  checkOptFinite(patch.resourceScaleMul, 0, false, "resourceScaleMul");
-  if (patch.setDelivery !== undefined) validateDelivery(patch.setDelivery);
-  if (patch.setVolume !== undefined && !isValidVolumeShape(patch.setVolume)) {
-    throw new RangeError(`Invalid setVolume on patch "${patch.id}"`);
-  }
-  if (patch.replaceWindows !== undefined) validateReplaceWindows(patch.replaceWindows, patch.id);
-  validatePatchLists(patch);
-  return patch;
+function applyNumOp(current: number, op: PatchOpKind, raw: unknown, path: string): number {
+  if (!isFiniteNum(raw)) throw new RangeError(`Patch op on "${path}" requires finite number`);
+  if (op === "set" || op === "replace") return raw;
+  if (op === "add") return current + raw;
+  if (op === "mul") return current * raw;
+  throw new RangeError(`Unsupported numeric patch op "${op}" on "${path}"`);
 }
 
-interface MutableBuild {
-  duration: number;
-  lockTicks: number;
-  windows: ActiveWindow[];
-  delivery: ActionDelivery;
+function appendUniqueStr(list: string[], items: ReadonlyArray<string>): void {
+  for (const s of items) {
+    if (!list.includes(s)) list.push(s);
+  }
+}
+
+function mutateVolumeField(shape: VolumeShape, field: string, op: PatchOpKind, raw: unknown, path: string): VolumeShape {
+  const req = shapeFieldList(shape.shape);
+  if (req === undefined || !req.includes(field)) {
+    throw new RangeError(`Unknown volume field "${field}" on shape "${shape.shape}"`);
+  }
+  const copy: Record<string, unknown> = { ...shape };
+  const cur = copy[field];
+  copy[field] = applyNumOp(isFiniteNum(cur) ? cur : 0, op, raw, path);
+  if (!isVolumeShapeObj(copy)) throw new RangeError(`Failed to update volume field "${field}"`);
+  return copy;
+}
+
+interface MutableWindow {
+  key: string;
+  fromTick: number;
+  toTick: number;
+  grantTags: string[];
   volume: VolumeShape | undefined;
-  cardinality: number;
-  magnitudeScale: number;
-  resourceScale: number;
-  slotCapacity: number;
-  readonly contactHooks: ContactHook[];
-  readonly grantTags: string[];
-  readonly blockedByTags: string[];
-  readonly statModifiers: StatModifier[];
+  limitPerTarget: number;
+  effects: EffectOp[];
 }
 
-function appendUnique(target: string[], items: ReadonlyArray<string> | undefined): void {
-  if (items === undefined) return;
-  for (const item of items) {
-    if (!target.includes(item)) target.push(item);
+interface MutableAction {
+  duration: number;
+  gateAll: string[];
+  gateAny: string[];
+  gateNone: string[];
+  grantTags: string[];
+  params: Record<string, number>;
+  windows: MutableWindow[];
+  effects: EffectOp[];
+  statModifiers: StatModifier[];
+}
+
+function findWindow(windows: MutableWindow[], selector: string): MutableWindow {
+  const idx = Number(selector);
+  const byIdx = Number.isInteger(idx) && idx >= 0 && idx < windows.length ? windows[idx] : undefined;
+  if (byIdx !== undefined) return byIdx;
+  const byKey = windows.find((w) => w.key === selector);
+  if (byKey === undefined) throw new RangeError(`Unknown window selector "${selector}" in ActionPatch`);
+  return byKey;
+}
+
+function applyStrListOp(list: string[], op: PatchOp): string[] {
+  if (!isStringList(op.value)) throw new RangeError(`Invalid string list on "${op.path}"`);
+  if (op.op === "set" || op.op === "replace") return [...op.value];
+  if (op.op === "append") {
+    appendUniqueStr(list, op.value);
+    return list;
+  }
+  throw new RangeError(`Unsupported op "${op.op}" on "${op.path}"`);
+}
+
+function applyWindowVolumeOp(win: MutableWindow, parts: ReadonlyArray<string>, op: PatchOp): void {
+  if (parts.length === 3) {
+    if (!isVolumeShapeObj(op.value) || !isValidVolumeShape(op.value)) throw new RangeError(`Invalid volume on "${op.path}"`);
+    win.volume = op.value;
+    return;
+  }
+  if (win.volume === undefined) throw new RangeError(`Cannot patch "${op.path}" when window has no volume`);
+  win.volume = mutateVolumeField(win.volume, parts[3] ?? "", op.op, op.value, op.path);
+  if (!isValidVolumeShape(win.volume)) throw new RangeError(`Patched volume invalid on "${op.path}"`);
+}
+
+function applyWindowOp(win: MutableWindow, parts: ReadonlyArray<string>, op: PatchOp): void {
+  const field = parts[2] ?? "";
+  switch (field) {
+    case "fromTick":
+      win.fromTick = Math.round(applyNumOp(win.fromTick, op.op, op.value, op.path));
+      return;
+    case "toTick":
+      win.toTick = Math.round(applyNumOp(win.toTick, op.op, op.value, op.path));
+      return;
+    case "limitPerTarget":
+      win.limitPerTarget = Math.max(1, Math.round(applyNumOp(win.limitPerTarget, op.op, op.value, op.path)));
+      return;
+    case "grantTags":
+      win.grantTags = applyStrListOp(win.grantTags, op);
+      return;
+    case "effects":
+      win.effects = applyListPatch(win.effects, op, isEffectOp);
+      return;
+    case "volume":
+      applyWindowVolumeOp(win, parts, op);
+      return;
+    default:
+      throw new RangeError(`Unknown ActionPatch window path "${op.path}"`);
   }
 }
 
-function applyWindowAndTagPatch(b: MutableBuild, p: ActionPatch, actionId: string): void {
-  if (p.replaceWindows !== undefined) {
-    b.windows = p.replaceWindows.map((w) => ({
+function applyListPatch<T>(
+  target: T[],
+  op: PatchOp,
+  guard: (item: unknown) => item is T,
+): T[] {
+  if (!Array.isArray(op.value) || !op.value.every(guard)) throw new RangeError(`Invalid list value for "${op.path}"`);
+  if (op.op === "set" || op.op === "replace") return [...op.value];
+  if (op.op === "append") {
+    target.push(...op.value);
+    return target;
+  }
+  throw new RangeError(`Unsupported list patch op "${op.op}" on "${op.path}"`);
+}
+
+function applyGateOp(a: MutableAction, sub: string, op: PatchOp): void {
+  const list = sub === "all" ? a.gateAll : sub === "any" ? a.gateAny : sub === "none" ? a.gateNone : undefined;
+  if (list === undefined) throw new RangeError(`Unknown gate path "${op.path}"`);
+  const next = applyStrListOp(list, op);
+  if (next !== list) list.splice(0, list.length, ...next);
+}
+
+function applyNestedActionOp(a: MutableAction, parts: ReadonlyArray<string>, op: PatchOp): boolean {
+  const [root, second] = parts;
+  if (second === undefined || second.length === 0) return false;
+  if (root === "params" && parts.length === 2) {
+    a.params[second] = applyNumOp(a.params[second] ?? 0, op.op, op.value, op.path);
+    return true;
+  }
+  if (root === "gate" && parts.length === 2) {
+    applyGateOp(a, second, op);
+    return true;
+  }
+  if (root === "windows" && parts.length >= 3) {
+    applyWindowOp(findWindow(a.windows, second), parts, op);
+    return true;
+  }
+  return false;
+}
+
+function applyActionOp(a: MutableAction, op: PatchOp, isWildcard: boolean): void {
+  const parts = op.path.split(".");
+  if (applyNestedActionOp(a, parts, op)) return;
+  if (parts.length !== 1) throw new RangeError(`Unsupported ActionPatch path "${op.path}"`);
+  switch (parts[0] ?? "") {
+    case "duration": {
+      const nextDur = Math.round(applyNumOp(a.duration, op.op, op.value, op.path));
+      if (!Number.isSafeInteger(nextDur) || nextDur <= 0) {
+        throw new RangeError(`Action duration must remain finite integer > 0 (path "${op.path}")`);
+      }
+      a.duration = nextDur;
+      return;
+    }
+    case "effects":
+      a.effects = applyListPatch(a.effects, op, isEffectOp);
+      return;
+    case "grantTags":
+      if (!isWildcard) a.grantTags = applyStrListOp(a.grantTags, op);
+      return;
+    case "statModifiers":
+      if (!isWildcard) a.statModifiers = applyListPatch(a.statModifiers, op, isStatMod);
+      return;
+    default:
+      throw new RangeError(`Unsupported ActionPatch path "${op.path}"`);
+  }
+}
+
+function finalizeGate(a: MutableAction): TagQuery | undefined {
+  if (a.gateAll.length === 0 && a.gateAny.length === 0 && a.gateNone.length === 0) return undefined;
+  return {
+    ...(a.gateAll.length === 0 ? {} : { all: a.gateAll }),
+    ...(a.gateAny.length === 0 ? {} : { any: a.gateAny }),
+    ...(a.gateNone.length === 0 ? {} : { none: a.gateNone }),
+  };
+}
+
+function compileSingleAction(base: ActionDef, ordered: ReadonlyArray<ActionPatch>): ActionDef {
+  const m: MutableAction = {
+    duration: base.duration,
+    gateAll: [...(base.gate?.all ?? [])],
+    gateAny: [...(base.gate?.any ?? [])],
+    gateNone: [...(base.gate?.none ?? [])],
+    grantTags: [...base.grantTags],
+    params: { ...base.params },
+    windows: base.windows.map((w) => ({
       key: w.key,
       fromTick: w.fromTick,
       toTick: w.toTick,
-      grantTags: w.grantTags ?? [],
-      limitPerTarget: w.limitPerTarget ?? 1,
-    }));
-  }
-  if (p.limitPerTarget !== undefined) {
-    const cap = p.limitPerTarget;
-    b.windows = b.windows.map((w) => ({ ...w, limitPerTarget: cap }));
-  }
-  if (p.addContactHooks !== undefined) b.contactHooks.push(...p.addContactHooks);
-  if (p.actionId !== "*") {
-    appendUnique(b.grantTags, p.addGrantTags);
-    appendUnique(b.blockedByTags, p.addBlockedByTags);
-    if (p.addStatModifiers !== undefined) b.statModifiers.push(...p.addStatModifiers);
-  }
-  if (b.volume !== undefined && !isValidVolumeShape(b.volume)) {
-    throw new RangeError(`Action "${actionId}" volume overflowed finite bounds`);
-  }
-  if (!Number.isFinite(b.magnitudeScale) || !Number.isFinite(b.resourceScale)) {
-    throw new RangeError(`Action "${actionId}" scale overflowed finite bounds`);
-  }
-}
-
-function applyOnePatch(b: MutableBuild, p: ActionPatch, actionId: string): void {
-  if (p.durationDelta !== undefined) b.duration += p.durationDelta;
-  if (b.duration <= 0) throw new RangeError(`Action "${actionId}" duration must remain > 0`);
-  if (p.lockDelta !== undefined) b.lockTicks = Math.max(0, b.lockTicks + p.lockDelta);
-  if (p.setSlotCapacity !== undefined) b.slotCapacity = p.setSlotCapacity;
-  if (p.setDelivery !== undefined) b.delivery = p.setDelivery;
-  if (p.setVolume !== undefined) b.volume = p.setVolume;
-  if (p.volumeScale !== undefined && b.volume !== undefined) b.volume = scaleShape(b.volume, p.volumeScale);
-  if (p.cardinalityDelta !== undefined) b.cardinality = Math.max(1, b.cardinality + p.cardinalityDelta);
-  if (p.magnitudeScaleMul !== undefined) b.magnitudeScale *= p.magnitudeScaleMul;
-  if (p.resourceScaleMul !== undefined) b.resourceScale *= p.resourceScaleMul;
-  applyWindowAndTagPatch(b, p, actionId);
-}
-
-function compileSingleAction(base: ActionDef, ordered: ReadonlyArray<ActionPatch>): CompiledAction {
-  const b: MutableBuild = {
-    duration: base.duration,
-    lockTicks: base.lockTicks,
-    windows: base.windows.slice(),
-    delivery: base.delivery,
-    volume: base.volume,
-    cardinality: base.cardinality,
-    magnitudeScale: base.magnitudeScale,
-    resourceScale: base.resourceScale,
-    slotCapacity: base.slotCapacity,
-    contactHooks: base.contactHooks.slice(),
-    grantTags: base.grantTags.slice(),
-    blockedByTags: base.blockedByTags.slice(),
-    statModifiers: base.statModifiers.slice(),
+      grantTags: [...w.grantTags],
+      volume: w.volume,
+      limitPerTarget: w.limitPerTarget,
+      effects: [...w.effects],
+    })),
+    effects: [...base.effects],
+    statModifiers: [...base.statModifiers],
   };
   for (const patch of ordered) {
-    if (patch.actionId === "*" || patch.actionId === base.id) applyOnePatch(b, patch, base.id);
+    if (patch.target !== "*" && patch.target !== base.id) continue;
+    for (const op of patch.ops) applyActionOp(m, op, patch.target === "*");
   }
-  const windows = b.windows.map((w) => {
-    const toTick = Math.min(w.toTick, b.duration);
-    return { ...w, fromTick: Math.min(w.fromTick, toTick), toTick };
+  const windows: ActiveWindow[] = m.windows.map((w) => {
+    const toTick = Math.min(Math.max(0, w.toTick), m.duration);
+    const fromTick = Math.min(Math.max(0, w.fromTick), toTick);
+    return {
+      key: w.key,
+      fromTick,
+      toTick,
+      grantTags: w.grantTags,
+      ...(w.volume === undefined ? {} : { volume: w.volume }),
+      limitPerTarget: w.limitPerTarget,
+      effects: w.effects,
+    };
   });
-  return { ...b, id: base.id, windows };
+  const gate = finalizeGate(m);
+  return {
+    id: base.id,
+    duration: m.duration,
+    ...(gate === undefined ? {} : { gate }),
+    grantTags: m.grantTags,
+    params: m.params,
+    windows,
+    effects: m.effects,
+    statModifiers: m.statModifiers,
+  };
 }
 
 function hashVolumeShape(h: number, shape: VolumeShape | undefined, sc: DataView): number {
@@ -338,44 +402,90 @@ function hashStrList(h: number, list: ReadonlyArray<string>): number {
   return acc;
 }
 
-function hashCompiledAction(h: number, a: CompiledAction, sc: DataView): number {
-  let acc = fnvMixU32(fnvMixU32(fnvMixString(h, a.id), a.duration), a.lockTicks);
-  acc = fnvMixU32(fnvMixF64(fnvMixF64(fnvMixU32(acc, a.cardinality), a.magnitudeScale, sc), a.resourceScale, sc), a.slotCapacity);
-  acc = a.delivery.kind === "direct"
-    ? fnvMixU32(acc, 0)
-    : fnvMixU32(fnvMixU32(fnvMixString(fnvMixU32(acc, 1), a.delivery.templateId), a.delivery.count), a.delivery.lifetimeTicks);
-  acc = hashVolumeShape(acc, a.volume, sc);
+export function hashActionDef(h: number, a: ActionDef, sc: DataView): number {
+  let acc = hashTagQuery(fnvMixU32(fnvMixString(h, a.id), a.duration), a.gate);
+  acc = hashStrList(acc, a.grantTags);
+  const paramKeys = Object.keys(a.params).toSorted((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+  acc = fnvMixU32(acc, paramKeys.length);
+  for (const k of paramKeys) acc = fnvMixF64(fnvMixString(acc, k), a.params[k] ?? 0, sc);
   acc = fnvMixU32(acc, a.windows.length);
   for (const w of a.windows) {
-    acc = hashStrList(fnvMixU32(fnvMixU32(fnvMixU32(fnvMixString(acc, w.key), w.fromTick), w.toTick), w.limitPerTarget), w.grantTags);
+    acc = hashVolumeShape(
+      hashStrList(fnvMixU32(fnvMixU32(fnvMixU32(fnvMixString(acc, w.key), w.fromTick), w.toTick), w.limitPerTarget), w.grantTags),
+      w.volume,
+      sc,
+    );
+    acc = fnvMixU32(acc, w.effects.length);
+    for (const ef of w.effects) acc = hashEffectOp(acc, ef, sc);
   }
-  acc = fnvMixU32(acc, a.contactHooks.length);
-  for (const hook of a.contactHooks) {
-    acc = fnvMixString(fnvMixF64(fnvMixString(fnvMixString(acc, hook.id), hook.key), hook.magnitude, sc), hook.tag ?? "");
-  }
-  acc = hashStrList(hashStrList(acc, a.grantTags), a.blockedByTags);
+  acc = fnvMixU32(acc, a.effects.length);
+  for (const ef of a.effects) acc = hashEffectOp(acc, ef, sc);
   return hashStatMods(acc, a.statModifiers, sc);
 }
 
-function computeProfileHash(
-  actions: ReadonlyArray<CompiledAction>,
-  passiveModifiers: ReadonlyArray<StatModifier>,
-  passiveTags: ReadonlyArray<string>,
-  appliedPatchIds: ReadonlyArray<string>,
-  slotCapacity: number,
-): number {
-  const sc = new DataView(new ArrayBuffer(8));
-  let acc = fnvMixU32(FNV_OFFSET_BASIS, slotCapacity);
-  acc = hashStrList(hashStrList(acc, appliedPatchIds), passiveTags);
-  acc = hashStatMods(acc, passiveModifiers, sc);
-  acc = fnvMixU32(acc, actions.length);
-  for (const a of actions) acc = hashCompiledAction(acc, a, sc);
-  return acc >>> 0;
+export function validateActionDef(action: ActionDef, tagGraph?: TagGraph): void {
+  validateTagQuery(action.gate, tagGraph);
+  for (const t of action.grantTags) {
+    if (tagGraph !== undefined) tagGraph.bitOf(t);
+  }
+  for (const ef of action.effects) validateEffectOp(ef, tagGraph);
+  for (const w of action.windows) {
+    if (w.volume !== undefined && !isValidVolumeShape(w.volume)) throw new RangeError(`Invalid window volume on "${action.id}.${w.key}"`);
+    for (const t of w.grantTags) {
+      if (tagGraph !== undefined) tagGraph.bitOf(t);
+    }
+    for (const ef of w.effects) validateEffectOp(ef, tagGraph);
+  }
+}
+
+export function validateProfileTags(profile: CompiledProfile, tagGraph: TagGraph): void {
+  for (const t of profile.passiveTags) tagGraph.bitOf(t);
+  for (const a of profile.actions) validateActionDef(a, tagGraph);
+}
+
+export function validateActionPatch(patch: ActionPatch): ActionPatch {
+  if (patch.id.trim().length === 0 || patch.target.trim().length === 0) {
+    throw new RangeError("Invalid ActionPatch id or target");
+  }
+  if (!Number.isInteger(patch.phase)) throw new RangeError(`Invalid ActionPatch phase: ${String(patch.phase)}`);
+  for (const op of patch.ops) {
+    if (op.path.trim().length === 0) throw new RangeError(`Blank path on ActionPatch "${patch.id}"`);
+  }
+  return patch;
+}
+
+function applyWildcardPassiveOp(passiveModifiers: StatModifier[], passiveTags: string[], op: PatchOp): void {
+  if (op.path === "statModifiers") {
+    const next = applyListPatch(passiveModifiers, op, isStatMod);
+    if (next !== passiveModifiers) passiveModifiers.splice(0, passiveModifiers.length, ...next);
+  } else if (op.path === "grantTags") {
+    const next = applyStrListOp(passiveTags, op);
+    if (next !== passiveTags) passiveTags.splice(0, passiveTags.length, ...next);
+  }
+}
+
+function collectWildcardPassives(
+  ordered: ReadonlyArray<ActionPatch>,
+  tagGraph: TagGraph | undefined,
+): { readonly passiveModifiers: StatModifier[]; readonly passiveTags: string[]; readonly appliedPatchIds: string[] } {
+  const passiveModifiers: StatModifier[] = [];
+  const passiveTags: string[] = [];
+  const appliedPatchIds: string[] = [];
+  for (const p of ordered) {
+    appliedPatchIds.push(p.id);
+    if (p.target !== "*") continue;
+    for (const op of p.ops) applyWildcardPassiveOp(passiveModifiers, passiveTags, op);
+  }
+  if (tagGraph !== undefined) {
+    for (const t of passiveTags) tagGraph.bitOf(t);
+  }
+  return { passiveModifiers, passiveTags, appliedPatchIds };
 }
 
 export function compileProfile(
   baseActions: ReadonlyArray<ActionDef>,
   patches: ReadonlyArray<ActionPatch>,
+  tagGraph?: TagGraph,
 ): CompiledProfile {
   const seenIds = new Set<string>();
   const ordered = patches
@@ -387,39 +497,31 @@ export function compileProfile(
     .toSorted((a, b) => (a.patch.phase === b.patch.phase ? a.order - b.order : a.patch.phase - b.patch.phase))
     .map((entry) => entry.patch);
 
-  const actions: CompiledAction[] = [];
-  const byId = new Map<string, CompiledAction>();
+  const actions: ActionDef[] = [];
+  const byId = new Map<string, ActionDef>();
   for (const base of baseActions) {
     if (byId.has(base.id)) throw new RangeError(`Duplicate action "${base.id}"`);
     const compiled = compileSingleAction(base, ordered);
+    validateActionDef(compiled, tagGraph);
     actions.push(compiled);
     byId.set(compiled.id, compiled);
   }
 
-  const passiveModifiers: StatModifier[] = [];
-  const passiveTags: string[] = [];
-  const appliedPatchIds: string[] = [];
-  let slotCapacity = 4;
-  for (const p of ordered) {
-    appliedPatchIds.push(p.id);
-    if (p.actionId === "*") {
-      if (p.setSlotCapacity !== undefined) slotCapacity = p.setSlotCapacity;
-      if (p.addStatModifiers !== undefined) passiveModifiers.push(...p.addStatModifiers);
-      appendUnique(passiveTags, p.addGrantTags);
-    }
-  }
+  const { passiveModifiers, passiveTags, appliedPatchIds } = collectWildcardPassives(ordered, tagGraph);
 
-  const contentHash = computeProfileHash(actions, passiveModifiers, passiveTags, appliedPatchIds, slotCapacity);
+  const sc = new DataView(new ArrayBuffer(8));
+  let contentHash = hashStatMods(hashStrList(hashStrList(FNV_OFFSET_BASIS, appliedPatchIds), passiveTags), passiveModifiers, sc);
+  contentHash = fnvMixU32(contentHash, actions.length);
+  for (const a of actions) contentHash = hashActionDef(contentHash, a, sc);
 
   return {
     actions,
     passiveModifiers,
     passiveTags,
     appliedPatchIds,
-    slotCapacity,
-    contentHash,
+    contentHash: contentHash >>> 0,
     has: (id) => byId.has(id),
-    action(id: string): CompiledAction {
+    action(id: string): ActionDef {
       const found = byId.get(id);
       if (found === undefined) throw new RangeError(`Unknown compiled action "${id}"`);
       return found;

@@ -181,9 +181,10 @@ describe("kairos/testing POC end-to-end", () => {
     expect(report.invariant).toBe(true);
     expect(report.distinctOrders).toBeGreaterThanOrEqual(2);
     expect(report.stateHash).toBeDefined();
+    expect(() => proveScheduleInvariance(() => ({ seed: 1, order: [], stateHash: buildArenaWorld(1).snapshot().stateHash }), [])).toThrow(RangeError);
   });
 
-  test("Arbitrary.checkEffect proves finiteness, custom predicate, and determinism over bounded Schemas", async () => {
+  test("Arbitrary.checkEffect proves finiteness, determinism, and shrinks throws into Falsified counterexamples", async () => {
     const CommandSchema = Schema.Struct({
       seed: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50000 })),
       ticks: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 12 })),
@@ -203,5 +204,22 @@ describe("kairos/testing POC end-to-end", () => {
       ),
     );
     expect(result._tag).toBe("Passed");
+
+    // Throw inside buildAndRun MUST produce Falsified with shrunkInput (NEVER Die)!
+    const NumSchema = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 200 }));
+    const failRes = await Effect.runPromise(
+      checkWorldProperty(
+        Arbitrary.schema(NumSchema),
+        (n) => {
+          if (n >= 50) throw new Error("sys boom");
+          return buildArenaWorld(1);
+        },
+        { runs: 50, seed: 7 },
+      ),
+    );
+    expect(failRes._tag).toBe("Falsified");
+    if (failRes._tag === "Falsified") {
+      expect(failRes.shrunkInput).toBe(50);
+    }
   });
 });

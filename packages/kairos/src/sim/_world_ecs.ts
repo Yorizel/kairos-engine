@@ -5,9 +5,7 @@ import { entityId, type EntityId } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
 import {
   FNV_OFFSET_BASIS,
-  fnvMixString,
   fnvMixU32,
-  fnvMixU53,
   hashSnapshotViews,
   readonlyNumericView,
   type ReadonlyNumericView,
@@ -23,7 +21,7 @@ import {
   makeLiveWriteColumn,
   type LiveColumnBacking,
 } from "./_storage.ts";
-import type { TagLeasePool } from "./_window_leases.ts";
+import type { TagLeasePool, TimedTagPool } from "./_window_leases.ts";
 import type { ActionRuntime } from "./actions.ts";
 import type { SimClock } from "./clock.ts";
 import {
@@ -35,6 +33,7 @@ import {
   type WriteNumericColumn,
 } from "./columns.ts";
 import type { IntentScheduler } from "./intents.ts";
+import type { CommandQueue } from "./prefab.ts";
 import type { SpatialIndex, TransformAccess } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
 import type { EntityQuerySpec, EntityQueryView, TickEvents, TickIntentView } from "./system.ts";
@@ -289,37 +288,11 @@ export interface SnapshotInputs {
   readonly spatial: SpatialIndex;
   readonly tags: RefTagSet;
   readonly leasePool: TagLeasePool;
+  readonly timedTags: TimedTagPool;
   readonly stats: StatStore;
   readonly actions: ActionRuntime;
   readonly intents: IntentScheduler;
-  readonly locks: ReadonlyMap<number, ReadonlyMap<string, number>>;
-}
-
-const compareStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
-function hashLocks(
-  h: number,
-  entities: Uint32Array,
-  count: number,
-  locks: ReadonlyMap<number, ReadonlyMap<string, number>>,
-  nowTick: number,
-): number {
-  let acc = h;
-  for (let i = 0; i < count; i += 1) {
-    const perAction = locks.get(entities[i] ?? 0);
-    if (perAction === undefined || perAction.size === 0) {
-      acc = fnvMixU32(acc, 0);
-      continue;
-    }
-    const activeNames = Array.from(perAction.keys())
-      .filter((name) => (perAction.get(name) ?? 0) > nowTick)
-      .toSorted(compareStr);
-    acc = fnvMixU32(acc, activeNames.length);
-    for (const name of activeNames) {
-      acc = fnvMixU53(fnvMixString(acc, name), perAction.get(name) ?? 0);
-    }
-  }
-  return acc;
+  readonly commands: CommandQueue;
 }
 
 export function buildEcsSnapshot(inp: SnapshotInputs): ReadonlySnapshot {
@@ -349,10 +322,11 @@ export function buildEcsSnapshot(inp: SnapshotInputs): ReadonlySnapshot {
   extraHash = inp.spatial.hashState(extraHash, s.hashScratch);
   extraHash = inp.tags.hashState(extraHash, s.entities, s.count);
   extraHash = inp.leasePool.hashState(extraHash, inp.tags);
+  extraHash = inp.timedTags.hashState(extraHash, inp.tags);
   extraHash = inp.stats.hashState(extraHash, s.entities, s.count, s.hashScratch);
   extraHash = inp.actions.hashState(extraHash, s.entities.subarray(0, s.count), s.hashScratch);
   extraHash = inp.intents.hashState(extraHash, s.hashScratch);
-  extraHash = hashLocks(extraHash, s.entities, s.count, inp.locks, inp.clock.tick);
+  extraHash = inp.commands.hashState(extraHash, s.hashScratch);
   return {
     tick: inp.clock.tick,
     stateHash: hashSnapshotViews(inp.clock.tick, s.count, entityView, views, extraHash),

@@ -40,8 +40,10 @@ export interface StatStore {
   remove(entity: EntityId): void;
   setBase(entity: EntityId, stat: string, value: number): void;
   setLocal(entity: EntityId, stat: string, value: number): void;
-  addModifier(entity: EntityId, modifier: StatModifier): void;
+  validateModifier(modifier: StatModifier): void;
+  addModifier(entity: EntityId, modifier: StatModifier): number;
   removeModifier(entity: EntityId, source: string): number;
+  removeModifierById(entity: EntityId, modId: number): boolean;
   addConversion(conversion: Conversion): void;
   evaluate(entity: EntityId): void;
   evaluateAll(entities: Uint32Array, count: number): void;
@@ -105,7 +107,10 @@ function removeSourceMods(state: EntityStats, statCount: number, source: string)
   return removed;
 }
 
-function addValidatedModifier(graph: StatGraph, state: EntityStats, modifier: StatModifier): void {
+function resolveValidatedModifier(
+  graph: StatGraph,
+  modifier: StatModifier,
+): { readonly statIdx: number; readonly toIdx: number } {
   if (modifier.source.trim().length === 0 || !Number.isFinite(modifier.value)) throw new RangeError("Invalid StatModifier");
   const statIdx = graph.indexOf(modifier.stat);
   let toIdx = statIdx;
@@ -116,8 +121,21 @@ function addValidatedModifier(graph: StatGraph, state: EntityStats, modifier: St
       throw new RangeError(`Invalid ${modifier.kind}: no path "${graph.names[statIdx] ?? ""}" -> "${graph.names[toIdx] ?? ""}"`);
     }
   }
-  state.modsByStat[statIdx]?.push({ source: modifier.source, statIdx, toIdx, kind: modifier.kind, value: modifier.value });
-  state.dirty = true;
+  return { statIdx, toIdx };
+}
+
+function removeModById(state: EntityStats, statCount: number, modId: number): boolean {
+  for (let s = 0; s < statCount; s += 1) {
+    const list = state.modsByStat[s];
+    if (list === undefined) continue;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i]?.id === modId) {
+        list.splice(i, 1);
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function addValidatedConversion(
@@ -193,6 +211,7 @@ export function makeStatStore(
   const statCount = graph.names.length;
   const entities = new Map<number, EntityStats>();
   const convsByStat: CompiledConversion[][] = Array.from({ length: statCount }, () => []);
+  let nextModId = 1;
   const sc: StatScratch = {
     postFlat: new Float64Array(statCount),
     convertIn: new Float64Array(statCount),
@@ -234,14 +253,30 @@ export function makeStatStore(
       state.local[graph.indexOf(stat)] = value;
       state.dirty = true;
     },
-    addModifier: (entity, modifier) => {
-      addValidatedModifier(graph, stateOf(entity), modifier);
+    validateModifier(modifier): void {
+      resolveValidatedModifier(graph, modifier);
+    },
+    addModifier(entity, modifier): number {
+      const { statIdx, toIdx } = resolveValidatedModifier(graph, modifier);
+      const state = stateOf(entity);
+      const id = nextModId;
+      nextModId = nextModId === 0xffff_ffff ? 1 : nextModId + 1;
+      state.modsByStat[statIdx]?.push({ id, source: modifier.source, statIdx, toIdx, kind: modifier.kind, value: modifier.value });
+      state.dirty = true;
+      return id;
     },
     removeModifier(entity, source): number {
       const state = entities.get(entity);
       if (state === undefined) return 0;
       const removed = removeSourceMods(state, statCount, source);
       if (removed > 0) state.dirty = true;
+      return removed;
+    },
+    removeModifierById(entity, modId): boolean {
+      const state = entities.get(entity);
+      if (state === undefined) return false;
+      const removed = removeModById(state, statCount, modId);
+      if (removed) state.dirty = true;
       return removed;
     },
     addConversion: (conversion) => {

@@ -45,6 +45,7 @@ export interface CompiledConversion {
 }
 
 export interface CompiledModifier {
+  readonly id: number;
   readonly source: string;
   readonly statIdx: number;
   readonly toIdx: number;

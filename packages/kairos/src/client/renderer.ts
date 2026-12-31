@@ -1,5 +1,6 @@
 // kairos/client/renderer — WebGPU-first Three.js r188 renderer (Reversed-Z, safe device-lost) & generation-safe RenderLoop.
 
+import { Predicate } from "effect";
 import type { PerspectiveCamera, Scene } from "three";
 import { WebGPURenderer } from "three/webgpu";
 
@@ -24,9 +25,7 @@ export interface KairosRenderer {
 
 function detectBackend(renderer: WebGPURenderer): RendererBackend {
   const backend: unknown = renderer.backend;
-  if (typeof backend === "object" && backend !== null && "isWebGPUBackend" in backend && backend.isWebGPUBackend === true) {
-    return "webgpu";
-  }
+  if (Predicate.isObject(backend) && backend.isWebGPUBackend === true) return "webgpu";
   return "webgl2";
 }
 

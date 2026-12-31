@@ -1,10 +1,19 @@
-// kairos/sim/plugin — Declarative PluginDef data spec consumed directly by makeWorld({ plugins }) (no version field, zero cycle!).
+// kairos/sim/plugin — Declarative PluginDef (tags, stats, actions, prefabs, declarative cues table, components, systems).
 
+import type { SocketId } from "../protocol/ids.ts";
 import type { ActionDef } from "./actions.ts";
 import type { AnyComponentDef } from "./columns.ts";
+import type { PrefabDef } from "./prefab.ts";
 import type { Conversion, StatDef, StatEdge } from "./stats.ts";
 import type { SystemDef } from "./system.ts";
 import type { InteractionRule } from "./tags.ts";
+
+export interface PluginCueRule {
+  readonly on: "on_window" | "on_tag_enter" | "on_contact";
+  readonly key: string;
+  readonly cueId: string;
+  readonly socket?: SocketId;
+}
 
 export interface PluginDef {
   readonly id: string;
@@ -15,8 +24,8 @@ export interface PluginDef {
   readonly statEdges?: ReadonlyArray<StatEdge>;
   readonly conversions?: ReadonlyArray<Conversion>;
   readonly actions?: ReadonlyArray<ActionDef>;
-  readonly sequences?: ReadonlyArray<string>;
-  readonly sequenceEdges?: ReadonlyArray<readonly [string, string]>;
+  readonly prefabs?: ReadonlyArray<PrefabDef>;
+  readonly cues?: ReadonlyArray<PluginCueRule>;
   readonly components?: ReadonlyArray<AnyComponentDef>;
   readonly systems?: ReadonlyArray<SystemDef>;
 }

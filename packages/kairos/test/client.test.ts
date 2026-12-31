@@ -6,10 +6,13 @@ import { defineApp } from "kairos/cli/app";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { intersectHorizontalPlane, makeInputRouter } from "kairos/client/input";
-import { makeVisualPool, makeVolumeOverlay } from "kairos/client/scene";
+import { makeCuePresenter, makeVisualPool, makeVolumeOverlay } from "kairos/client/scene";
+import { cueBinding } from "kairos/protocol/cue";
 import { controllerId, entityId, lit, simTick, socketId } from "kairos/protocol/ids";
 import type { IntentEnvelope } from "kairos/protocol/intent";
-import { BoxGeometry, BufferGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene } from "three";
+import { Transform } from "kairos/sim/columns";
+import { makeWorld } from "kairos/sim/world";
+import { BoxGeometry, BufferGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, Scene } from "three";
 import { parseKairosCli } from "../src/cli/main.ts";
 import { buildWebTarget, renderAppHtml } from "../src/cli/web.ts";
 
@@ -34,7 +37,7 @@ describe("kairos/client/fx-clock", () => {
 });
 
 describe("kairos/client/camera", () => {
-  test("separates CameraPose from InputBasis with latch and stays stable under dt=0.1 hitch", () => {
+  test("separates CameraPose from InputBasis with latch and stays stable under dt=0.1 hitch with generic spring/wave", () => {
     const basePose: CameraPose = {
       position: { x: 100, y: 12, z: 110 },
       target: { x: 100, y: 0, z: 100 },
@@ -64,11 +67,16 @@ describe("kairos/client/camera", () => {
     stack.releaseInputBasis();
     expect(stack.inputBasis.forwardX).toBeCloseTo(-1, 6);
 
-    stack.addImpulse(5, 0, 0, 180, 22);
-    stack.addOscillation(0.5, 20, 10);
+    stack.addSpringOffset({ x: 5, stiffness: 180, damping: 22 });
+    stack.addWave({ amplitude: 0.5, frequencyHz: 20, decay: 10 });
     let last = stack.step(rotatedPose, 0.1);
     for (let i = 0; i < 20; i += 1) last = stack.step(rotatedPose, 0.1);
     expect(Math.abs(last.position.x - rotatedPose.position.x)).toBeLessThan(0.05);
+
+    // High damping (6000) stays clamped & finite over 4 seconds!
+    stack.addSpringOffset({ x: 5, stiffness: 180, damping: 6000 });
+    for (let i = 0; i < 40; i += 1) last = stack.step(rotatedPose, 0.1);
+    expect(Number.isFinite(last.position.x) && Math.abs(last.position.x - rotatedPose.position.x) < 0.05).toBe(true);
 
     const threeCam = new PerspectiveCamera(45, 16 / 9);
     syncThreeCamera(p1, threeCam);
@@ -79,13 +87,14 @@ describe("kairos/client/camera", () => {
 });
 
 describe("kairos/client/input", () => {
-  test("maps arbitrary bindings, guards IME keydown only, releases held keys on clearKeys, and projects ray-plane", () => {
+  test("stamps optional 3D worldPoint and bufferTicks, guards IME keydown only, releases held keys on clearKeys", () => {
     const router = makeInputRouter({
       controller: controllerId(1),
-      discrete: [{ code: "KeyJ", actionId: "act_primary" }],
+      discrete: [{ code: "KeyJ", actionId: "act_primary", bufferTicks: 5 }],
       axes: [{ axisId: "move", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS" }],
     });
 
+    router.setWorldPoint({ x: 7, y: 0, z: -3 });
     router.setKey("KeyJ", true, simTick(0), true);
     const collected: IntentEnvelope[] = [];
     expect(router.drain((env) => { collected.push(env); })).toBe(0);
@@ -94,25 +103,32 @@ describe("kairos/client/input", () => {
     router.setKey("KeyW", true, simTick(1), false);
     router.sampleAxes(simTick(1), { forwardX: 0, forwardZ: -1, rightX: 1, rightZ: 0 });
     expect(router.drain((env) => { collected.push(env); })).toBe(2);
-    expect(collected[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: true });
-    expect(collected[1]?.intent).toEqual({ kind: "analog", axisId: "move", x: 0, y: -1, magnitude: 1 });
+    expect(collected[0]?.bufferTicks).toBe(5);
+    expect(collected[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: true, point: { x: 7, y: 0, z: -3 } });
+    expect(collected[1]?.intent).toEqual({ kind: "analog", axisId: "move", x: 0, y: -1, magnitude: 1, point: { x: 7, y: 0, z: -3 } });
 
     const released: IntentEnvelope[] = [];
     router.clearKeys(simTick(2));
     expect(router.drain((env) => { released.push(env); })).toBe(1);
-    expect(released[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: false });
+    expect(released[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: false, point: { x: 7, y: 0, z: -3 } });
 
     const intersect = intersectHorizontalPlane({ x: 0, y: 10, z: 0 }, { x: 0.5, y: -1, z: 0 }, 0);
     expect(intersect).toEqual({ x: 5, y: 0, z: 0 });
   });
 });
 
-describe("kairos/client/scene (VisualPool + VolumeOverlay +Z alignment)", () => {
-  test("manages sockets, VisibilityMask, base-preserving emissive pulse, and +Z aligned Cone overlay", () => {
+describe("kairos/client/scene (generic param springs + declarative CuePresenter + VolumeOverlay +Z)", () => {
+  test("drives generic VisualParam springs via CuePresenter reading ReadonlySnapshot + CueQueue and renders +Z Cone", () => {
     const scene = new Scene();
     const pool = makeVisualPool(scene);
     const fx = makeFxClock();
-    const e = entityId(1);
+    const world = makeWorld();
+    const e = world.spawn();
+    const slot = world.slotOf(e);
+    if (slot !== undefined) {
+      world.write(Transform.fields.x).set(slot, 15);
+      world.write(Transform.fields.z).set(slot, 12);
+    }
 
     const root = new Group();
     const mat = new MeshStandardMaterial({ color: 0x8899aa, emissive: 0xffffff, emissiveIntensity: 0.5 });
@@ -133,15 +149,29 @@ describe("kairos/client/scene (VisualPool + VolumeOverlay +Z alignment)", () => 
     expect(body.visible).toBe(true);
     expect(crest.visible).toBe(false);
 
-    pool.setTransform(e, { x: 15, y: 0, z: 12, yaw: Math.PI / 4 });
+    // Declarative cueId -> generic visual actions reading ReadonlySnapshot + CueQueue!
+    const presenter = makeCuePresenter(
+      {
+        "vfx.flash": [
+          { kind: "paramSpring", on: "source", param: "emissive", peak: 2.0, decay: 12 },
+          { kind: "paramSpring", on: "source", param: "scaleX", peak: 1.3, decay: 12 },
+          { kind: "timeScale", on: "source", scale: 0, durationSec: 0.05 },
+        ],
+      },
+      { visuals: pool, fxClock: fx },
+    );
+    world.cues.emit({ binding: cueBinding("on_event", "k", "vfx.flash"), source: e });
+    expect(presenter.present(world.cues, world.snapshot())).toBe(3);
     expect(root.position.x).toBeCloseTo(15, 6);
     expect(root.position.z).toBeCloseTo(12, 6);
-
-    pool.triggerScaleSpring(e, 1.3, 0.8, 1.3, 12);
-    pool.triggerEmissivePulse(e, 2.0, 12);
     expect(mat.emissiveIntensity).toBeCloseTo(2.5, 6);
-    pool.stepPresentation(fx, 1.0);
+    expect(root.scale.x).toBeCloseTo(1.3, 6);
+    expect(fx.entityScale(e)).toBe(0);
+
+    const frameDt = fx.advance(1.0);
+    pool.stepPresentation(fx, frameDt);
     expect(mat.emissiveIntensity).toBeCloseTo(0.5, 6);
+    expect(root.scale.x).toBeCloseTo(1, 6);
 
     const overlay = makeVolumeOverlay(scene);
     overlay.show({
@@ -153,6 +183,9 @@ describe("kairos/client/scene (VisualPool + VolumeOverlay +Z alignment)", () => 
     const coneMesh = scene.children.find((obj): obj is Mesh => obj instanceof Mesh);
     expect(coneMesh).toBeDefined();
     if (coneMesh !== undefined && coneMesh.geometry instanceof BufferGeometry) {
+      // VolumeOverlay MUST use MeshBasicMaterial with fog: false!
+      expect(coneMesh.material instanceof MeshBasicMaterial).toBe(true);
+      if (coneMesh.material instanceof MeshBasicMaterial) expect(coneMesh.material.fog).toBe(false);
       const posAttr = coneMesh.geometry.getAttribute("position");
       let maxZ = -999;
       let minZ = 999;
@@ -164,6 +197,31 @@ describe("kairos/client/scene (VisualPool + VolumeOverlay +Z alignment)", () => 
       expect(maxZ).toBeGreaterThan(3.5);
       expect(minZ).toBeGreaterThanOrEqual(-1e-5);
     }
+
+    // MUST-FIX #14: shared material ref-counted restore, mid-flash detach restore, and authored rest scale!
+    const sharedMat = new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.5 });
+    const gA = new Group();
+    gA.scale.set(2, 2, 2);
+    gA.add(new Mesh(new BoxGeometry(1, 1, 1), sharedMat));
+    const gB = new Group();
+    gB.add(new Mesh(new BoxGeometry(1, 1, 1), sharedMat));
+    const ea = entityId(10);
+    const eb = entityId(11);
+    pool.attach(ea, gA);
+    pool.attach(eb, gB);
+    pool.setParamSpring(ea, "scaleX", 3.0, 20);
+    pool.setParamSpring(ea, "emissive", 2.0, 20);
+    pool.setParamSpring(eb, "emissive", 2.0, 20);
+    expect(sharedMat.emissiveIntensity).toBeCloseTo(2.5, 6);
+    pool.detach(eb); // detaching B while A still flashes keeps A's flash, then stepping restores to 0.5!
+    const dt2 = fx.advance(1.0);
+    pool.stepPresentation(fx, dt2);
+    expect(sharedMat.emissiveIntensity).toBeCloseTo(0.5, 6);
+    expect(gA.scale.x).toBeCloseTo(2, 6); // authored scale=2 preserved!
+
+    pool.setParamSpring(ea, "emissive", 2.0, 20);
+    pool.detach(ea); // detaching mid-flash restores immediately!
+    expect(sharedMat.emissiveIntensity).toBeCloseTo(0.5, 6);
 
     overlay.clear();
     expect(overlay.activeCount).toBe(0);

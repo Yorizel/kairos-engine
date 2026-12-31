@@ -90,7 +90,7 @@ function checkF32Value(n: number, raw: number): number {
   return n;
 }
 
-function validateColumnValue(kind: ColumnKind, value: number): number {
+export function validateColumnValue(kind: ColumnKind, value: number): number {
   const n = Object.is(value, -0) ? 0 : value;
   if (!Number.isFinite(n)) throw new RangeError(`Non-finite column write: ${String(value)}`);
   switch (kind) {
@@ -170,6 +170,25 @@ export function copySlot(data: NumericTypedArray, stride: number, fromSlot: Dens
   const src = fromSlot * stride;
   const dst = toSlot * stride;
   for (let lane = 0; lane < stride; lane += 1) data[dst + lane] = data[src + lane] ?? 0;
+}
+
+export function saturateColumnValue(kind: ColumnKind, raw: number): number {
+  const n = Object.is(raw, -0) ? 0 : raw;
+  switch (kind) {
+    case "f32":
+    case "f64":
+    case "vec3":
+      return n;
+    case "u8":
+      return Math.max(0, Math.min(0xff, Math.round(n)));
+    case "u16":
+      return Math.max(0, Math.min(0xffff, Math.round(n)));
+    case "u32":
+    case "entity":
+      return Math.max(0, Math.min(0xffff_ffff, Math.round(n)));
+    case "i32":
+      return Math.max(-0x8000_0000, Math.min(0x7fff_ffff, Math.round(n)));
+  }
 }
 
 export function clearSlot(data: NumericTypedArray, stride: number, slot: DenseSlot): void {

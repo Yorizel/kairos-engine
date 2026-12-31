@@ -1,23 +1,19 @@
-// kairos/sim/actions — Phased ActionPatch profiles, ActionDef, ActiveWindow (limitPerTarget), zero-alloc SoA ActionRuntime.
+// kairos/sim/actions — Minimal 100% genre-agnostic ActionDef, generic path-based ActionPatch, and zero-alloc SoA ActionRuntime.
 
 import type { EntityId, SimTick } from "../protocol/ids.ts";
-import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
+import { isValidVolumeShape } from "../protocol/volume.ts";
 import {
   compileProfile,
-  PATCH_PHASE_BASE,
-  PATCH_PHASE_CONTACT,
-  PATCH_PHASE_DELIVERY,
-  PATCH_PHASE_EFFECTS,
-  PATCH_PHASE_VOLUME,
+  validateActionDef,
   validateActionPatch,
+  validateProfileTags,
   type ActionDef,
-  type ActionDelivery,
   type ActionPatch,
   type ActiveWindow,
-  type ActiveWindowSpec,
-  type CompiledAction,
+  type ActiveWindowInput,
   type CompiledProfile,
-  type ContactHook,
+  type PatchOp,
+  type PatchOpKind,
 } from "./_action_patch.ts";
 import {
   advanceActivePool,
@@ -27,118 +23,103 @@ import {
   makeActivePool,
   type WindowHooks,
 } from "./_action_pool.ts";
+import { validateEffectOp, type EffectOp } from "./effects.ts";
 import type { StatModifier } from "./stats.ts";
+import type { TagQuery } from "./tags.ts";
 
 export {
   compileProfile,
-  PATCH_PHASE_BASE,
-  PATCH_PHASE_CONTACT,
-  PATCH_PHASE_DELIVERY,
-  PATCH_PHASE_EFFECTS,
-  PATCH_PHASE_VOLUME,
+  validateActionDef,
+  validateProfileTags,
   type ActionDef,
-  type ActionDelivery,
   type ActionPatch,
   type ActiveWindow,
-  type ActiveWindowSpec,
-  type CompiledAction,
+  type ActiveWindowInput,
   type CompiledProfile,
-  type ContactHook,
+  type PatchOp,
+  type PatchOpKind,
   type WindowHooks,
 };
 
 export const MAX_ACTION_WINDOWS = 32;
 
-export interface ActionSpec {
+export interface ActionInput {
   readonly id: string;
   readonly duration: number;
-  readonly windows: ReadonlyArray<ActiveWindowSpec>;
-  readonly lockTicks?: number;
-  readonly delivery?: ActionDelivery;
-  readonly volume?: VolumeShape;
-  readonly cardinality?: number;
-  readonly magnitudeScale?: number;
-  readonly resourceScale?: number;
-  readonly contactHooks?: ReadonlyArray<ContactHook>;
+  readonly gate?: TagQuery;
   readonly grantTags?: ReadonlyArray<string>;
-  readonly blockedByTags?: ReadonlyArray<string>;
+  readonly params?: Readonly<Record<string, number>>;
+  readonly windows: ReadonlyArray<ActiveWindowInput>;
+  readonly effects?: ReadonlyArray<EffectOp>;
   readonly statModifiers?: ReadonlyArray<StatModifier>;
-  readonly slotCapacity?: number;
 }
 
 export interface ActionRuntime {
   readonly defaultProfile: CompiledProfile;
   setProfile(entity: EntityId, profile: CompiledProfile | undefined): void;
   profileOf(entity: EntityId): CompiledProfile;
-  compiledAction(entity: EntityId, actionId: string): CompiledAction | undefined;
+  compiledAction(entity: EntityId, actionId: string): ActionDef | undefined;
   start(entity: EntityId, actionId: string, tick: SimTick): void;
   cancel(entity: EntityId, tick: SimTick): void;
   advance(tick: SimTick): void;
   isActive(entity: EntityId): boolean;
   activeAction(entity: EntityId): string | undefined;
+  activeDef(entity: EntityId): ActionDef | undefined;
+  activeGen(entity: EntityId): number;
   recordWindowTarget(entity: EntityId, windowIndex: number, target: EntityId): boolean;
   hashState(h: number, entities: Uint32Array, scratch: DataView): number;
 }
 
-function validateWindows(windows: ReadonlyArray<ActiveWindowSpec>, duration: number, id: string): ActiveWindow[] {
-  if (windows.length > MAX_ACTION_WINDOWS) {
-    throw new RangeError(`Action "${id}" exceeds max ${String(MAX_ACTION_WINDOWS)} windows`);
-  }
-  const out: ActiveWindow[] = [];
-  for (const w of windows) {
-    if (w.key.trim().length === 0) throw new RangeError("Invalid ActiveWindow key");
-    if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0 || w.toTick < w.fromTick || w.toTick > duration) {
-      throw new RangeError(`Invalid ActiveWindow bounds on "${w.key}"`);
-    }
-    const lim = w.limitPerTarget ?? 1;
-    if (!Number.isInteger(lim) || lim <= 0) throw new RangeError(`Invalid limitPerTarget on "${w.key}"`);
-    out.push({ key: w.key, fromTick: w.fromTick, toTick: w.toTick, grantTags: w.grantTags ?? [], limitPerTarget: lim });
-  }
-  return out;
-}
-
-function validateActionBounds(spec: ActionSpec): void {
-  if (spec.cardinality !== undefined && (!Number.isInteger(spec.cardinality) || spec.cardinality <= 0)) {
-    throw new RangeError(`Invalid cardinality on "${spec.id}"`);
-  }
-  if (spec.magnitudeScale !== undefined && (!Number.isFinite(spec.magnitudeScale) || spec.magnitudeScale <= 0)) {
-    throw new RangeError(`Invalid magnitudeScale on "${spec.id}"`);
-  }
-  if (spec.resourceScale !== undefined && (!Number.isFinite(spec.resourceScale) || spec.resourceScale < 0)) {
-    throw new RangeError(`Invalid resourceScale on "${spec.id}"`);
-  }
-  if (spec.slotCapacity !== undefined && (!Number.isInteger(spec.slotCapacity) || spec.slotCapacity < 0)) {
-    throw new RangeError(`Invalid slotCapacity on "${spec.id}"`);
+function checkWindowBounds(w: ActiveWindowInput, duration: number): void {
+  if (w.key.trim().length === 0) throw new RangeError("Invalid ActiveWindow key");
+  if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0 || w.toTick < w.fromTick || w.toTick > duration) {
+    throw new RangeError(`Invalid ActiveWindow bounds on "${w.key}"`);
   }
 }
 
-function buildActionDefaults(spec: ActionSpec, lockTicks: number): ActionDef {
+function validateOneWindow(w: ActiveWindowInput, duration: number): ActiveWindow {
+  checkWindowBounds(w, duration);
+  const lim = w.limitPerTarget ?? 1;
+  if (!Number.isInteger(lim) || lim <= 0) throw new RangeError(`Invalid limitPerTarget on "${w.key}"`);
+  if (w.volume !== undefined && !isValidVolumeShape(w.volume)) throw new RangeError(`Invalid window volume on "${w.key}"`);
+  for (const ef of w.effects ?? []) validateEffectOp(ef);
   return {
-    id: spec.id,
-    duration: spec.duration,
-    lockTicks,
-    windows: validateWindows(spec.windows, spec.duration, spec.id),
-    delivery: spec.delivery ?? { kind: "direct" },
-    volume: spec.volume,
-    cardinality: spec.cardinality ?? 1,
-    magnitudeScale: spec.magnitudeScale ?? 1,
-    resourceScale: spec.resourceScale ?? 1,
-    contactHooks: spec.contactHooks ?? [],
-    grantTags: spec.grantTags ?? [],
-    blockedByTags: spec.blockedByTags ?? [],
-    statModifiers: spec.statModifiers ?? [],
-    slotCapacity: spec.slotCapacity ?? 4,
+    key: w.key,
+    fromTick: w.fromTick,
+    toTick: w.toTick,
+    grantTags: w.grantTags ?? [],
+    ...(w.volume === undefined ? {} : { volume: w.volume }),
+    limitPerTarget: lim,
+    effects: w.effects ?? [],
   };
 }
 
-export function defineAction(spec: ActionSpec): ActionDef {
+function validateWindows(windows: ReadonlyArray<ActiveWindowInput>, duration: number, id: string): ActiveWindow[] {
+  if (windows.length > MAX_ACTION_WINDOWS) {
+    throw new RangeError(`Action "${id}" exceeds max ${String(MAX_ACTION_WINDOWS)} windows`);
+  }
+  return windows.map((w) => validateOneWindow(w, duration));
+}
+
+export function defineAction(spec: ActionInput): ActionDef {
   if (spec.id.trim().length === 0) throw new RangeError(`Invalid action id: "${spec.id}"`);
   if (!Number.isInteger(spec.duration) || spec.duration <= 0) throw new RangeError(`Invalid action duration: ${String(spec.duration)}`);
-  const lockTicks = spec.lockTicks ?? 0;
-  if (!Number.isInteger(lockTicks) || lockTicks < 0) throw new RangeError(`Invalid lockTicks: ${String(lockTicks)}`);
-  if (spec.volume !== undefined && !isValidVolumeShape(spec.volume)) throw new RangeError(`Invalid volume on "${spec.id}"`);
-  validateActionBounds(spec);
-  return buildActionDefaults(spec, lockTicks);
+  const params: Record<string, number> = {};
+  for (const [k, v] of Object.entries(spec.params ?? {})) {
+    if (k.trim().length === 0 || !Number.isFinite(v)) throw new RangeError(`Invalid action param "${k}" on "${spec.id}"`);
+    params[k] = v;
+  }
+  for (const ef of spec.effects ?? []) validateEffectOp(ef);
+  return {
+    id: spec.id,
+    duration: spec.duration,
+    ...(spec.gate === undefined ? {} : { gate: spec.gate }),
+    grantTags: spec.grantTags ?? [],
+    params,
+    windows: validateWindows(spec.windows, spec.duration, spec.id),
+    effects: spec.effects ?? [],
+    statModifiers: spec.statModifiers ?? [],
+  };
 }
 
 export function definePatch(patch: ActionPatch): ActionPatch {
@@ -156,7 +137,7 @@ export function makeActionRuntime(
   const profiles = new Map<number, CompiledProfile>();
   const pool = makeActivePool(cap, hooks);
 
-  function resolveAction(entity: EntityId, actionId: string): CompiledAction | undefined {
+  function resolveAction(entity: EntityId, actionId: string): ActionDef | undefined {
     const profile = profiles.get(entity) ?? defaultProfile;
     return profile.has(actionId) ? profile.action(actionId) : undefined;
   }
@@ -212,6 +193,14 @@ export function makeActionRuntime(
     activeAction(entity): string | undefined {
       const slot = pool.slotByEntity.get(entity);
       return slot === undefined ? undefined : pool.actionRefs[slot]?.id;
+    },
+    activeDef(entity): ActionDef | undefined {
+      const slot = pool.slotByEntity.get(entity);
+      return slot === undefined ? undefined : pool.actionRefs[slot];
+    },
+    activeGen(entity): number {
+      const slot = pool.slotByEntity.get(entity);
+      return slot === undefined ? 0 : (pool.genArr[slot] ?? 0);
     },
     recordWindowTarget(entity, windowIndex, target): boolean {
       const slot = pool.slotByEntity.get(entity);

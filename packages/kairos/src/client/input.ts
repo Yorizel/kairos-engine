@@ -8,6 +8,7 @@ import type { InputBasis } from "./camera.ts";
 export interface DiscreteBinding {
   readonly code: string;
   readonly actionId: string;
+  readonly bufferTicks?: number;
 }
 
 export interface AxisBinding {
@@ -27,8 +28,10 @@ export interface InputRouterOptions {
 export interface InputRouter {
   setKey(code: string, pressed: boolean, tick: SimTick, isComposing?: boolean): void;
   setPointerNdc(ndcX: number, ndcY: number): void;
+  setWorldPoint(point: Vec3 | undefined): void;
   readonly pointerNdcX: number;
   readonly pointerNdcY: number;
+  readonly worldPoint: Vec3 | undefined;
   sampleAxes(tick: SimTick, basis?: InputBasis): void;
   drain(visit: (envelope: IntentEnvelope) => void): number;
   clearKeys(tick?: SimTick): void;
@@ -117,8 +120,8 @@ function attachInputListeners(
 }
 
 export function makeInputRouter(options: InputRouterOptions): InputRouter {
-  const discreteByCode = new Map<string, string>();
-  for (const b of options.discrete ?? []) discreteByCode.set(b.code, b.actionId);
+  const discreteByCode = new Map<string, DiscreteBinding>();
+  for (const b of options.discrete ?? []) discreteByCode.set(b.code, b);
   const axes = options.axes ?? [];
 
   const held = new Set<string>();
@@ -126,27 +129,43 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
   let nextSeq = 0;
   let pointerNdcX = 0;
   let pointerNdcY = 0;
+  let worldPoint: Vec3 | undefined;
 
-  function enqueueDiscrete(actionId: string, pressed: boolean, tick: SimTick): void {
-    queue.push({ tick, controller: options.controller, seq: seqNo(nextSeq), intent: { kind: "discrete", actionId, pressed } });
+  function enqueueDiscrete(binding: DiscreteBinding, pressed: boolean, tick: SimTick): void {
+    const pt = worldPoint === undefined ? undefined : { x: worldPoint.x, y: worldPoint.y, z: worldPoint.z };
+    const buf = pressed ? binding.bufferTicks : undefined;
+    queue.push({
+      tick,
+      controller: options.controller,
+      seq: seqNo(nextSeq),
+      intent: pt === undefined ? { kind: "discrete", actionId: binding.actionId, pressed } : { kind: "discrete", actionId: binding.actionId, pressed, point: pt },
+      ...(buf === undefined ? {} : { bufferTicks: buf }),
+    });
     nextSeq = nextSeq === 0xffff_ffff ? 0 : nextSeq + 1;
   }
 
   return {
     setKey(code: string, pressed: boolean, tick: SimTick, isComposing = false): void {
-      // Only ignore keydown during IME composition; always allow keyup so keys never strand!
       if (isComposing && pressed) return;
       const wasHeld = held.has(code);
       if (pressed) held.add(code);
       else held.delete(code);
       if (wasHeld === pressed) return;
-      const actionId = discreteByCode.get(code);
-      if (actionId !== undefined) enqueueDiscrete(actionId, pressed, tick);
+      const binding = discreteByCode.get(code);
+      if (binding !== undefined) enqueueDiscrete(binding, pressed, tick);
     },
     setPointerNdc(ndcX: number, ndcY: number): void {
       if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) return;
       pointerNdcX = ndcX;
       pointerNdcY = ndcY;
+    },
+    setWorldPoint(point: Vec3 | undefined): void {
+      if (point === undefined) {
+        worldPoint = undefined;
+        return;
+      }
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return;
+      worldPoint = { x: point.x, y: point.y, z: point.z };
     },
     get pointerNdcX(): number {
       return pointerNdcX;
@@ -154,7 +173,11 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     get pointerNdcY(): number {
       return pointerNdcY;
     },
+    get worldPoint(): Vec3 | undefined {
+      return worldPoint;
+    },
     sampleAxes(tick: SimTick, basis?: InputBasis): void {
+      const pt = worldPoint === undefined ? undefined : { x: worldPoint.x, y: worldPoint.y, z: worldPoint.z };
       for (const axis of axes) {
         const rx = (held.has(axis.posX) ? 1 : 0) - (held.has(axis.negX) ? 1 : 0);
         const ry = (held.has(axis.posY) ? 1 : 0) - (held.has(axis.negY) ? 1 : 0);
@@ -163,7 +186,14 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
           tick,
           controller: options.controller,
           seq: seqNo(nextSeq),
-          intent: { kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag },
+          intent: {
+            kind: "analog",
+            axisId: axis.axisId,
+            x: projected.x,
+            y: projected.y,
+            magnitude: projected.mag,
+            ...(pt === undefined ? {} : { point: pt }),
+          },
         });
         nextSeq = nextSeq === 0xffff_ffff ? 0 : nextSeq + 1;
       }
@@ -178,8 +208,8 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     clearKeys(tick?: SimTick): void {
       if (tick !== undefined) {
         for (const code of held) {
-          const actionId = discreteByCode.get(code);
-          if (actionId !== undefined) enqueueDiscrete(actionId, false, tick);
+          const binding = discreteByCode.get(code);
+          if (binding !== undefined) enqueueDiscrete(binding, false, tick);
         }
       }
       held.clear();

@@ -1,13 +1,13 @@
 // Internal SoA ActionRuntime active pool & per-window target emission limiter (strictly <= 5 params, zero cycle!).
 
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
-import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
-import type { ActiveWindow, CompiledAction, CompiledProfile } from "./_action_patch.ts";
+import { fnvMixF64, fnvMixU32 } from "../protocol/snapshot.ts";
+import { hashActionDef, type ActionDef, type ActiveWindow, type CompiledProfile } from "./_action_patch.ts";
 import { growF64, growU32 } from "./_storage.ts";
 
 export interface WindowHooks {
-  onActionStart(entity: EntityId, action: CompiledAction, tick: SimTick): void;
-  onActionEnd(entity: EntityId, action: CompiledAction, tick: SimTick): void;
+  onActionStart(entity: EntityId, action: ActionDef, tick: SimTick): void;
+  onActionEnd(entity: EntityId, action: ActionDef, tick: SimTick): void;
   onEnter(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
   onActive(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
   onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
@@ -106,7 +106,7 @@ export interface ActivePool {
   enteredMaskArr: Uint32Array<ArrayBuffer>;
   exitedMaskArr: Uint32Array<ArrayBuffer>;
   genArr: Uint32Array<ArrayBuffer>;
-  readonly actionRefs: Array<CompiledAction | undefined>;
+  readonly actionRefs: Array<ActionDef | undefined>;
   iterEntities: Uint32Array<ArrayBuffer>;
   iterGens: Uint32Array<ArrayBuffer>;
   readonly slotByEntity: Map<number, number>;
@@ -125,7 +125,7 @@ export function makeActivePool(cap: number, hooks: WindowHooks): ActivePool {
     enteredMaskArr: new Uint32Array(cap),
     exitedMaskArr: new Uint32Array(cap),
     genArr: new Uint32Array(cap),
-    actionRefs: new Array<CompiledAction | undefined>(cap).fill(undefined),
+    actionRefs: new Array<ActionDef | undefined>(cap).fill(undefined),
     iterEntities: new Uint32Array(cap),
     iterGens: new Uint32Array(cap),
     slotByEntity: new Map<number, number>(),
@@ -198,7 +198,7 @@ function sameGenSlot(p: ActivePool, entity: EntityId, expectedGen: number): numb
 interface StepTarget {
   readonly entity: EntityId;
   readonly expectedGen: number;
-  readonly action: CompiledAction;
+  readonly action: ActionDef;
   readonly local: number;
   readonly tick: SimTick;
 }
@@ -266,8 +266,9 @@ export function advanceActivePool(p: ActivePool, tick: SimTick): void {
 function hashEntitySlot(p: ActivePool, id: number, h: number, scratch: DataView): number {
   const slot = p.slotByEntity.get(id);
   if (slot === undefined) return fnvMixU32(h, 0);
+  const action = p.actionRefs[slot];
   let acc = fnvMixU32(h, id);
-  acc = fnvMixString(acc, p.actionRefs[slot]?.id ?? "");
+  acc = action === undefined ? fnvMixU32(acc, 0) : hashActionDef(acc, action, scratch);
   acc = fnvMixF64(acc, p.startTickArr[slot] ?? 0, scratch);
   acc = fnvMixU32(acc, p.durationArr[slot] ?? 0);
   acc = fnvMixU32(acc, p.enteredMaskArr[slot] ?? 0);

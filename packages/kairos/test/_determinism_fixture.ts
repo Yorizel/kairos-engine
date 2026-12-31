@@ -1,15 +1,16 @@
-// Shared Bun (JSC) + Node (V8) full-World determinism fixture (returns per-tick StateHash array).
+// Shared Bun (JSC) + Node (V8) full-World determinism fixture for v0.4.0 (timed tags, path patches, 5-op effects, Prefab, CommandQueue, bufferTicks, 3D point).
 
 import { controllerId, lit, seqNo, simTick, socketId } from "../src/protocol/ids.ts";
 import { detAtan2, detCos, detSin } from "../src/protocol/math.ts";
 import { phaseMask } from "../src/protocol/phase.ts";
-import { compileProfile, defineAction, definePatch, PATCH_PHASE_BASE } from "../src/sim/actions.ts";
+import { compileProfile, defineAction, definePatch } from "../src/sim/actions.ts";
 import { Col, Component, Transform } from "../src/sim/columns.ts";
 import { Plugin } from "../src/sim/plugin.ts";
+import { definePrefab } from "../src/sim/prefab.ts";
 import { System } from "../src/sim/system.ts";
 import { makeWorld } from "../src/sim/world.ts";
 
-const Orbit = Component.define("orbit", { speed: Col.f64, contacts: Col.u32 });
+const Orbit = Component.define("orbit", { speed: Col.f64, contacts: Col.u32, owner: Col.entity });
 const ORBIT_QUERY = { all: [Transform, Orbit] };
 const NEAR_SHAPE = lit({ shape: "sphere", radius: 2.5 });
 
@@ -46,13 +47,35 @@ export function runSharedWorldHashes(ticks = 30): number[] {
   const pulse = defineAction({
     id: "pulse",
     duration: 6,
-    lockTicks: 4,
+    gate: { none: ["locked", "halted"] },
     grantTags: ["active"],
-    windows: [{ key: "w", fromTick: 1, toTick: 4, grantTags: ["windowed"], limitPerTarget: 1 }],
+    params: { radius: 2.0 },
+    effects: [{ op: "tag", target: "source", tag: "locked", ticks: 8 }],
+    windows: [
+      {
+        key: "w",
+        fromTick: 1,
+        toTick: 4,
+        grantTags: ["windowed"],
+        volume: { shape: "sphere", radius: 2.0 },
+        limitPerTarget: 1,
+        effects: [{ op: "add", target: "target", field: Orbit.fields.contacts, value: { base: 1, terms: [{ of: "source", stat: "rate", mul: 0 }] } }],
+      },
+    ],
   });
+
+  const dronePrefab = definePrefab({
+    id: "drone",
+    components: [{ component: Orbit, values: { speed: 1.2 } }],
+    tags: ["moving", { tag: "fresh", ticks: 5 }],
+    stats: { raw: 10, rate: 2.5 },
+    phase: phaseMask(0),
+    ownerField: Orbit.fields.owner,
+  });
+
   const plugin = Plugin.make({
     id: "det.shared",
-    tags: ["moving", "active", "windowed", "halted"],
+    tags: ["moving", "active", "windowed", "halted", "locked", "fresh", "boosted"],
     tagEdges: [["windowed", "active"]],
     interactionRules: [{ when: "halted", target: "active", kind: "cancels" }],
     stats: [
@@ -62,33 +85,54 @@ export function runSharedWorldHashes(ticks = 30): number[] {
     statEdges: [{ from: "raw", to: "rate" }],
     conversions: [{ from: "raw", to: "rate", ratio: 0.25 }],
     actions: [pulse],
+    prefabs: [dronePrefab],
+    cues: [
+      { on: "on_window", key: "w", cueId: "vfx.win" },
+      { on: "on_tag_enter", key: "locked", cueId: "vfx.lock" },
+    ],
     components: [Orbit],
     systems: [orbitSystem],
   });
 
-  const w = makeWorld({ seed: 1337, fixedDt: 1 / 60, plugins: [plugin] });
-  const boosted = compileProfile([pulse], [definePatch({ id: "p1", actionId: "pulse", phase: PATCH_PHASE_BASE, durationDelta: 2 })]);
-  const p0 = phaseMask(0);
+  const w = makeWorld({ seed: 1337, fixedDt: 1 / 60, defaultBufferTicks: 3, plugins: [plugin] });
+  const boosted = compileProfile(
+    [pulse],
+    [
+      definePatch({
+        id: "p1",
+        target: "pulse",
+        phase: 10,
+        ops: [
+          { path: "duration", op: "add", value: 2 },
+          { path: "windows.w.volume.radius", op: "mul", value: 1.5 },
+        ],
+      }),
+      definePatch({
+        id: "p_passive",
+        target: "*",
+        phase: 20,
+        ops: [
+          { path: "grantTags", op: "append", value: ["boosted"] },
+          { path: "statModifiers", op: "append", value: [{ source: "p_passive", stat: "rate", kind: "inc", value: 0.2 }] },
+        ],
+      }),
+    ],
+    w.tagGraph,
+  );
 
   for (let i = 0; i < 6; i += 1) {
-    const e = w.spawn();
-    w.attach(e, Orbit);
+    const e = w.spawnPrefab("drone", { x: i * 0.5, z: 0, yaw: 0 });
     const s = w.slotOf(e);
-    if (s !== undefined) {
-      w.write(Transform.fields.x).set(s, i * 0.5);
-      w.write(Orbit.fields.speed).set(s, 0.5 + i * 0.3);
-    }
-    w.spatial.setPhase(e, p0);
+    if (s !== undefined) w.write(Orbit.fields.speed).set(s, 0.5 + i * 0.3);
     w.spatial.setSocket(e, socketId("tip"), { x: 0, y: 0, z: 1 });
-    void w.addTag(e, "moving");
-    w.stats.addModifier(e, { source: "m", stat: "rate", kind: "inc", value: 0.1 * i });
-    if (i % 2 === 0) w.actions.setProfile(e, boosted);
+    if (i % 2 === 0) w.setProfile(e, boosted);
     w.possess(controllerId(i + 1), e);
     w.intents.push({
       tick: simTick(i * 2),
       controller: controllerId(i + 1),
       seq: seqNo(0),
-      intent: lit({ kind: "discrete", actionId: "pulse", pressed: true }),
+      bufferTicks: 4,
+      intent: lit({ kind: "discrete", actionId: "pulse", pressed: true, point: { x: i, y: 0, z: 2 } }),
     });
   }
 

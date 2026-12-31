@@ -45,6 +45,7 @@ export interface RefTagSet {
   matches(entity: EntityId, query: TagQuery): boolean;
   applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>, onCancelBit?: (targetBit: number) => void): void;
   clear(entity: EntityId): void;
+  remove(entity: EntityId): void;
   hashState(h: number, entities: Uint32Array, entityCount: number): number;
 }
 
@@ -201,7 +202,9 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
       if (state === undefined || (state.generations[bit] ?? 0) !== generation) return;
       const current = state.counts[bit] ?? 0;
       if (current > 0) {
-        state.counts[bit] = current - 1;
+        const next = current - 1;
+        state.counts[bit] = next;
+        if (next === 0) state.generations[bit] = ((state.generations[bit] ?? 0) + 1) >>> 0;
         rebuildBits(graph, state);
       }
     },
@@ -248,6 +251,8 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
         }
       }
       state.bits.fill(0);
+    },
+    remove(entity): void {
       entities.delete(entity);
     },
     hashState(h, entityIds, entityCount): number {

@@ -1,4 +1,5 @@
-// kairos/client/scene — Genre-agnostic VisualPool (EntityId->Object3D, Sockets, u32 VisibilityMask, cosmetic scale/emissive springs) & VolumeOverlay (+Z aligned 1:1).
+// kairos/client/scene — Genre-agnostic VisualPool (authored-rest generic parameter springs, ref-counted shared material restore, Sockets, u32 VisibilityMask),
+// VolumeOverlay (MeshBasicMaterial with fog: false so lighting/fog never distort overlay colors, +Z aligned), and declarative CuePresenter.
 
 import {
   BoxGeometry,
@@ -7,6 +8,7 @@ import {
   CylinderGeometry,
   DoubleSide,
   Mesh,
+  MeshBasicMaterial,
   MeshStandardMaterial,
   RingGeometry,
   SphereGeometry,
@@ -15,30 +17,13 @@ import {
   type Scene,
 } from "three";
 import type { EntityId, SocketId } from "../protocol/ids.ts";
+import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
 import type { VolumeShape } from "../protocol/volume.ts";
+import type { CueQueue } from "../sim/_cues.ts";
+import type { CameraStack } from "./camera.ts";
 import type { FxClock } from "./fx-clock.ts";
 
-interface ScaleSpring {
-  sx: number;
-  sy: number;
-  sz: number;
-  decay: number;
-}
-
-interface EmissivePulse {
-  intensity: number;
-  decay: number;
-  readonly targets: ReadonlyArray<{ readonly material: MeshStandardMaterial; readonly baseIntensity: number }>;
-}
-
-interface VisualEntry {
-  readonly entity: EntityId;
-  readonly root: Object3D;
-  readonly sockets: Map<string, Object3D>;
-  readonly subMeshes: Array<{ readonly obj: Object3D; readonly bit: number }>;
-  scaleSpring: ScaleSpring | undefined;
-  emissive: EmissivePulse | undefined;
-}
+export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
 
 export interface VisualPose {
   readonly x: number;
@@ -47,22 +32,46 @@ export interface VisualPose {
   readonly yaw: number;
 }
 
+interface ParamSpring {
+  value: number;
+  rest: number;
+  decay: number;
+}
+
+interface SharedMaterialTrack {
+  readonly baseIntensity: number;
+  readonly deltas: Map<number, number>;
+}
+
+interface VisualEntry {
+  readonly entity: EntityId;
+  readonly root: Object3D;
+  readonly sockets: Map<string, Object3D>;
+  readonly subMeshes: Array<{ readonly obj: Object3D; readonly bit: number }>;
+  readonly springs: Map<VisualParam, ParamSpring>;
+  readonly restScaleX: number;
+  readonly restScaleY: number;
+  readonly restScaleZ: number;
+  materials: ReadonlyArray<MeshStandardMaterial> | undefined;
+  baseY: number;
+}
+
 export interface VisualPool {
   attach(entity: EntityId, root: Object3D): void;
   detach(entity: EntityId): void;
   get(entity: EntityId): Object3D | undefined;
   setTransform(entity: EntityId, pose: VisualPose): void;
+  syncFromSnapshot(snapshot: ReadonlySnapshot): void;
   registerSocket(entity: EntityId, socket: SocketId, anchor: Object3D): void;
   attachToSocket(entity: EntityId, socket: SocketId, child: Object3D): void;
   registerSubMesh(entity: EntityId, subMesh: Object3D, zoneBit: number): void;
   setVisibilityMask(entity: EntityId, maskU32: number): void;
-  triggerScaleSpring(entity: EntityId, sx: number, sy: number, sz: number, decay?: number): void;
-  triggerEmissivePulse(entity: EntityId, intensity: number, decay?: number): void;
+  setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay?: number): void;
   stepPresentation(fxClock: FxClock, frameDtSec: number): void;
   dispose(): void;
 }
 
-function collectUniqueStandardMaterials(root: Object3D): MeshStandardMaterial[] {
+function collectStandardMaterials(root: Object3D): MeshStandardMaterial[] {
   const seen = new Set<MeshStandardMaterial>();
   root.traverse((node) => {
     if (node instanceof Mesh && node.material instanceof MeshStandardMaterial) seen.add(node.material);
@@ -70,42 +79,109 @@ function collectUniqueStandardMaterials(root: Object3D): MeshStandardMaterial[] 
   return Array.from(seen);
 }
 
-function stepEntryPresentation(entry: VisualEntry, dt: number): void {
-  if (entry.scaleSpring !== undefined) {
-    const sp = entry.scaleSpring;
-    const f = Math.exp(-sp.decay * dt);
-    sp.sx = 1 + (sp.sx - 1) * f;
-    sp.sy = 1 + (sp.sy - 1) * f;
-    sp.sz = 1 + (sp.sz - 1) * f;
-    entry.root.scale.set(sp.sx, sp.sy, sp.sz);
-    if (Math.abs(sp.sx - 1) + Math.abs(sp.sy - 1) + Math.abs(sp.sz - 1) < 1e-3) {
-      entry.root.scale.set(1, 1, 1);
-      entry.scaleSpring = undefined;
-    }
+function setMaterialEmissiveDelta(
+  sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>,
+  mat: MeshStandardMaterial,
+  entity: EntityId,
+  delta: number,
+): void {
+  let track = sharedMats.get(mat);
+  if (track === undefined) {
+    track = { baseIntensity: mat.emissiveIntensity, deltas: new Map<number, number>() };
+    sharedMats.set(mat, track);
   }
-  if (entry.emissive !== undefined) {
-    const em = entry.emissive;
-    em.intensity *= Math.exp(-em.decay * dt);
-    for (const item of em.targets) item.material.emissiveIntensity = item.baseIntensity + em.intensity;
-    if (em.intensity < 1e-3) {
-      for (const item of em.targets) item.material.emissiveIntensity = item.baseIntensity;
-      entry.emissive = undefined;
+  if (delta === 0) track.deltas.delete(entity);
+  else track.deltas.set(entity, delta);
+
+  let maxDelta = 0;
+  for (const d of track.deltas.values()) {
+    if (d > maxDelta) maxDelta = d;
+  }
+  mat.emissiveIntensity = track.baseIntensity + maxDelta;
+  if (track.deltas.size === 0) sharedMats.delete(mat);
+}
+
+function applyParamValue(
+  sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>,
+  entry: VisualEntry,
+  param: VisualParam,
+  value: number,
+): void {
+  switch (param) {
+    case "scaleX":
+      entry.root.scale.x = value;
+      return;
+    case "scaleY":
+      entry.root.scale.y = value;
+      return;
+    case "scaleZ":
+      entry.root.scale.z = value;
+      return;
+    case "offsetY":
+      entry.root.position.y = entry.baseY + value;
+      return;
+    case "emissive":
+      entry.materials ??= collectStandardMaterials(entry.root);
+      for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, value);
+  }
+}
+
+function restForEntryParam(entry: VisualEntry, param: VisualParam): number {
+  switch (param) {
+    case "scaleX":
+      return entry.restScaleX;
+    case "scaleY":
+      return entry.restScaleY;
+    case "scaleZ":
+      return entry.restScaleZ;
+    case "offsetY":
+    case "emissive":
+      return 0;
+  }
+}
+
+function restoreAllSprings(sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>, entry: VisualEntry): void {
+  for (const [param, sp] of entry.springs) applyParamValue(sharedMats, entry, param, sp.rest);
+  entry.springs.clear();
+}
+
+function stepEntrySprings(sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>, entry: VisualEntry, dt: number): void {
+  for (const [param, sp] of entry.springs) {
+    sp.value = sp.rest + (sp.value - sp.rest) * Math.exp(-sp.decay * dt);
+    if (Math.abs(sp.value - sp.rest) < 1e-3) {
+      applyParamValue(sharedMats, entry, param, sp.rest);
+      entry.springs.delete(param);
+    } else {
+      applyParamValue(sharedMats, entry, param, sp.value);
     }
   }
 }
 
 export function makeVisualPool(scene: Scene): VisualPool {
   const entries = new Map<number, VisualEntry>();
+  const sharedMats = new WeakMap<MeshStandardMaterial, SharedMaterialTrack>();
 
   return {
     attach(entity: EntityId, root: Object3D): void {
       this.detach(entity);
       scene.add(root);
-      entries.set(entity, { entity, root, sockets: new Map(), subMeshes: [], scaleSpring: undefined, emissive: undefined });
+      entries.set(entity, {
+        entity,
+        root,
+        sockets: new Map(),
+        subMeshes: [],
+        springs: new Map(),
+        restScaleX: root.scale.x,
+        restScaleY: root.scale.y,
+        restScaleZ: root.scale.z,
+        materials: undefined,
+        baseY: root.position.y,
+      });
     },
     detach(entity: EntityId): void {
       const existing = entries.get(entity);
       if (existing === undefined) return;
+      restoreAllSprings(sharedMats, existing);
       scene.remove(existing.root);
       entries.delete(entity);
     },
@@ -113,8 +189,26 @@ export function makeVisualPool(scene: Scene): VisualPool {
     setTransform(entity, pose): void {
       const entry = entries.get(entity);
       if (entry === undefined) return;
-      entry.root.position.set(pose.x, pose.y, pose.z);
+      entry.baseY = pose.y;
+      const oy = entry.springs.get("offsetY")?.value ?? 0;
+      entry.root.position.set(pose.x, pose.y + oy, pose.z);
       entry.root.rotation.y = pose.yaw;
+    },
+    syncFromSnapshot(snapshot): void {
+      const xs = snapshot.columns["transform.x"];
+      const ys = snapshot.columns["transform.y"];
+      const zs = snapshot.columns["transform.z"];
+      const yaws = snapshot.columns["transform.yaw"];
+      if (xs === undefined || ys === undefined || zs === undefined || yaws === undefined) return;
+      for (let i = 0; i < snapshot.entityCount; i += 1) {
+        const entry = entries.get(snapshot.entities.get(i));
+        if (entry === undefined) continue;
+        const y = ys.get(i);
+        entry.baseY = y;
+        const oy = entry.springs.get("offsetY")?.value ?? 0;
+        entry.root.position.set(xs.get(i), y + oy, zs.get(i));
+        entry.root.rotation.y = yaws.get(i);
+      }
     },
     registerSocket(entity, socket, anchor): void {
       const entry = entries.get(entity);
@@ -139,34 +233,80 @@ export function makeVisualPool(scene: Scene): VisualPool {
       if (entry === undefined) return;
       for (const sub of entry.subMeshes) sub.obj.visible = ((maskU32 >>> sub.bit) & 1) === 1;
     },
-    triggerScaleSpring(entity, sx, sy, sz, decay = 18): void {
-      if (!Number.isFinite(decay) || decay < 0) throw new RangeError(`Invalid spring decay: ${String(decay)}`);
-      const entry = entries.get(entity);
-      if (entry === undefined) return;
-      entry.scaleSpring = { sx, sy, sz, decay };
-      entry.root.scale.set(sx, sy, sz);
-    },
-    triggerEmissivePulse(entity, intensity, decay = 16): void {
-      if (!Number.isFinite(intensity) || !Number.isFinite(decay) || decay < 0) {
-        throw new RangeError("Invalid emissive pulse parameters");
+    setParamSpring(entity, param, peak, decay = 16): void {
+      if (!Number.isFinite(peak) || !Number.isFinite(decay) || decay < 0) {
+        throw new RangeError(`Invalid spring parameters on "${param}"`);
       }
       const entry = entries.get(entity);
       if (entry === undefined) return;
-      const targets =
-        entry.emissive?.targets ??
-        collectUniqueStandardMaterials(entry.root).map((material) => ({
-          material,
-          baseIntensity: material.emissiveIntensity,
-        }));
-      for (const item of targets) item.material.emissiveIntensity = item.baseIntensity + intensity;
-      entry.emissive = { intensity, decay, targets };
+      const rest = restForEntryParam(entry, param);
+      entry.springs.set(param, { value: peak, rest, decay });
+      applyParamValue(sharedMats, entry, param, peak);
     },
     stepPresentation(fxClock: FxClock, frameDtSec: number): void {
-      for (const entry of entries.values()) stepEntryPresentation(entry, fxClock.entityDt(entry.entity, frameDtSec));
+      for (const entry of entries.values()) stepEntrySprings(sharedMats, entry, fxClock.entityDt(entry.entity, frameDtSec));
     },
     dispose(): void {
-      for (const entry of entries.values()) scene.remove(entry.root);
+      for (const entry of Array.from(entries.values())) this.detach(entry.entity);
       entries.clear();
+    },
+  };
+}
+
+export type CueVisualAction =
+  | { readonly kind: "paramSpring"; readonly on: "source" | "target"; readonly param: VisualParam; readonly peak: number; readonly decay?: number }
+  | { readonly kind: "timeScale"; readonly on: "global" | "source" | "target"; readonly scale: number; readonly durationSec: number }
+  | { readonly kind: "cameraWave"; readonly amplitude: number; readonly frequencyHz: number; readonly decay: number };
+
+export interface CuePresenterTargets {
+  readonly visuals: VisualPool;
+  readonly fxClock?: FxClock;
+  readonly camera?: CameraStack;
+}
+
+export interface CuePresenter {
+  present(cues: CueQueue, snapshot: ReadonlySnapshot): number;
+}
+
+function runCueVisualAction(
+  action: CueVisualAction,
+  source: EntityId,
+  target: EntityId | 0,
+  targets: CuePresenterTargets,
+): void {
+  if (action.kind === "paramSpring") {
+    const entity = action.on === "source" ? source : target;
+    if (entity !== 0) targets.visuals.setParamSpring(entity, action.param, action.peak, action.decay);
+  } else if (action.kind === "timeScale" && targets.fxClock !== undefined) {
+    if (action.on === "global") targets.fxClock.setGlobalScale(action.scale, action.durationSec);
+    else {
+      const entity = action.on === "source" ? source : target;
+      if (entity !== 0) targets.fxClock.setEntityScale(entity, action.scale, action.durationSec);
+    }
+  } else if (action.kind === "cameraWave" && targets.camera !== undefined) {
+    targets.camera.addWave({ amplitude: action.amplitude, frequencyHz: action.frequencyHz, decay: action.decay });
+  }
+}
+
+export function makeCuePresenter(
+  table: Readonly<Record<string, ReadonlyArray<CueVisualAction>>>,
+  targets: CuePresenterTargets,
+): CuePresenter {
+  return {
+    present(cues: CueQueue, snapshot: ReadonlySnapshot): number {
+      targets.visuals.syncFromSnapshot(snapshot);
+      let applied = 0;
+      for (let i = 0; i < cues.count; i += 1) {
+        const actions = table[cues.cueIdAt(i)];
+        if (actions === undefined) continue;
+        const source = cues.sourceAt(i);
+        const target = cues.targetAt(i);
+        for (const action of actions) {
+          runCueVisualAction(action, source, target, targets);
+          applied += 1;
+        }
+      }
+      return applied;
     },
   };
 }
@@ -191,7 +331,6 @@ export interface VolumeOverlay {
   readonly activeCount: number;
 }
 
-// 1:1 right-handed Y-up geometry matching kairos/protocol/volume.ts (+Z = (sin(yaw), 0, cos(yaw)))
 function geometryForShape(shape: VolumeShape): BufferGeometry {
   switch (shape.shape) {
     case "sphere":
@@ -211,7 +350,6 @@ function geometryForShape(shape: VolumeShape): BufferGeometry {
       return g;
     }
     case "cone": {
-      // CircleGeometry in XY rotated -pi/2 around X maps -Y -> +Z; center arc at -pi/2 so cone points +Z!
       const g = new CircleGeometry(shape.radius, 24, -Math.PI / 2 - shape.halfAngleRad, shape.halfAngleRad * 2);
       g.rotateX(-Math.PI / 2);
       return g;
@@ -231,11 +369,13 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
     show(spec): void {
       this.hide(spec.id);
       const geom = geometryForShape(spec.shape);
-      const mat = new MeshStandardMaterial({
+      // MeshBasicMaterial with fog: false guarantees scene lighting/fog NEVER distort overlay colors!
+      const mat = new MeshBasicMaterial({
         color: spec.style.color,
         opacity: spec.style.opacity,
         transparent: true,
         depthWrite: false,
+        fog: false,
         side: DoubleSide,
       });
       const mesh = new Mesh(geom, mat);
@@ -249,7 +389,7 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
       if (existing === undefined) return;
       scene.remove(existing);
       existing.geometry.dispose();
-      if (existing.material instanceof MeshStandardMaterial) existing.material.dispose();
+      if (existing.material instanceof MeshBasicMaterial) existing.material.dispose();
       meshes.delete(id);
     },
     clear(): void {

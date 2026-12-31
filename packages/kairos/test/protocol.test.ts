@@ -146,30 +146,25 @@ describe("kairos/protocol/volume (unified { shape, anchor, yaw })", () => {
 });
 
 describe("kairos/protocol/intent and cue", () => {
-  test("sorts IntentEnvelopes deterministically by (tick, controller, seq)", () => {
+  test("sorts IntentEnvelopes deterministically by (tick, controller, seq) with optional 3D point and bufferTicks", () => {
     const a: IntentEnvelope = {
       tick: simTick(2),
       controller: controllerId(1),
       seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "dash", pressed: true },
+      bufferTicks: 6,
+      intent: { kind: "discrete", actionId: "dash", pressed: true, point: { x: 3, y: 0, z: 4 } },
     };
     const b: IntentEnvelope = {
       tick: simTick(1),
       controller: controllerId(2),
       seq: seqNo(3),
-      intent: { kind: "analog", axisId: "move", x: 1, y: 0, magnitude: 1 },
+      intent: { kind: "analog", axisId: "move", x: 1, y: 0, magnitude: 1, point: { x: 1, y: 0, z: 2 } },
     };
     const c: IntentEnvelope = {
       tick: simTick(1),
       controller: controllerId(2),
       seq: seqNo(1),
-      intent: {
-        kind: "lineDrag",
-        dragId: "aim",
-        start: { x: 0, y: 0, z: 0 },
-        end: { x: 1, y: 0, z: 1 },
-        phase: "move",
-      },
+      intent: { kind: "discrete", actionId: "act", pressed: true },
     };
     expect([a, b, c].toSorted(compareIntentEnvelope)).toEqual([c, b, a]);
   });

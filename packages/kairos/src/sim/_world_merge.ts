@@ -1,9 +1,12 @@
-// Internal plugin merger and strict owns/reads phase validator (zero cycle, <= 5 params).
+// Internal plugin merger and strict upfront validator (owns/reads, tags, fields, stats, prefabs, cues — zero late mid-tick crashes!).
 
-import type { ActionDef } from "./actions.ts";
+import { validateColumnValue } from "./_storage.ts";
+import { validateActionDef, validateProfileTags, type ActionDef, type CompiledProfile } from "./actions.ts";
 import type { AnyComponentDef } from "./columns.ts";
-import type { PluginDef } from "./plugin.ts";
-import type { Conversion, StatDef, StatEdge } from "./stats.ts";
+import type { EffectOp } from "./effects.ts";
+import type { PluginCueRule, PluginDef } from "./plugin.ts";
+import type { PrefabDef } from "./prefab.ts";
+import type { Conversion, StatDef, StatEdge, StatStore } from "./stats.ts";
 import type { SystemDef } from "./system.ts";
 import type { InteractionRule, TagGraph } from "./tags.ts";
 
@@ -15,8 +18,8 @@ export interface MergedPluginConfig {
   readonly statEdges: StatEdge[];
   readonly conversions: Conversion[];
   readonly actions: ActionDef[];
-  readonly sequences: string[];
-  readonly sequenceEdges: Array<readonly [string, string]>;
+  readonly prefabs: PrefabDef[];
+  readonly cues: PluginCueRule[];
   readonly components: AnyComponentDef[];
   readonly systems: SystemDef[];
 }
@@ -29,8 +32,8 @@ function appendPlugin(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.statEdges !== undefined) cfg.statEdges.push(...p.statEdges);
   if (p.conversions !== undefined) cfg.conversions.push(...p.conversions);
   if (p.actions !== undefined) cfg.actions.push(...p.actions);
-  if (p.sequences !== undefined) cfg.sequences.push(...p.sequences);
-  if (p.sequenceEdges !== undefined) cfg.sequenceEdges.push(...p.sequenceEdges);
+  if (p.prefabs !== undefined) cfg.prefabs.push(...p.prefabs);
+  if (p.cues !== undefined) cfg.cues.push(...p.cues);
   if (p.components !== undefined) cfg.components.push(...p.components);
   if (p.systems !== undefined) cfg.systems.push(...p.systems);
 }
@@ -44,8 +47,8 @@ export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginCon
     statEdges: [],
     conversions: [],
     actions: [],
-    sequences: [],
-    sequenceEdges: [],
+    prefabs: [],
+    cues: [],
     components: [],
     systems: [],
   };
@@ -58,7 +61,6 @@ export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginCon
   return cfg;
 }
 
-// Strictly enforces: (1) every owns/reads field exists, (2) no two writers in same phase, (3) NO reader + writer in same phase!
 export function validateSystemAccess(
   systems: ReadonlyArray<SystemDef>,
   knownFieldKeys: ReadonlySet<string>,
@@ -91,6 +93,22 @@ export function validateSystemAccess(
   }
 }
 
+export function registerSystems(
+  rawSystems: ReadonlyArray<SystemDef>,
+  knownFields: ReadonlySet<string>,
+): { readonly systemsById: Map<string, SystemDef>; readonly systems: SystemDef[] } {
+  validateSystemAccess(rawSystems, knownFields);
+  const systemsById = new Map<string, SystemDef>();
+  const systems: SystemDef[] = [];
+  for (const sys of rawSystems) {
+    if (systemsById.has(sys.id)) throw new RangeError(`Duplicate system "${sys.id}"`);
+    systemsById.set(sys.id, sys);
+    systems.push(sys);
+  }
+  systems.sort((a, b) => a.phase - b.phase);
+  return { systemsById, systems };
+}
+
 export function validateOrderedSystems(
   systems: ReadonlyArray<SystemDef>,
   systemsById: ReadonlyMap<string, SystemDef>,
@@ -111,20 +129,98 @@ export function validateOrderedSystems(
   }
 }
 
-export function validateWorldTags(
-  tagGraph: TagGraph,
-  rules: ReadonlyArray<InteractionRule>,
-  actions: ReadonlyArray<ActionDef>,
-): void {
-  for (const rule of rules) {
-    tagGraph.bitOf(rule.when);
-    tagGraph.bitOf(rule.target);
-  }
-  for (const action of actions) {
-    for (const tag of action.grantTags) tagGraph.bitOf(tag);
-    for (const blocker of action.blockedByTags) tagGraph.bitOf(blocker);
-    for (const w of action.windows) {
-      for (const tag of w.grantTags) tagGraph.bitOf(tag);
+export interface WorldRefEnv {
+  readonly tagGraph: TagGraph;
+  readonly stats: StatStore;
+  readonly knownFieldKeys: ReadonlySet<string>;
+  readonly compDefByName: ReadonlyMap<string, AnyComponentDef>;
+  readonly prefabsById: ReadonlyMap<string, PrefabDef>;
+}
+
+export function validateEffectRefs(effect: EffectOp, env: WorldRefEnv): void {
+  if (effect.op === "add" || effect.op === "max") {
+    if (!env.knownFieldKeys.has(effect.field.key)) throw new RangeError(`Effect references unknown field "${effect.field.key}"`);
+    if (typeof effect.value !== "number") {
+      for (const term of effect.value.terms ?? []) env.stats.graph.indexOf(term.stat);
     }
+  } else if (effect.op === "spawn") {
+    if (!env.prefabsById.has(effect.prefabId)) throw new RangeError(`Effect references unknown Prefab "${effect.prefabId}"`);
+  }
+}
+
+export function validateActionRefs(action: ActionDef, env: WorldRefEnv): void {
+  validateActionDef(action, env.tagGraph);
+  for (const mod of action.statModifiers) env.stats.validateModifier(mod);
+  for (const ef of action.effects) validateEffectRefs(ef, env);
+  for (const w of action.windows) {
+    for (const ef of w.effects) validateEffectRefs(ef, env);
+  }
+}
+
+export function validateProfileRefs(profile: CompiledProfile, env: WorldRefEnv): void {
+  validateProfileTags(profile, env.tagGraph);
+  for (const mod of profile.passiveModifiers) env.stats.validateModifier(mod);
+  for (const a of profile.actions) validateActionRefs(a, env);
+}
+
+function validatePrefabComponents(prefab: PrefabDef, env: WorldRefEnv): void {
+  for (const spec of prefab.components ?? []) {
+    const reg = env.compDefByName.get(spec.component.name);
+    if (reg !== spec.component) throw new RangeError(`Prefab "${prefab.id}" references unregistered component "${spec.component.name}"`);
+    if (spec.values === undefined) continue;
+    const fieldsByName = new Map(spec.component.fieldList.map((f) => [f.field, f]));
+    for (const [k, v] of Object.entries(spec.values)) {
+      const handle = fieldsByName.get(k);
+      if (handle === undefined) throw new RangeError(`Prefab "${prefab.id}" sets unknown field "${spec.component.name}.${k}"`);
+      validateColumnValue(handle.kind, v);
+    }
+  }
+}
+
+function validateOnePrefab(prefab: PrefabDef, env: WorldRefEnv): void {
+  validatePrefabComponents(prefab, env);
+  if (prefab.ownerField !== undefined) {
+    if (!env.knownFieldKeys.has(prefab.ownerField.key) || prefab.ownerField.kind !== "entity") {
+      throw new RangeError(`Prefab "${prefab.id}" has invalid ownerField "${prefab.ownerField.key}"`);
+    }
+  }
+  for (const [statName, base] of Object.entries(prefab.stats ?? {})) {
+    env.stats.graph.indexOf(statName);
+    if (!Number.isFinite(base)) throw new RangeError(`Prefab "${prefab.id}" has non-finite base for stat "${statName}"`);
+  }
+  for (const mod of prefab.modifiers ?? []) env.stats.validateModifier(mod);
+  for (const tagSpec of prefab.tags ?? []) {
+    if (typeof tagSpec === "string") {
+      env.tagGraph.bitOf(tagSpec);
+    } else {
+      env.tagGraph.bitOf(tagSpec.tag);
+      if (!Number.isInteger(tagSpec.ticks) || tagSpec.ticks <= 0) {
+        throw new RangeError(`Prefab "${prefab.id}" has invalid tag ticks: ${String(tagSpec.ticks)}`);
+      }
+    }
+  }
+  if (prefab.profile !== undefined) validateProfileRefs(prefab.profile, env);
+}
+
+export function validateWorldDefinitions(
+  cfg: MergedPluginConfig,
+  prefabsById: Map<string, PrefabDef>,
+  env: WorldRefEnv,
+): void {
+  for (const rule of cfg.rules) {
+    env.tagGraph.bitOf(rule.when);
+    env.tagGraph.bitOf(rule.target);
+  }
+  for (const prefab of cfg.prefabs) {
+    if (prefabsById.has(prefab.id)) throw new RangeError(`Duplicate Prefab id "${prefab.id}"`);
+    prefabsById.set(prefab.id, prefab);
+  }
+  for (const prefab of cfg.prefabs) validateOnePrefab(prefab, env);
+  for (const action of cfg.actions) validateActionRefs(action, env);
+  for (const cue of cfg.cues) {
+    if (cue.key.trim().length === 0 || cue.cueId.trim().length === 0) {
+      throw new RangeError(`Invalid PluginCueRule key="${cue.key}" cueId="${cue.cueId}"`);
+    }
+    if (cue.on === "on_tag_enter" && cue.key !== "*") env.tagGraph.bitOf(cue.key);
   }
 }

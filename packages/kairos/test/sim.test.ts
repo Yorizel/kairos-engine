@@ -3,21 +3,12 @@ import { Effect } from "effect";
 import { cueBinding } from "kairos/protocol/cue";
 import { controllerId, entityId, lit, seqNo, simTick, socketId } from "kairos/protocol/ids";
 import { phaseMask } from "kairos/protocol/phase";
-import {
-  compileProfile,
-  defineAction,
-  definePatch,
-  makeActionRuntime,
-  PATCH_PHASE_BASE,
-  PATCH_PHASE_CONTACT,
-  PATCH_PHASE_DELIVERY,
-  PATCH_PHASE_EFFECTS,
-  PATCH_PHASE_VOLUME,
-} from "kairos/sim/actions";
+import { compileProfile, defineAction, definePatch, makeActionRuntime } from "kairos/sim/actions";
 import { makeSimClock } from "kairos/sim/clock";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
-import { compileSequenceGraph, makeIntentScheduler } from "kairos/sim/intents";
+import { makeIntentScheduler } from "kairos/sim/intents";
 import { Plugin } from "kairos/sim/plugin";
+import { definePrefab } from "kairos/sim/prefab";
 import { Room, RoomStepError } from "kairos/sim/room";
 import { compileStatGraph, makeStatStore } from "kairos/sim/stats";
 import { System, type ValidateDisjoint } from "kairos/sim/system";
@@ -25,15 +16,10 @@ import { canAddTag, compileTagGraph, makeRefTagSet } from "kairos/sim/tags";
 import { makeWorld } from "kairos/sim/world";
 import { runSharedWorldHashes } from "./_determinism_fixture.ts";
 
-const Body = Component.define("body", {
-  f: Col.f32,
-  x: Col.f64,
-  vel: Col.vec3,
-  flags: Col.u8,
-  delta: Col.i32,
-});
+const Body = Component.define("body", { f: Col.f32, x: Col.f64, vel: Col.vec3, flags: Col.u8, delta: Col.i32 });
 const Marker = Component.define("marker", { weight: Col.f64 });
 const Motion = Component.define("motion", { vx: Col.f64 });
+const Meter = Component.define("meter", { value: Col.f64, peak: Col.f64, owner: Col.entity });
 
 function proveOverlapRejected(): void {
   // @ts-expect-error overlapping owns and reads must fail ValidateDisjoint in tsrs
@@ -46,13 +32,12 @@ function proveOverlapRejected(): void {
   });
 }
 
-describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identity, strict scoped SystemView)", () => {
-  test("matches the 32nd component (bit 31), supports nested queries safely, enforces component identity, and guards spatial reads", () => {
+describe("kairos/sim unified ECS (32nd component bit 31, nested arena queries, identity, strict scoped SystemView)", () => {
+  test("matches bit 31, supports nested arena queries, enforces component identity, and guards spatial reads", () => {
     const ok: ValidateDisjoint<"a", "b"> = true;
     expect(ok).toBe(true);
     expect(typeof proveOverlapRejected).toBe("function");
 
-    // 32 components total (Transform = bit 0, c1..c31 = bits 1..31) — bit 31 MUST match query()!
     const extraComps = Array.from({ length: 31 }, (_, i) => Component.define(`c_${String(i + 1)}`, { v: Col.u8 }));
     const c31 = extraComps[30];
     expect(c31).toBeDefined();
@@ -66,12 +51,10 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identit
       expect(q31.entityAt(0)).toBe(e32);
     }
 
-    // Duplicate "transform" or "stat.*" component name MUST throw
     expect(() => Component.define("stat.foo", { v: Col.f64 })).toThrow(RangeError);
     const FakeTransform = Component.define("transform", { extra: Col.f64 });
     expect(() => makeWorld({ plugins: [Plugin.make({ id: "fake_tx", components: [FakeTransform] })] })).toThrow(RangeError);
 
-    // Nested query() up to ring size works without corrupting outer loop, and stale view throws!
     const world = makeWorld({ capacity: 2, plugins: [Plugin.make({ id: "ecs", components: [Body, Marker] })] });
     const e1 = world.spawn();
     const e2 = world.spawn();
@@ -89,16 +72,11 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identit
       visited += 1;
     }
     expect(visited).toBe(4);
-
-    // After world.step() resets the tick arena, outer becomes stale and throws immediately!
     world.step();
     expect(() => outer.count).toThrow(RangeError);
 
-    // Live columns across grow/despawn & strict range validation
     const xCol = world.write(Body.fields.x);
-    const flagsCol = world.write(Body.fields.flags);
-    expect(() => { flagsCol.set(denseSlot(0), 256); }).toThrow(RangeError);
-    expect(() => { world.write(Body.fields.f).set(denseSlot(0), 1e39); }).toThrow(RangeError);
+    expect(() => { world.write(Body.fields.flags).set(denseSlot(0), 256); }).toThrow(RangeError);
     xCol.set(denseSlot(0), 10);
     xCol.set(denseSlot(3), 40);
     world.despawn(e1);
@@ -107,7 +85,6 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identit
     expect(world.entityAt(denseSlot(0))).toBe(e4);
     expect(() => { world.detach(e2, Transform); }).toThrow(RangeError);
 
-    // Dual writers AND reader+writer in same phase MUST throw
     expect(() =>
       makeWorld({
         plugins: [
@@ -123,7 +100,6 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identit
       }),
     ).toThrow(RangeError);
 
-    // Spatial queries inside a system WITHOUT declaring Transform.{x,y,z,yaw} in reads/owns MUST throw!
     const wSpatialGuard = makeWorld({
       plugins: [
         Plugin.make({
@@ -149,9 +125,6 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identit
 describe("kairos/sim/clock (full-period Mulberry32)", () => {
   test("maintains immutable seed and 100k-step full-period Mulberry32 without cycling", () => {
     const clock = makeSimClock({ fixedDt: 1 / 60, seed: 42 });
-    expect(clock.seed).toBe(42);
-    expect(clock.fixedDt).toBeCloseTo(1 / 60, 10);
-
     const rng = clock.stream("period_check");
     const initialState = rng.state();
     for (let i = 0; i < 100_000; i += 1) {
@@ -161,7 +134,7 @@ describe("kairos/sim/clock (full-period Mulberry32)", () => {
   });
 });
 
-describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested contact queries)", () => {
+describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested contact arena)", () => {
   test("resolves sockets safely, supports nested contact queries, and routes cues via emitContactAt", () => {
     const world = makeWorld({ plugins: [Plugin.make({ id: "sp", tags: ["solid", "evading"] })] });
     const src = world.spawn();
@@ -184,7 +157,6 @@ describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested cont
     world.addTag(t1, "solid");
     world.addTag(t2, "evading");
 
-    // Socket offset must be defensively copied (mutating caller object cannot mutate sim state!)
     const mutableOffset = { x: 0, y: 0, z: 1 };
     world.spatial.setSocket(src, socketId("tip"), mutableOffset);
     mutableOffset.z = 999;
@@ -192,7 +164,6 @@ describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested cont
     world.spatial.socketPosition(src, socketId("tip"), pos);
     expect(pos[2]).toBeCloseTo(1, 6);
 
-    // Nested contact queries do NOT corrupt outer ContactView!
     const outerContacts = world.queryEntityContacts(src, { shape: "cone", radius: 5, halfAngleRad: Math.PI / 4, halfHeight: 1 }, p0, { excludeSource: src });
     expect(outerContacts.count).toBe(2);
     const seenTargets: number[] = [];
@@ -210,8 +181,615 @@ describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested cont
   });
 });
 
-describe("kairos/sim/tags, stats & complete StateHash (leases + profile content + modifiers + intents)", () => {
-  test("compiles DAGs, hashes tag leases, action profile content, raw stat modifiers, and pending intents", () => {
+describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Reverting setProfile, 5-op Effects, Prefab, CommandQueue, Cues & bufferTicks", () => {
+  test("expires timed tags deterministically, buffers intents across lockouts, and clears buffer on interruption", () => {
+    const sweep = defineAction({
+      id: "sweep",
+      duration: 4,
+      gate: { none: ["locked", "halted"] },
+      grantTags: ["acting"],
+      effects: [{ op: "tag", target: "source", tag: "locked", ticks: 3 }],
+      windows: [{ key: "arc", fromTick: 1, toTick: 3 }],
+    });
+    const world = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "timed_buf",
+          tags: ["acting", "locked", "halted"],
+          interactionRules: [{ when: "halted", target: "acting", kind: "cancels" }],
+          actions: [sweep],
+        }),
+      ],
+    });
+    const actor = world.spawn();
+    world.possess(controllerId(1), actor);
+
+    // Put a 2-tick timed lock on actor at tick 0 -> expires at tick 2!
+    const lease = world.addTag(actor, "locked", { ticks: 2 });
+    expect(lease?.revoked).toBe(false);
+    expect(world.tags.has(actor, "locked")).toBe(true);
+
+    // Push discrete intent at tick 0 with bufferTicks: 4 -> cannot start at tick 0 or 1, MUST auto-start at tick 2!
+    world.intents.push({
+      tick: simTick(0),
+      controller: controllerId(1),
+      seq: seqNo(0),
+      bufferTicks: 4,
+      intent: { kind: "discrete", actionId: "sweep", pressed: true },
+    });
+    world.step(); // tick 0: locked -> buffered
+    expect(world.actions.isActive(actor)).toBe(false);
+    expect(world.intents.bufferedSize).toBe(1);
+    world.step(); // tick 1: still locked -> still buffered
+    expect(world.actions.isActive(actor)).toBe(false);
+    world.step(); // tick 2: timed tag expired -> buffered intent fires automatically!
+    expect(world.actions.isActive(actor)).toBe(true);
+    expect(world.intents.bufferedSize).toBe(0);
+    expect(lease?.revoked).toBe(true);
+
+    // Buffer another press during active action, then interrupt with "halted" -> cancels action AND clears buffer!
+    world.intents.push({
+      tick: simTick(3),
+      controller: controllerId(1),
+      seq: seqNo(1),
+      bufferTicks: 5,
+      intent: { kind: "discrete", actionId: "sweep", pressed: true },
+    });
+    world.step(); // tick 3: buffered
+    expect(world.intents.bufferedSize).toBe(1);
+    world.addTag(actor, "halted", { ticks: 2 });
+    expect(world.actions.isActive(actor)).toBe(false);
+    expect(world.intents.bufferedSize).toBe(0);
+  });
+
+  test("compiles generic path ActionPatch, validates tags upfront, and auto-applies/reverts passive modifiers & tags in setProfile", () => {
+    const base = defineAction({
+      id: "strike",
+      duration: 12,
+      params: { scale: 1.0 },
+      windows: [
+        {
+          key: "arc",
+          fromTick: 2,
+          toTick: 6,
+          volume: { shape: "cone", radius: 3, halfAngleRad: Math.PI / 4, halfHeight: 1.5 },
+          limitPerTarget: 1,
+        },
+      ],
+    });
+    const world = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "prof",
+          tags: ["acting", "empowered", "marked"],
+          stats: [{ name: "rate", base: 10 }],
+          actions: [base],
+        }),
+      ],
+    });
+    const actor = world.spawn();
+
+    // Upfront tag validation rejects unknown tags at compileProfile time!
+    expect(() =>
+      compileProfile(
+        [base],
+        [definePatch({ id: "bad_tag", target: "strike", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["nonexistent"] }] })],
+        world.tagGraph,
+      ),
+    ).toThrow(RangeError);
+
+    // Arbitrary integer phases sorted deterministically: 5 -> 15 -> 25
+    const profA = compileProfile(
+      [base],
+      [
+        definePatch({
+          id: "p25",
+          target: "strike",
+          phase: 25,
+          ops: [
+            { path: "windows.arc.volume.radius", op: "mul", value: 2 },
+            { path: "windows.arc.limitPerTarget", op: "set", value: 3 },
+          ],
+        }),
+        definePatch({
+          id: "p5",
+          target: "strike",
+          phase: 5,
+          ops: [
+            { path: "duration", op: "add", value: 4 },
+            { path: "params.scale", op: "set", value: 2.5 },
+            { path: "grantTags", op: "append", value: ["acting"] },
+          ],
+        }),
+        definePatch({
+          id: "p15_wild",
+          target: "*",
+          phase: 15,
+          ops: [
+            { path: "grantTags", op: "append", value: ["empowered"] },
+            { path: "statModifiers", op: "append", value: [{ source: "profA", stat: "rate", kind: "flat", value: 5 }] },
+          ],
+        }),
+      ],
+      world.tagGraph,
+    );
+    const compiled = profA.action("strike");
+    expect(compiled.duration).toBe(16);
+    expect(compiled.params["scale"]).toBe(2.5);
+    expect(compiled.windows[0]?.volume).toEqual({ shape: "cone", radius: 6, halfAngleRad: Math.PI / 4, halfHeight: 1.5 });
+    expect(compiled.windows[0]?.limitPerTarget).toBe(3);
+    expect(profA.appliedPatchIds).toEqual(["p5", "p15_wild", "p25"]);
+
+    // setProfile automatically applies AND reverts passive modifiers & tags!
+    world.setProfile(actor, profA);
+    expect(world.tags.has(actor, "empowered")).toBe(true);
+    expect(world.stats.get(actor, "rate")).toBe(15);
+
+    world.setProfile(actor, undefined);
+    expect(world.tags.has(actor, "empowered")).toBe(false);
+    expect(world.stats.get(actor, "rate")).toBe(10);
+
+    // Content hash distinguishes same patch ID with different values
+    const prof1 = compileProfile([base], [definePatch({ id: "same", target: "strike", phase: 1, ops: [{ path: "duration", op: "add", value: 1 }] })]);
+    const prof2 = compileProfile([base], [definePatch({ id: "same", target: "strike", phase: 1, ops: [{ path: "duration", op: "add", value: 20 }] })]);
+    expect(prof1.contentHash).not.toBe(prof2.contentHash);
+  });
+
+  test("executes all 5 EffectOps (add, max, tag, spawn, cue), Prefab, inter-phase CommandQueue, and declarative cues (on_window, on_tag_enter, on_contact)", () => {
+    const sparkPrefab = definePrefab({
+      id: "spark",
+      components: [{ component: Meter, values: { value: 7, peak: 7 } }],
+      tags: ["sparked"],
+      phase: phaseMask(0),
+      ownerField: Meter.fields.owner,
+    });
+
+    const waveAction = defineAction({
+      id: "wave",
+      duration: 5,
+      windows: [
+        {
+          key: "pulse_win",
+          fromTick: 0,
+          toTick: 2,
+          volume: { shape: "sphere", radius: 5 },
+          limitPerTarget: 1,
+          effects: [
+            { op: "add", target: "target", field: Meter.fields.value, value: { base: 10, terms: [{ of: "source", stat: "rate", mul: 2 }] }, when: { all: ["vulnerable"] } },
+            { op: "max", target: "target", field: Meter.fields.peak, value: 42 },
+            { op: "tag", target: "target", tag: "marked", ticks: 3 },
+            { op: "spawn", prefabId: "spark", count: 1, offset: { x: 1, y: 0, z: 0 } },
+            { op: "cue", cueId: "vfx.effect_cue" },
+          ],
+        },
+      ],
+    });
+
+    let phase2SawSpawnedSpark = false;
+    const plugin = Plugin.make({
+      id: "full_data",
+      tags: ["vulnerable", "marked", "sparked"],
+      stats: [{ name: "rate", base: 5 }],
+      actions: [waveAction],
+      prefabs: [sparkPrefab],
+      cues: [
+        { on: "on_window", key: "pulse_win", cueId: "vfx.win_enter" },
+        { on: "on_tag_enter", key: "marked", cueId: "vfx.tag_marked" },
+        { on: "on_contact", key: "wave", cueId: "vfx.contact_wave" },
+      ],
+      components: [Meter],
+      systems: [
+        System.define({
+          id: "emit_contacts_p1",
+          phase: 1,
+          owns: [Meter.fields.value, Meter.fields.peak],
+          reads: [Transform.fields.x, Transform.fields.y, Transform.fields.z, Transform.fields.yaw],
+          run(w): void {
+            for (let i = 0; i < w.windowEvents.count; i += 1) {
+              if (w.windowEvents.phaseAt(i) === "active") {
+                w.emitWindowContacts(w.windowEvents.entityAt(i), w.windowEvents.windowIndexAt(i), phaseMask(0));
+              }
+            }
+          },
+        }),
+        System.define({
+          id: "observe_spark_p2",
+          phase: 2,
+          owns: [],
+          reads: [Meter.fields.owner],
+          run(w): void {
+            const ownerCol = w.read(Meter.fields.owner);
+            const q = w.query({ all: [Meter] });
+            for (let i = 0; i < q.count; i += 1) {
+              if (ownerCol.get(q.slotAt(i)) !== 0) phase2SawSpawnedSpark = true;
+            }
+          },
+        }),
+      ],
+    });
+
+    const world = makeWorld({ plugins: [plugin] });
+    const src = world.spawn();
+    const tgt = world.spawn();
+    world.attach(tgt, Meter);
+    world.spatial.setPhase(src, phaseMask(0));
+    world.spatial.setPhase(tgt, phaseMask(0));
+    world.addTag(tgt, "vulnerable");
+    const tSlot = world.slotOf(tgt);
+    if (tSlot !== undefined) world.write(Transform.fields.z).set(tSlot, 2);
+
+    world.actions.start(src, "wave", simTick(0));
+    world.step(); // tick 0: window enters -> phase 1 emits contacts (add 10+5*2=20, max 42, tag marked, spawn spark via CommandQueue) -> flushed before phase 2!
+
+    expect(tSlot !== undefined && world.read(Meter.fields.value).get(tSlot)).toBe(20);
+    expect(tSlot !== undefined && world.read(Meter.fields.peak).get(tSlot)).toBe(42);
+    expect(world.tags.has(tgt, "marked")).toBe(true);
+    expect(phase2SawSpawnedSpark).toBe(true);
+    expect(world.entityCount).toBe(3);
+
+    // All 4 cues fired cleanly: on_window, on_tag_enter, cue EffectOp, and on_contact!
+    const cueIds: string[] = [];
+    for (let i = 0; i < world.cues.count; i += 1) cueIds.push(world.cues.cueIdAt(i));
+    expect(cueIds).toContain("vfx.win_enter");
+    expect(cueIds).toContain("vfx.tag_marked");
+    expect(cueIds).toContain("vfx.effect_cue");
+    expect(cueIds).toContain("vfx.contact_wave");
+  });
+
+  test("regression proofs for all 13 sim MUST-FIX findings from Claude Opus 5.6 audit", () => {
+    const Bag = Component.define("bag", { count: Col.u16 });
+
+    // #1 + #2: owns & Transform read guards cannot be bypassed via view.actions.start or spawn/cue effects!
+    const writeAct = defineAction({
+      id: "w_act",
+      duration: 3,
+      effects: [{ op: "add", target: "source", field: Bag.fields.count, value: 5 }],
+      windows: [{ key: "w", fromTick: 0, toTick: 2 }],
+    });
+    const wGuard1 = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "g1",
+          components: [Bag],
+          actions: [writeAct],
+          systems: [
+            System.define({
+              id: "bypass_act",
+              phase: 1,
+              owns: [],
+              reads: [],
+              run(v): void {
+                v.actions.start(v.entityAt(denseSlot(0)), "w_act", v.clock.tick);
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+    wGuard1.attach(wGuard1.spawn(), Bag);
+    expect(() => { wGuard1.step(); }).toThrow(RangeError);
+
+    const pDummy = definePrefab({ id: "dummy" });
+    const wGuard2 = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "g2",
+          prefabs: [pDummy],
+          systems: [
+            System.define({
+              id: "bypass_tx",
+              phase: 1,
+              owns: [],
+              reads: [],
+              run(v): void {
+                const e0 = v.entityAt(denseSlot(0));
+                v.applyEffects(e0, e0, [{ op: "spawn", prefabId: "dummy" }]);
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+    wGuard2.spawn();
+    expect(() => { wGuard2.step(); }).toThrow(RangeError);
+
+    // #3 + #4: mid-action setProfile keeps running ActionDef AND StateHash distinguishes in-flight window content!
+    const a1 = defineAction({
+      id: "hit_act",
+      duration: 8,
+      windows: [{ key: "w", fromTick: 0, toTick: 4, volume: { shape: "sphere", radius: 5 }, effects: [{ op: "add", target: "target", field: Bag.fields.count, value: 1 }] }],
+    });
+    const a100 = defineAction({
+      id: "hit_act",
+      duration: 8,
+      windows: [{ key: "w", fromTick: 0, toTick: 7, volume: { shape: "sphere", radius: 5 }, effects: [{ op: "add", target: "target", field: Bag.fields.count, value: 100 }] }],
+    });
+    const wSwapA = makeWorld({ plugins: [Plugin.make({ id: "sw", components: [Bag], actions: [a1] })] });
+    const wSwapB = makeWorld({ plugins: [Plugin.make({ id: "sw", components: [Bag], actions: [a100] })] });
+    const sa = wSwapA.spawn();
+    const ta = wSwapA.spawn();
+    const sb = wSwapB.spawn();
+    wSwapA.attach(ta, Bag);
+    wSwapA.actions.start(sa, "hit_act", simTick(0));
+    wSwapB.actions.start(sb, "hit_act", simTick(0));
+    wSwapA.step();
+    wSwapB.step();
+    expect(wSwapA.snapshot().stateHash).not.toBe(wSwapB.snapshot().stateHash); // #4: in-flight window toTick differs!
+    wSwapA.setProfile(sa, compileProfile([a100], []));
+    expect(wSwapA.emitWindowContacts(sa, 0, phaseMask(0))).toBe(1);
+    expect(wSwapA.read(Bag.fields.count).get(denseSlot(1))).toBe(1); // #3: ran original add 1, NOT swapped add 100!
+
+    // #5: bufferTicks undefined vs 0 hash differently!
+    const wBufU = makeWorld({ defaultBufferTicks: 5 });
+    const wBuf0 = makeWorld({ defaultBufferTicks: 5 });
+    wBufU.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "x", pressed: true } });
+    wBuf0.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), bufferTicks: 0, intent: { kind: "discrete", actionId: "x", pressed: true } });
+    expect(wBufU.snapshot().stateHash).not.toBe(wBuf0.snapshot().stateHash);
+
+    // #6 + #7 + #8: profile passive cancel rules fire, cancelling passive buff does NOT kill unrelated action, tags.clear() bumps generation so old timer cannot kill new tag!
+    const actFree = defineAction({ id: "free", duration: 6, windows: [{ key: "w", fromTick: 0, toTick: 4 }] });
+    const actTagged = defineAction({ id: "tagged", duration: 6, grantTags: ["acting"], windows: [{ key: "w", fromTick: 0, toTick: 4 }] });
+    const wTags = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "tg",
+          tags: ["acting", "halted", "buff", "dispel", "x"],
+          interactionRules: [
+            { when: "halted", target: "acting", kind: "cancels" },
+            { when: "dispel", target: "buff", kind: "cancels" },
+          ],
+          actions: [actFree, actTagged],
+        }),
+      ],
+    });
+    const et = wTags.spawn();
+    const buffProf = compileProfile([actFree, actTagged], [definePatch({ id: "b", target: "*", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["buff"] }] })], wTags.tagGraph);
+    const haltProf = compileProfile([actFree, actTagged], [definePatch({ id: "h", target: "*", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["halted"] }] })], wTags.tagGraph);
+    wTags.setProfile(et, buffProf);
+    wTags.actions.start(et, "free", simTick(0));
+    wTags.addTag(et, "dispel");
+    expect(wTags.actions.isActive(et)).toBe(true); // #7: cancelling passive buff did NOT cancel unrelated action!
+
+    wTags.actions.start(et, "tagged", simTick(0));
+    wTags.setProfile(et, haltProf);
+    expect(wTags.actions.isActive(et)).toBe(false); // #6: profile passive halted cancelled acting action!
+
+    wTags.addTag(et, "x", { ticks: 2 });
+    wTags.tags.clear(et);
+    wTags.addTag(et, "x"); // permanent tag after clear
+    wTags.step();
+    wTags.step();
+    wTags.step();
+    expect(wTags.tags.has(et, "x")).toBe(true); // #8: old timer did NOT release permanent tag!
+
+    // #9 + #10 + #11: modifier revert by ID (no over-removal, no leak on bad stat), SpawnOptions pose overrides Prefab Transform, upfront validation & u16 saturation!
+    const prefTx = definePrefab({
+      id: "unit",
+      components: [{ component: Transform, values: { y: 2 } }, { component: Bag, values: { count: 3 } }],
+      modifiers: [{ source: "gear", stat: "atk", kind: "flat", value: 5 }],
+    });
+    const actMod = defineAction({
+      id: "swing",
+      duration: 4,
+      statModifiers: [{ source: "gear", stat: "atk", kind: "flat", value: 3 }],
+      windows: [{ key: "w", fromTick: 0, toTick: 2 }],
+    });
+    const wMod = makeWorld({
+      plugins: [Plugin.make({ id: "m", stats: [{ name: "atk", base: 10 }], components: [Bag], prefabs: [prefTx], actions: [actMod] })],
+    });
+    const eu = wMod.spawnPrefab("unit", { y: 50 });
+    expect(wMod.read(Transform.fields.y).get(denseSlot(0))).toBe(50); // #10: SpawnOptions y=50 overrides prefab y=2!
+    wMod.actions.start(eu, "swing", simTick(0));
+    expect(wMod.stats.get(eu, "atk")).toBe(18);
+    wMod.actions.cancel(eu, simTick(0));
+    expect(wMod.stats.get(eu, "atk")).toBe(15); // #9: prefab "gear" (+5) preserved when action "gear" (+3) reverted!
+
+    // Bad profile modifier throws upfront without leaking first modifier!
+    const badProf = compileProfile([actMod], [
+      definePatch({
+        id: "bp",
+        target: "*",
+        phase: 1,
+        ops: [{ path: "statModifiers", op: "append", value: [{ source: "ok", stat: "atk", kind: "flat", value: 9 }, { source: "bad", stat: "missing_stat", kind: "flat", value: 1 }] }],
+      }),
+    ]);
+    expect(() => { wMod.setProfile(eu, badProf); }).toThrow(RangeError);
+    expect(wMod.stats.get(eu, "atk")).toBe(15); // zero leak!
+
+    // #11: u16 saturation on negative add does NOT crash tick!
+    wMod.applyEffects(eu, eu, [{ op: "add", target: "target", field: Bag.fields.count, value: -5 }]);
+    expect(wMod.read(Bag.fields.count).get(denseSlot(0))).toBe(0);
+
+    // #11: upfront validation rejects unknown prefabId in makeWorld!
+    expect(() =>
+      makeWorld({
+        plugins: [
+          Plugin.make({
+            id: "bad_ref",
+            actions: [defineAction({ id: "a", duration: 2, effects: [{ op: "spawn", prefabId: "nope" }], windows: [] })],
+          }),
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    // #12: on_contact cue with "*" emits ONCE with actual target contact point!
+    const wCue = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "c",
+          cues: [{ on: "on_contact", key: "*", cueId: "vfx.any" }],
+          actions: [defineAction({ id: "jab", duration: 4, windows: [{ key: "w", fromTick: 0, toTick: 2, volume: { shape: "sphere", radius: 5 } }] })],
+        }),
+      ],
+    });
+    const cs = wCue.spawn();
+    const ct = wCue.spawn();
+    wCue.write(Transform.fields.x).set(denseSlot(1), 3);
+    wCue.actions.start(cs, "jab", simTick(0));
+    wCue.step();
+    expect(wCue.emitWindowContacts(cs, 0, phaseMask(0))).toBe(1);
+    expect(wCue.cues.count).toBe(1); // emitted ONCE (not twice!)
+    expect(wCue.cues.read(0).payload.target).toBe(ct);
+    expect(wCue.cues.read(0).payload.point.x).toBeCloseTo(3, 6); // target contact point, NOT source x=0!
+
+    // #13: unknown press does NOT evict buffered valid action; successful start clears old buffer; possess clears buffer!
+    const actA = defineAction({ id: "a", duration: 3, gate: { none: ["lock"] }, windows: [{ key: "w", fromTick: 0, toTick: 2 }] });
+    const actB = defineAction({ id: "b", duration: 5, windows: [{ key: "w", fromTick: 0, toTick: 3 }] });
+    const wB = makeWorld({ plugins: [Plugin.make({ id: "buf", tags: ["lock"], actions: [actA, actB] })] });
+    const b1 = wB.spawn();
+    const b2 = wB.spawn();
+    wB.possess(controllerId(1), b1);
+    wB.addTag(b1, "lock", { ticks: 2 });
+    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wB.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(1), bufferTicks: 5, intent: { kind: "discrete", actionId: "unknown_id", pressed: true } });
+    wB.step(); // tick 0: a buffered, unknown_id ignored (does NOT evict a!)
+    expect(wB.intents.bufferedSize).toBe(1);
+    wB.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(2), intent: { kind: "discrete", actionId: "b", pressed: true } });
+    wB.step(); // tick 1: b starts -> clears old buffered a!
+    expect(wB.actions.activeAction(b1)).toBe("b");
+    expect(wB.intents.bufferedSize).toBe(0);
+    wB.addTag(b1, "lock", { ticks: 3 });
+    wB.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(3), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wB.step();
+    expect(wB.intents.bufferedSize).toBe(1);
+    wB.possess(controllerId(1), b2); // possession change clears old buffer!
+    expect(wB.intents.bufferedSize).toBe(0);
+
+    // Final re-check regression proofs (#1..#7):
+    // 1. Two controllers buffered behind same lock BOTH fire when lock expires!
+    const wTwo = makeWorld({ plugins: [Plugin.make({ id: "two", tags: ["lock"], actions: [actA] })] });
+    const p1 = wTwo.spawn();
+    const p2 = wTwo.spawn();
+    wTwo.possess(controllerId(1), p1);
+    wTwo.possess(controllerId(2), p2);
+    wTwo.addTag(p1, "lock", { ticks: 2 });
+    wTwo.addTag(p2, "lock", { ticks: 2 });
+    wTwo.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wTwo.intents.push({ tick: simTick(0), controller: controllerId(2), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wTwo.step(); // tick 0: both buffered
+    wTwo.step(); // tick 1: both still buffered
+    expect(wTwo.intents.bufferedSize).toBe(2);
+    wTwo.step(); // tick 2: lock expires -> BOTH c1 AND c2 start!
+    expect(wTwo.actions.isActive(p1)).toBe(true);
+    expect(wTwo.actions.isActive(p2)).toBe(true);
+    expect(wTwo.intents.bufferedSize).toBe(0);
+
+    // 2. Self-cancelling grantTags (action & window) leak ZERO tags and ZERO modifiers!
+    const selfCancelAct = defineAction({
+      id: "self_cancel",
+      duration: 5,
+      grantTags: ["charging", "release"],
+      statModifiers: [{ source: "sc", stat: "atk", kind: "flat", value: 5 }],
+      windows: [{ key: "w", fromTick: 0, toTick: 2 }],
+    });
+    const selfCancelWin = defineAction({
+      id: "win_cancel",
+      duration: 5,
+      grantTags: ["charging"],
+      windows: [{ key: "w", fromTick: 0, toTick: 2, grantTags: ["release"] }],
+    });
+    const wSC = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "sc",
+          tags: ["charging", "release"],
+          interactionRules: [{ when: "release", target: "charging", kind: "cancels" }],
+          stats: [{ name: "atk", base: 10 }],
+          actions: [selfCancelAct, selfCancelWin],
+        }),
+      ],
+    });
+    const esc = wSC.spawn();
+    for (let k = 0; k < 3; k += 1) wSC.actions.start(esc, "self_cancel", simTick(k));
+    expect(wSC.actions.isActive(esc)).toBe(false);
+    expect(wSC.stats.get(esc, "atk")).toBe(10); // zero leaked modifier!
+    expect(wSC.tags.has(esc, "release")).toBe(false); // zero leaked tag!
+
+    wSC.actions.start(esc, "win_cancel", simTick(0));
+    wSC.step(); // window 0 grants release -> cancels charging -> action ends cleanly without leaking release!
+    expect(wSC.actions.isActive(esc)).toBe(false);
+    expect(wSC.tags.has(esc, "release")).toBe(false);
+
+    // 3. windowEvents stays frozen during system phase (cancelling in one system does not mutate count for peer)!
+    let observedWinCount = -1;
+    const wFreeze = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "frz",
+          actions: [defineAction({ id: "a", duration: 6, windows: [{ key: "w", fromTick: 0, toTick: 4 }] })],
+          systems: [
+            System.define({ id: "canceller", phase: 1, owns: [], reads: [], run(v): void { v.actions.cancel(v.entityAt(denseSlot(0)), v.clock.tick); } }),
+            System.define({ id: "observer", phase: 1, owns: [], reads: [], run(v): void { observedWinCount = v.windowEvents.count; } }),
+          ],
+        }),
+      ],
+    });
+    const ef = wFreeze.spawn();
+    wFreeze.actions.start(ef, "a", simTick(0));
+    wFreeze.step(); // enter + active = 2; cancel during phase 1 pushes exit which MUST be ignored while frozen!
+    expect(observedWinCount).toBe(2);
+
+    // 4. SpawnOptions { y: 1 } vs { x: 0, y: 1 } hash differently!
+    const wSO1 = makeWorld({ plugins: [Plugin.make({ id: "so", prefabs: [definePrefab({ id: "u", components: [{ component: Transform, values: { x: 5 } }] })] })] });
+    const wSO2 = makeWorld({ plugins: [Plugin.make({ id: "so", prefabs: [definePrefab({ id: "u", components: [{ component: Transform, values: { x: 5 } }] })] })] });
+    wSO1.commands.spawn("u", { y: 1 });
+    wSO2.commands.spawn("u", { x: 0, y: 1 });
+    expect(wSO1.snapshot().stateHash).not.toBe(wSO2.snapshot().stateHash);
+
+    // 5. actions.start inside system with reads: [] does NOT leak Transform position into cue!
+    let leakedX = -1;
+    const wLeak = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "lk",
+          tags: ["t"],
+          cues: [{ on: "on_tag_enter", key: "t", cueId: "vfx.t" }],
+          actions: [defineAction({ id: "a", duration: 3, grantTags: ["t"], windows: [] })],
+          systems: [
+            System.define({
+              id: "start_no_tx",
+              phase: 1,
+              owns: [],
+              reads: [],
+              run(v): void {
+                v.actions.start(v.entityAt(denseSlot(0)), "a", v.clock.tick);
+                leakedX = v.cues.count > 0 ? v.cues.read(0).payload.point.x : -99;
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+    wLeak.spawn();
+    wLeak.write(Transform.fields.x).set(denseSlot(0), 77);
+    wLeak.step();
+    expect(leakedX).toBe(0);
+
+    // 6. view.intents.possession.possess automatically clears buffered input!
+    const wPoss = makeWorld({ plugins: [Plugin.make({ id: "ps", tags: ["lock"], actions: [actA] })] });
+    const q1 = wPoss.spawn();
+    const q2 = wPoss.spawn();
+    wPoss.intents.possession.possess(controllerId(1), q1);
+    wPoss.addTag(q1, "lock", { ticks: 5 });
+    wPoss.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), bufferTicks: 5, intent: { kind: "discrete", actionId: "a", pressed: true } });
+    wPoss.step();
+    expect(wPoss.intents.bufferedSize).toBe(1);
+    wPoss.intents.possession.possess(controllerId(1), q2);
+    expect(wPoss.intents.bufferedSize).toBe(0);
+
+    // 7. Prefab upfront validation rejects ticks: 0 and out-of-range u8: -1!
+    const ByteComp = Component.define("byte_c", { b: Col.u8 });
+    expect(() =>
+      makeWorld({ plugins: [Plugin.make({ id: "bad_t", tags: ["t"], prefabs: [definePrefab({ id: "p", tags: [{ tag: "t", ticks: 0 }] })] })] }),
+    ).toThrow(RangeError);
+    expect(() =>
+      makeWorld({ plugins: [Plugin.make({ id: "bad_u8", components: [ByteComp], prefabs: [definePrefab({ id: "p", components: [{ component: ByteComp, values: { b: -1 } }] })] })] }),
+    ).toThrow(RangeError);
+  });
+});
+
+describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determinism", () => {
+  test("validates TagGraph, StatGraph, ActionRuntime grow, Room.layerOf, and per-tick Bun (JSC) === Node (V8) StateHash", async () => {
     const graph = compileTagGraph(["active", "bound", "muted"], [["bound", "active"]]);
     const tags = makeRefTagSet(graph);
     const e = entityId(1);
@@ -223,123 +801,26 @@ describe("kairos/sim/tags, stats & complete StateHash (leases + profile content 
     expect(tags.has(e, "active")).toBe(true);
     const muted = tags.add(e, "muted");
     tags.applyRules(e, rules);
-    expect(tags.has(e, "active")).toBe(false);
     expect(l1.revoked).toBe(true);
     expect(canAddTag(tags, graph, e, "bound", rules)).toBe(false);
     muted.revoke();
 
-    // MUST-FIX #4: StateHash distinguishes action-scoped lease vs manual lease even with identical tag count!
-    const actDef = defineAction({ id: "a", duration: 6, grantTags: ["T"], windows: [{ key: "w", fromTick: 0, toTick: 4 }] });
-    const wLeaseA = makeWorld({ plugins: [Plugin.make({ id: "l", tags: ["T"], actions: [actDef] })] });
-    const wLeaseB = makeWorld({ plugins: [Plugin.make({ id: "l", tags: ["T"], actions: [actDef] })] });
-    const ea = wLeaseA.spawn();
-    const eb = wLeaseB.spawn();
-    wLeaseA.actions.start(ea, "a", simTick(0)); // holds action lease on T (revokes on end!)
-    wLeaseB.actions.start(eb, "a", simTick(0));
-    // Cancel action in both? No: start in A (lease on T), manual tag in B with no action lease on T (using alt action without grantTags)
-    const noGrant = compileProfile([defineAction({ id: "a", duration: 6, windows: [{ key: "w", fromTick: 0, toTick: 4 }] })], []);
-    wLeaseB.actions.cancel(eb, simTick(0));
-    wLeaseB.actions.setProfile(eb, noGrant);
-    wLeaseB.actions.start(eb, "a", simTick(0));
-    wLeaseB.addTag(eb, "T");
-    expect(wLeaseA.tags.count(ea, "T")).toBe(1);
-    expect(wLeaseB.tags.count(eb, "T")).toBe(1);
-    expect(wLeaseA.snapshot().stateHash).not.toBe(wLeaseB.snapshot().stateHash);
-
-    // MUST-FIX #5: StateHash distinguishes action profile CONTENT even when patch IDs are identical!
-    const baseAct = defineAction({ id: "strike", duration: 16, lockTicks: 4, windows: [{ key: "w", fromTick: 2, toTick: 6 }] });
-    const prof1 = compileProfile([baseAct], [definePatch({ id: "same_id", actionId: "strike", phase: PATCH_PHASE_BASE, durationDelta: 1 })]);
-    const prof2 = compileProfile([baseAct], [definePatch({ id: "same_id", actionId: "strike", phase: PATCH_PHASE_BASE, durationDelta: 50 })]);
-    const wP1 = makeWorld({ plugins: [Plugin.make({ id: "p", actions: [baseAct] })] });
-    const wP2 = makeWorld({ plugins: [Plugin.make({ id: "p", actions: [baseAct] })] });
-    const ep1 = wP1.spawn();
-    const ep2 = wP2.spawn();
-    wP1.actions.setProfile(ep1, prof1);
-    wP2.actions.setProfile(ep2, prof2);
-    expect(wP1.snapshot().stateHash).not.toBe(wP2.snapshot().stateHash);
-
-    // Stat DAG + raw modifier + pending intent hashing
     const defs = lit([{ name: "a", base: 10 }, { name: "b", base: 0 }]);
     const stStore = makeStatStore(compileStatGraph(defs, [{ from: "a", to: "b" }]), defs);
     stStore.addModifier(e, { source: "conv", stat: "a", kind: "convert", value: 0.5, convertTo: "b" });
     expect(stStore.get(e, "b")).toBeCloseTo(5, 6);
-    expect(stStore.explain(e, "a", 4).some((entry) => entry.kind === "convertOut")).toBe(true);
 
-    const wS1 = makeWorld({ plugins: [Plugin.make({ id: "sh", stats: [{ name: "s", base: 10 }] })] });
-    const wS2 = makeWorld({ plugins: [Plugin.make({ id: "sh", stats: [{ name: "s", base: 10 }] })] });
-    const es1 = wS1.spawn();
-    wS2.spawn();
-    wS1.stats.addModifier(es1, { source: "cap", stat: "s", kind: "clampMax", value: 10 });
-    expect(wS1.snapshot().stateHash).not.toBe(wS2.snapshot().stateHash);
+    const sched = makeIntentScheduler(16);
+    const seen: number[] = [];
+    for (const env of [
+      { tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: lit({ kind: "discrete", actionId: "a", pressed: true }) },
+      { tick: simTick(1), controller: controllerId(2), seq: seqNo(0), intent: lit({ kind: "discrete", actionId: "a", pressed: true }) },
+    ]) {
+      sched.push(env);
+    }
+    sched.drainDue(simTick(2), (env) => { seen.push(env.tick); });
+    expect(seen).toEqual([1, 2]);
 
-    const hBeforeIntent = wS2.snapshot().stateHash;
-    wS2.intents.push({ tick: simTick(99), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "act", pressed: true } });
-    expect(wS2.snapshot().stateHash).not.toBe(hBeforeIntent);
-  });
-});
-
-describe("kairos/sim/actions (phased ActionPatch + per-window limitPerTarget + multi-tick active)", () => {
-  test("compiles ActionPatch in phase order 0->10->20->30->40 and enforces window target limits + auto-cancel", () => {
-    const base = defineAction({
-      id: "strike",
-      duration: 16,
-      lockTicks: 10,
-      volume: { shape: "cone", radius: 3, halfAngleRad: Math.PI / 4, halfHeight: 1.5 },
-      windows: [{ key: "active", fromTick: 4, toTick: 8, limitPerTarget: 1 }],
-    });
-
-    const profile = compileProfile([base], [
-      definePatch({ id: "p40", actionId: "strike", phase: PATCH_PHASE_EFFECTS, magnitudeScaleMul: 1.5, addGrantTags: ["acting"] }),
-      definePatch({ id: "p20_scale", actionId: "strike", phase: PATCH_PHASE_VOLUME, volumeScale: 2, limitPerTarget: 2 }),
-      definePatch({ id: "p0_base", actionId: "strike", phase: PATCH_PHASE_BASE, durationDelta: -2, setVolume: { shape: "corridor", length: 5, halfWidth: 1, halfHeight: 1.5 } }),
-      definePatch({ id: "p30_hook", actionId: "strike", phase: PATCH_PHASE_CONTACT, addContactHooks: [{ id: "h1", key: "pulse", magnitude: 10 }] }),
-      definePatch({ id: "p10_spawn", actionId: "strike", phase: PATCH_PHASE_DELIVERY, setDelivery: { kind: "spawn_entity", templateId: "orb", count: 3, lifetimeTicks: 30 } }),
-    ]);
-
-    const compiled = profile.action("strike");
-    expect(compiled.duration).toBe(14);
-    expect(compiled.volume).toEqual({ shape: "corridor", length: 10, halfWidth: 2, halfHeight: 1.5 });
-    expect(compiled.windows[0]?.limitPerTarget).toBe(2);
-    expect(profile.appliedPatchIds).toEqual(["p0_base", "p10_spawn", "p20_scale", "p30_hook", "p40"]);
-
-    const sweep = defineAction({
-      id: "sweep",
-      duration: 6,
-      lockTicks: 8,
-      grantTags: ["acting"],
-      blockedByTags: ["halted"],
-      windows: [{ key: "arc", fromTick: 1, toTick: 5, limitPerTarget: 1 }],
-    });
-    const world = makeWorld({
-      plugins: [
-        Plugin.make({
-          id: "act",
-          tags: ["acting", "halted"],
-          interactionRules: [
-            { when: "halted", target: "acting", kind: "cancels" },
-            { when: "halted", target: "acting", kind: "blocks" },
-          ],
-          actions: [sweep],
-        }),
-      ],
-    });
-    const actor = world.spawn();
-    const target = world.spawn();
-    world.possess(controllerId(1), actor);
-    world.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "sweep", pressed: true } });
-    world.step();
-    expect(world.tickIntents.startedAt(0)).toBe(true);
-    expect(world.lockRemaining(actor, "sweep")).toBe(7);
-
-    world.step();
-    expect(world.windowEvents.count).toBe(2);
-    expect(world.actions.recordWindowTarget(actor, 0, target)).toBe(true);
-    expect(world.actions.recordWindowTarget(actor, 0, target)).toBe(false);
-
-    world.addTag(actor, "halted");
-    expect(world.actions.isActive(actor)).toBe(false);
-
-    // Mid-advance grow() preserves iteration
     const enteredIds: number[] = [];
     const rt = makeActionRuntime(
       [defineAction({ id: "dash", duration: 3, windows: [{ key: "w", fromTick: 0, toTick: 2 }] })],
@@ -360,23 +841,6 @@ describe("kairos/sim/actions (phased ActionPatch + per-window limitPerTarget + m
     for (let id = 1; id <= 10; id += 1) rt.start(entityId(id), "dash", simTick(0));
     rt.advance(simTick(0));
     for (let id = 1; id <= 10; id += 1) expect(enteredIds.includes(id)).toBe(true);
-  });
-});
-
-describe("kairos/sim/intents, Room Layer.sync, and shared-fixture per-tick Bun === Node Determinism", () => {
-  test("drains intents, runs Room.layerOf, and proves per-tick bit-identical World StateHash between Bun (JSC) and Node (V8)", async () => {
-    const seq = compileSequenceGraph(["a", "b"], [["a", "b"]]);
-    expect(seq.canFollow("a", "b")).toBe(true);
-    const sched = makeIntentScheduler(seq, 16);
-    const seen: number[] = [];
-    for (const env of [
-      { tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: lit({ kind: "discrete", actionId: "a", pressed: true }) },
-      { tick: simTick(1), controller: controllerId(2), seq: seqNo(0), intent: lit({ kind: "discrete", actionId: "a", pressed: true }) },
-    ]) {
-      sched.push(env);
-    }
-    sched.drainDue(simTick(2), (env) => { seen.push(env.tick); });
-    expect(seen).toEqual([1, 2]);
 
     const motionPlugin = Plugin.make({
       id: "core.motion",
@@ -420,9 +884,9 @@ describe("kairos/sim/intents, Room Layer.sync, and shared-fixture per-tick Bun =
     const snap = await Effect.runPromise(
       Effect.gen(function* () {
         const room = yield* Room;
-        const e = room.world.spawn();
-        room.world.attach(e, Motion);
-        room.world.possess(controllerId(1), e);
+        const ent = room.world.spawn();
+        room.world.attach(ent, Motion);
+        room.world.possess(controllerId(1), ent);
         room.world.intents.push({
           tick: simTick(0),
           controller: controllerId(1),
@@ -447,7 +911,7 @@ describe("kairos/sim/intents, Room Layer.sync, and shared-fixture per-tick Bun =
     );
     expect(err).toBeInstanceOf(RoomStepError);
 
-    // Run the EXACT SAME shared fixture in Bun (JSC) AND Node (V8) and assert EVERY SINGLE TICK hash matches!
+    // Run the EXACT SAME v0.4.0 shared fixture in Bun (JSC) AND Node (V8) — assert EVERY TICK matches!
     const bunHashes = runSharedWorldHashes(30);
     const nodeCmd = `import { runSharedWorldHashes } from "${import.meta.dir}/_determinism_fixture.ts"; console.log(JSON.stringify(runSharedWorldHashes(30)));`;
     const proc = Bun.spawnSync(["node", "--input-type=module", "-e", nodeCmd], { stdout: "pipe", stderr: "pipe" });

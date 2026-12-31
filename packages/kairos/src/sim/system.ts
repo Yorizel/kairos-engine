@@ -1,4 +1,4 @@
-// kairos/sim/system — Scoped SystemView (enforcing owns/reads at compile-time & runtime) + System.define (zero cycle!).
+// kairos/sim/system — Scoped SystemView (enforcing owns/reads at compile-time & runtime) + CommandQueue + EffectOp & timed tags.
 
 import type { EntityId } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
@@ -6,7 +6,7 @@ import type { PhaseMask } from "../protocol/phase.ts";
 import type { SpatialVolume, VolumeShape } from "../protocol/volume.ts";
 import type { CueQueue } from "./_cues.ts";
 import type { WindowEventView } from "./_window_leases.ts";
-import type { ActionRuntime } from "./actions.ts";
+import type { ActionRuntime, CompiledProfile } from "./actions.ts";
 import type { SimClock } from "./clock.ts";
 import type {
   AnyComponentDef,
@@ -15,7 +15,9 @@ import type {
   ReadonlyNumericColumn,
   WriteNumericColumn,
 } from "./columns.ts";
+import type { EffectOp } from "./effects.ts";
 import type { IntentScheduler } from "./intents.ts";
+import type { CommandQueue } from "./prefab.ts";
 import type { ContactFilter, ContactView, SpatialIndex } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
 import type { RefTagSet, TagGraph, TagLease } from "./tags.ts";
@@ -48,6 +50,10 @@ export interface TickIntentView {
   startedAt(index: number): boolean;
 }
 
+export interface AddTagOptions {
+  readonly ticks?: number;
+}
+
 export interface SystemView<Owns extends string = string, Reads extends string = string> {
   readonly clock: SimClock;
   readonly spatial: SpatialIndex;
@@ -56,6 +62,7 @@ export interface SystemView<Owns extends string = string, Reads extends string =
   readonly stats: StatStore;
   readonly actions: ActionRuntime;
   readonly intents: IntentScheduler;
+  readonly commands: CommandQueue;
   readonly events: TickEvents;
   readonly windowEvents: WindowEventView;
   readonly tickIntents: TickIntentView;
@@ -68,10 +75,12 @@ export interface SystemView<Owns extends string = string, Reads extends string =
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
   has(entity: EntityId, component: AnyComponentDef): boolean;
-  lockRemaining(entity: EntityId, actionId: string): number;
   queryContacts(volume: SpatialVolume, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
   queryEntityContacts(originEntity: EntityId, shape: VolumeShape, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
-  addTag(entity: EntityId, tag: string): TagLease | undefined;
+  addTag(entity: EntityId, tag: string, opts?: AddTagOptions): TagLease | undefined;
+  setProfile(entity: EntityId, profile: CompiledProfile | undefined): void;
+  applyEffects(source: EntityId, target: EntityId, effects: ReadonlyArray<EffectOp>): void;
+  emitWindowContacts(entity: EntityId, windowIndex: number, phaseMask: PhaseMask, filter?: ContactFilter): number;
 }
 
 export interface SystemDef {

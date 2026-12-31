@@ -1,6 +1,5 @@
-// kairos/sim/intents — Single globally-ordered IntentQueue (tick, controller, seq), SequenceGraph (_dag), O(1) Possession, full StateHash.
+// kairos/sim/intents — Single globally-ordered IntentQueue (tick, controller, seq), input bufferTicks, O(1) Possession, full StateHash.
 
-import { Graph } from "effect";
 import {
   controllerId,
   entityId,
@@ -10,15 +9,7 @@ import {
 } from "../protocol/ids.ts";
 import { compareIntentEnvelope, type IntentEnvelope } from "../protocol/intent.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53 } from "../protocol/snapshot.ts";
-import { compileDag } from "./_dag.ts";
-
-export interface SequenceGraph {
-  readonly nodes: ReadonlyArray<string>;
-  readonly order: ReadonlyArray<string>;
-  has(node: string): boolean;
-  canFollow(from: string, to: string): boolean;
-  nextOf(from: string): ReadonlyArray<string>;
-}
+import type { Vec3 } from "../protocol/volume.ts";
 
 export interface Possession {
   possess(controller: ControllerId, entity: EntityId): void;
@@ -28,11 +19,19 @@ export interface Possession {
   hashState(h: number): number;
 }
 
+export interface BufferedIntent {
+  readonly envelope: IntentEnvelope;
+  readonly expiresAtTick: number;
+}
+
 export interface IntentScheduler {
   readonly size: number;
-  readonly sequences: SequenceGraph;
+  readonly bufferedSize: number;
   readonly possession: Possession;
   push(envelope: IntentEnvelope): void;
+  buffer(envelope: IntentEnvelope, expiresAtTick: number): void;
+  clearBuffer(controller: ControllerId): void;
+  drainBuffered(tick: SimTick, tryStart: (envelope: IntentEnvelope) => boolean): number;
   drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): number;
   clear(): void;
   hashState(h: number, scratch: DataView): number;
@@ -53,53 +52,30 @@ function sortEnvelopesInPlace(items: IntentEnvelope[]): void {
   }
 }
 
-export function compileSequenceGraph(
-  nodes: ReadonlyArray<string>,
-  edges: ReadonlyArray<readonly [string, string]>,
-): SequenceGraph {
-  const dag = compileDag(nodes, edges, "SequenceGraph");
-  const nextByIndex: string[][] = Array.from({ length: nodes.length }, () => []);
-  for (const [from, to] of edges) {
-    const fromIdx = dag.indexByName.get(from);
-    const list = fromIdx === undefined ? undefined : nextByIndex[fromIdx];
-    if (list !== undefined && !list.includes(to)) list.push(to);
-  }
-  const empty: ReadonlyArray<string> = [];
-
-  return {
-    nodes,
-    order: dag.order,
-    has: (node) => dag.indexByName.has(node),
-    canFollow(from: string, to: string): boolean {
-      const fromIdx = dag.indexByName.get(from);
-      const toIdx = dag.indexByName.get(to);
-      if (fromIdx === undefined || toIdx === undefined) return false;
-      const fromNode = dag.nodeIndices[fromIdx];
-      const toNode = dag.nodeIndices[toIdx];
-      return fromNode !== undefined && toNode !== undefined && Graph.hasEdge(dag.graph, fromNode, toNode);
-    },
-    nextOf(from: string): ReadonlyArray<string> {
-      const fromIdx = dag.indexByName.get(from);
-      return fromIdx === undefined ? empty : (nextByIndex[fromIdx] ?? empty);
-    },
-  };
-}
-
-export function makePossession(): Possession {
+export function makePossession(onChange?: (controller: ControllerId) => void): Possession {
   const controllerToEntity = new Map<number, number>();
   const entityToController = new Map<number, number>();
   return {
     possess(controller: ControllerId, entity: EntityId): void {
       const previousEntity = controllerToEntity.get(controller);
-      if (previousEntity !== undefined) entityToController.delete(previousEntity);
+      if (previousEntity !== undefined && previousEntity !== entity) {
+        entityToController.delete(previousEntity);
+        onChange?.(controller);
+      }
       const previousController = entityToController.get(entity);
-      if (previousController !== undefined) controllerToEntity.delete(previousController);
+      if (previousController !== undefined && previousController !== controller) {
+        controllerToEntity.delete(previousController);
+        onChange?.(controllerId(previousController));
+      }
       controllerToEntity.set(controller, entity);
       entityToController.set(entity, controller);
     },
     release(controller: ControllerId): void {
       const entity = controllerToEntity.get(controller);
-      if (entity !== undefined) entityToController.delete(entity);
+      if (entity !== undefined) {
+        entityToController.delete(entity);
+        onChange?.(controller);
+      }
       controllerToEntity.delete(controller);
     },
     entityOf(controller: ControllerId): EntityId | 0 {
@@ -114,32 +90,29 @@ export function makePossession(): Possession {
       const controllers = Array.from(controllerToEntity.keys()).toSorted((a, b) => a - b);
       let acc = fnvMixU32(h, controllers.length);
       for (const c of controllers) {
-        acc = fnvMixU32(acc, c);
-        acc = fnvMixU32(acc, controllerToEntity.get(c) ?? 0);
+        acc = fnvMixU32(fnvMixU32(acc, c), controllerToEntity.get(c) ?? 0);
       }
       return acc;
     },
   };
 }
 
+function hashOptPoint(h: number, pt: Vec3 | undefined, scratch: DataView): number {
+  if (pt === undefined) return fnvMixU32(h, 0);
+  return fnvMixF64(fnvMixF64(fnvMixF64(fnvMixU32(h, 1), pt.x, scratch), pt.y, scratch), pt.z, scratch);
+}
+
 function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number {
-  let acc = fnvMixU53(h, env.tick);
-  acc = fnvMixU32(acc, env.controller);
-  acc = fnvMixU32(acc, env.seq);
+  const hasBuf = env.bufferTicks === undefined ? 0 : 1;
+  let acc = fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU53(h, env.tick), env.controller), env.seq), hasBuf), env.bufferTicks ?? 0);
   const intent = env.intent;
   switch (intent.kind) {
     case "discrete":
-      acc = fnvMixString(fnvMixU32(acc, 1), intent.actionId);
-      return fnvMixU32(acc, intent.pressed ? 1 : 0);
+      acc = fnvMixU32(fnvMixString(fnvMixU32(acc, 1), intent.actionId), intent.pressed ? 1 : 0);
+      return hashOptPoint(acc, intent.point, scratch);
     case "analog":
-      acc = fnvMixString(fnvMixU32(acc, 2), intent.axisId);
-      acc = fnvMixF64(acc, intent.x, scratch);
-      acc = fnvMixF64(acc, intent.y, scratch);
-      return fnvMixF64(acc, intent.magnitude, scratch);
-    case "lineDrag":
-      acc = fnvMixString(fnvMixString(fnvMixU32(acc, 3), intent.dragId), intent.phase);
-      acc = fnvMixF64(fnvMixF64(fnvMixF64(acc, intent.start.x, scratch), intent.start.y, scratch), intent.start.z, scratch);
-      return fnvMixF64(fnvMixF64(fnvMixF64(acc, intent.end.x, scratch), intent.end.y, scratch), intent.end.z, scratch);
+      acc = fnvMixF64(fnvMixF64(fnvMixF64(fnvMixString(fnvMixU32(acc, 2), intent.axisId), intent.x, scratch), intent.y, scratch), intent.magnitude, scratch);
+      return hashOptPoint(acc, intent.point, scratch);
   }
 }
 
@@ -152,22 +125,56 @@ function compactHead(items: IntentEnvelope[], count: number): void {
   items.length = remaining;
 }
 
-export function makeIntentScheduler(sequences: SequenceGraph, capacity = 512): IntentScheduler {
+export function makeIntentScheduler(capacity = 512): IntentScheduler {
   if (!Number.isInteger(capacity) || capacity <= 0) {
     throw new RangeError(`Invalid IntentScheduler capacity: ${String(capacity)}`);
   }
   const items: IntentEnvelope[] = [];
-  const possession = makePossession();
+  const buffered: BufferedIntent[] = [];
+  const clearCtrlBuffer = (controller: ControllerId): void => {
+    for (let i = buffered.length - 1; i >= 0; i -= 1) {
+      if (buffered[i]?.envelope.controller === controller) buffered.splice(i, 1);
+    }
+  };
+  const possession = makePossession(clearCtrlBuffer);
 
   return {
     get size(): number {
       return items.length;
     },
-    sequences,
+    get bufferedSize(): number {
+      return buffered.length;
+    },
     possession,
     push(envelope: IntentEnvelope): void {
       if (items.length >= capacity) throw new RangeError(`IntentScheduler capacity exceeded: ${String(capacity)}`);
+      if (envelope.bufferTicks !== undefined && (!Number.isInteger(envelope.bufferTicks) || envelope.bufferTicks < 0)) {
+        throw new RangeError(`Invalid IntentEnvelope bufferTicks: ${String(envelope.bufferTicks)}`);
+      }
+      const pt = envelope.intent.point;
+      if (pt !== undefined && (!Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !Number.isFinite(pt.z))) {
+        throw new RangeError("Intent 3D point coordinates must be finite");
+      }
       items.push(envelope);
+    },
+    buffer(envelope, expiresAtTick): void {
+      clearCtrlBuffer(envelope.controller);
+      buffered.push({ envelope, expiresAtTick });
+    },
+    clearBuffer: clearCtrlBuffer,
+    drainBuffered(tick, tryStart): number {
+      if (buffered.length === 0) return 0;
+      const batch = buffered.splice(0, buffered.length).toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope));
+      let consumed = 0;
+      for (const entry of batch) {
+        if (entry.expiresAtTick < tick) continue;
+        if (tryStart(entry.envelope)) {
+          consumed += 1;
+        } else {
+          buffered.push(entry);
+        }
+      }
+      return consumed;
     },
     drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): number {
       if (items.length === 0) return 0;
@@ -187,12 +194,18 @@ export function makeIntentScheduler(sequences: SequenceGraph, capacity = 512): I
     },
     clear(): void {
       items.length = 0;
+      buffered.length = 0;
     },
     hashState(h: number, scratch: DataView): number {
       let acc = possession.hashState(h);
       const sorted = items.toSorted(compareIntentEnvelope);
       acc = fnvMixU32(acc, sorted.length);
       for (const env of sorted) acc = hashEnvelope(acc, env, scratch);
+      const sortedBuf = buffered.toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope));
+      acc = fnvMixU32(acc, sortedBuf.length);
+      for (const b of sortedBuf) {
+        acc = fnvMixU53(hashEnvelope(acc, b.envelope, scratch), b.expiresAtTick);
+      }
       return acc;
     },
   };

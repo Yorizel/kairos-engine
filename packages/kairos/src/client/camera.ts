@@ -1,4 +1,4 @@
-// kairos/client/camera — Genre-agnostic composable CameraStack (CameraPose !== InputBasis with latch + sub-stepped stable damped spring & oscillation).
+// kairos/client/camera — Composable genre-agnostic CameraStack with decoupled InputBasis and generic sub-stepped parameter springs/waves.
 
 import type { PerspectiveCamera } from "three";
 import type { Vec3 } from "../protocol/volume.ts";
@@ -23,16 +23,39 @@ export interface CameraLayer {
   evaluate(pose: CameraPose, dtSec: number): CameraPose;
 }
 
+export interface SpringSpec {
+  readonly x?: number;
+  readonly y?: number;
+  readonly z?: number;
+  readonly stiffness?: number;
+  readonly damping?: number;
+}
+
+export interface WaveSpec {
+  readonly amplitude: number;
+  readonly frequencyHz: number;
+  readonly decay: number;
+}
+
 export interface CameraStack {
   addLayer(layer: CameraLayer): void;
   removeLayer(id: string): void;
-  addImpulse(x: number, y: number, z: number, stiffness?: number, damping?: number): void;
-  addOscillation(amplitude: number, frequencyHz?: number, decay?: number): void;
+  addSpringOffset(spec: SpringSpec): void;
+  addWave(spec: WaveSpec): void;
   latchInputBasis(): void;
   releaseInputBasis(): void;
-  step(basePose: CameraPose, dtSec: number): CameraPose;
-  readonly pose: CameraPose;
   readonly inputBasis: InputBasis;
+  step(basePose: CameraPose, dtSec: number): CameraPose;
+}
+
+function basisFromPose(pose: CameraPose): InputBasis {
+  const dx = pose.target.x - pose.position.x;
+  const dz = pose.target.z - pose.position.z;
+  const len = Math.hypot(dx, dz);
+  if (len < 1e-6) return { forwardX: 0, forwardZ: -1, rightX: 1, rightZ: 0 };
+  const fx = dx / len;
+  const fz = dz / len;
+  return { forwardX: fx, forwardZ: fz, rightX: -fz, rightZ: fx };
 }
 
 interface SpringState {
@@ -46,141 +69,102 @@ interface SpringState {
   damping: number;
 }
 
-interface OscillationState {
+interface WaveState {
   amplitude: number;
   frequencyHz: number;
   decay: number;
   phase: number;
 }
 
-function basisFromPose(pose: CameraPose): InputBasis {
-  const dx = pose.target.x - pose.position.x;
-  const dz = pose.target.z - pose.position.z;
-  const len = Math.hypot(dx, dz);
-  if (len <= 1e-6) {
-    // Right-handed Y-up default: forward = (0, 0, -1), right = cross(forward, up) = (1, 0, 0)
-    return { forwardX: 0, forwardZ: -1, rightX: 1, rightZ: 0 };
+function stepSpring(s: SpringState, dt: number): void {
+  if (dt <= 0) return;
+  // Adaptive substep step size guarantees semi-implicit Euler stability for ANY stiffness & damping!
+  const maxRate = Math.max(120, Math.sqrt(s.stiffness) * 4, s.damping * 2.5);
+  const steps = Math.max(1, Math.min(256, Math.ceil(dt * maxRate)));
+  const h = dt / steps;
+  for (let i = 0; i < steps; i += 1) {
+    s.vx += (-s.stiffness * s.ox - s.damping * s.vx) * h;
+    s.vy += (-s.stiffness * s.oy - s.damping * s.vy) * h;
+    s.vz += (-s.stiffness * s.oz - s.damping * s.vz) * h;
+    s.ox += s.vx * h;
+    s.oy += s.vy * h;
+    s.oz += s.vz * h;
   }
-  const fx = dx / len;
-  const fz = dz / len;
-  return { forwardX: fx, forwardZ: fz, rightX: -fz, rightZ: fx };
-}
-
-const MAX_SPRING_SUBSTEP = 1 / 120;
-
-function stepSpring(sp: SpringState, dtSec: number): void {
-  let rem = dtSec;
-  while (rem > 0) {
-    const h = Math.min(rem, MAX_SPRING_SUBSTEP);
-    rem -= h;
-    const ax = -sp.stiffness * sp.ox - sp.damping * sp.vx;
-    const ay = -sp.stiffness * sp.oy - sp.damping * sp.vy;
-    const az = -sp.stiffness * sp.oz - sp.damping * sp.vz;
-    sp.vx += ax * h;
-    sp.vy += ay * h;
-    sp.vz += az * h;
-    sp.ox += sp.vx * h;
-    sp.oy += sp.vy * h;
-    sp.oz += sp.vz * h;
-  }
-  if (Math.hypot(sp.ox, sp.oy, sp.oz) < 1e-4 && Math.hypot(sp.vx, sp.vy, sp.vz) < 1e-4) {
-    sp.ox = 0;
-    sp.oy = 0;
-    sp.oz = 0;
-    sp.vx = 0;
-    sp.vy = 0;
-    sp.vz = 0;
-  }
-}
-
-function stepOscillation(osc: OscillationState, dtSec: number): Vec3 {
-  if (osc.amplitude <= 1e-4) {
-    osc.amplitude = 0;
-    return { x: 0, y: 0, z: 0 };
-  }
-  osc.phase += dtSec * osc.frequencyHz * Math.PI * 2;
-  const mag = osc.amplitude;
-  osc.amplitude *= Math.exp(-osc.decay * dtSec);
-  return {
-    x: Math.sin(osc.phase) * mag,
-    y: Math.cos(osc.phase * 1.37) * mag * 0.6,
-    z: Math.sin(osc.phase * 0.73) * mag * 0.4,
-  };
 }
 
 export function makeCameraStack(initialPose: CameraPose): CameraStack {
   const layers: CameraLayer[] = [];
-  let currentPose: CameraPose = initialPose;
-  let currentBasis: InputBasis = basisFromPose(initialPose);
-  let basisLatched = false;
-
   const spring: SpringState = { ox: 0, oy: 0, oz: 0, vx: 0, vy: 0, vz: 0, stiffness: 180, damping: 22 };
-  const osc: OscillationState = { amplitude: 0, frequencyHz: 24, decay: 12, phase: 0 };
+  const wave: WaveState = { amplitude: 0, frequencyHz: 22, decay: 12, phase: 0 };
+  let liveBasis = basisFromPose(initialPose);
+  let latchedBasis: InputBasis | undefined;
 
   return {
     addLayer(layer: CameraLayer): void {
-      const existing = layers.findIndex((item) => item.id === layer.id);
-      if (existing >= 0) layers.splice(existing, 1);
+      this.removeLayer(layer.id);
       layers.push(layer);
-      layers.sort((a, b) => a.priority - b.priority);
+      layers.sort((a, b) => (a.priority === b.priority ? (a.id < b.id ? -1 : 1) : a.priority - b.priority));
     },
     removeLayer(id: string): void {
-      const idx = layers.findIndex((item) => item.id === id);
+      const idx = layers.findIndex((l) => l.id === id);
       if (idx >= 0) layers.splice(idx, 1);
     },
-    addImpulse(x: number, y: number, z: number, stiffness = 180, damping = 22): void {
-      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-        throw new RangeError("Camera impulse must be finite");
+    addSpringOffset(spec: SpringSpec): void {
+      const vx = spec.x ?? 0;
+      const vy = spec.y ?? 0;
+      const vz = spec.z ?? 0;
+      const stiffness = spec.stiffness ?? 180;
+      const damping = spec.damping ?? 22;
+      if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vz) || !Number.isFinite(stiffness) || !Number.isFinite(damping)) {
+        throw new RangeError("SpringSpec values must be finite");
       }
-      if (!Number.isFinite(stiffness) || stiffness < 0 || !Number.isFinite(damping) || damping < 0) {
-        throw new RangeError("Camera spring stiffness/damping must be finite and >= 0");
-      }
-      spring.vx += x;
-      spring.vy += y;
-      spring.vz += z;
-      spring.stiffness = stiffness;
-      spring.damping = damping;
+      spring.vx += vx;
+      spring.vy += vy;
+      spring.vz += vz;
+      spring.stiffness = Math.max(1, Math.min(1000, stiffness));
+      spring.damping = Math.max(1, Math.min(200, damping));
     },
-    addOscillation(amplitude: number, frequencyHz = 24, decay = 12): void {
-      if (!Number.isFinite(amplitude) || amplitude < 0 || !Number.isFinite(frequencyHz) || frequencyHz < 0 || !Number.isFinite(decay) || decay < 0) {
-        throw new RangeError("Camera oscillation parameters must be finite and >= 0");
+    addWave(spec: WaveSpec): void {
+      if (!Number.isFinite(spec.amplitude) || spec.amplitude < 0 || !Number.isFinite(spec.frequencyHz) || spec.frequencyHz <= 0 || !Number.isFinite(spec.decay) || spec.decay < 0) {
+        throw new RangeError("Invalid WaveSpec parameters");
       }
-      osc.amplitude = Math.max(osc.amplitude, amplitude);
-      osc.frequencyHz = frequencyHz;
-      osc.decay = decay;
+      wave.amplitude = Math.max(wave.amplitude, spec.amplitude);
+      wave.frequencyHz = spec.frequencyHz;
+      wave.decay = spec.decay;
     },
     latchInputBasis(): void {
-      basisLatched = true;
+      latchedBasis = liveBasis;
     },
     releaseInputBasis(): void {
-      basisLatched = false;
-      currentBasis = basisFromPose(currentPose);
+      latchedBasis = undefined;
+    },
+    get inputBasis(): InputBasis {
+      return latchedBasis ?? liveBasis;
     },
     step(basePose: CameraPose, dtSec: number): CameraPose {
-      const clampedDt = Math.max(0, Math.min(0.1, Number.isFinite(dtSec) ? dtSec : 0));
+      const dt = Math.max(0, Math.min(0.1, Number.isFinite(dtSec) ? dtSec : 0));
       let pose = basePose;
-      for (const layer of layers) pose = layer.evaluate(pose, clampedDt);
-      if (!basisLatched) currentBasis = basisFromPose(pose);
+      for (const layer of layers) pose = layer.evaluate(pose, dt);
+      liveBasis = basisFromPose(pose);
 
-      stepSpring(spring, clampedDt);
-      const jitter = stepOscillation(osc, clampedDt);
-      const dx = spring.ox + jitter.x;
-      const dy = spring.oy + jitter.y;
-      const dz = spring.oz + jitter.z;
+      stepSpring(spring, dt);
+      let wx = 0;
+      let wy = 0;
+      if (wave.amplitude > 1e-4) {
+        wave.phase += dt * wave.frequencyHz * Math.PI * 2;
+        wx = Math.sin(wave.phase) * wave.amplitude;
+        wy = Math.cos(wave.phase * 1.37) * wave.amplitude * 0.7;
+        wave.amplitude *= Math.exp(-wave.decay * dt);
+      } else {
+        wave.amplitude = 0;
+      }
 
-      currentPose = {
-        position: { x: pose.position.x + dx, y: pose.position.y + dy, z: pose.position.z + dz },
-        target: { x: pose.target.x + dx, y: pose.target.y + dy, z: pose.target.z + dz },
+      return {
+        position: { x: pose.position.x + spring.ox + wx, y: pose.position.y + spring.oy + wy, z: pose.position.z + spring.oz },
+        target: { x: pose.target.x + wx * 0.5, y: pose.target.y + wy * 0.5, z: pose.target.z },
         up: pose.up,
         fovDeg: pose.fovDeg,
       };
-      return currentPose;
-    },
-    get pose(): CameraPose {
-      return currentPose;
-    },
-    get inputBasis(): InputBasis {
-      return currentBasis;
     },
   };
 }
