@@ -1,5 +1,6 @@
 // kairos/net/lan — Minimal Bun.serve WebSocket adapter for zero-config Co-op LAN sessions (same NetHost runs in memory or Cloudflare Durable Objects!).
 
+import { makeTickPump } from "./_pump.ts";
 import type { NetHost, NetPeer } from "./host.ts";
 
 export interface LanRoomOptions {
@@ -18,7 +19,6 @@ export interface LanRoomServer {
 }
 
 const DEFAULT_MAX_LAN_PAYLOAD = 1_048_576;
-const MAX_CATCHUP_STEPS = 5;
 
 function resolveMaxPayload(raw: number | undefined): number {
   if (raw === undefined) return DEFAULT_MAX_LAN_PAYLOAD;
@@ -27,7 +27,8 @@ function resolveMaxPayload(raw: number | undefined): number {
 }
 
 export function serveLanRoom(options: LanRoomOptions): LanRoomServer {
-  const fixedDtMs = Math.max(1, (options.fixedDtSec ?? options.host.fixedDt) * 1000);
+  const fixedDtSec = options.fixedDtSec ?? options.host.fixedDt;
+  const fixedDtMs = Math.max(1, fixedDtSec * 1000);
   const maxPayloadLength = resolveMaxPayload(options.maxPayloadLength);
   const peers = new WeakMap<object, NetPeer>();
 
@@ -66,18 +67,8 @@ export function serveLanRoom(options: LanRoomOptions): LanRoomServer {
     },
   });
 
-  const clock = { lastMs: performance.now(), accMs: 0 };
-  const timer = setInterval(() => {
-    const now = performance.now();
-    clock.accMs = Math.min(clock.accMs + Math.max(0, now - clock.lastMs), fixedDtMs * MAX_CATCHUP_STEPS);
-    clock.lastMs = now;
-    const steps = { n: 0 };
-    while (clock.accMs >= fixedDtMs && steps.n < MAX_CATCHUP_STEPS) {
-      options.host.step();
-      clock.accMs -= fixedDtMs;
-      steps.n += 1;
-    }
-  }, Math.max(4, Math.floor(fixedDtMs * 0.5)));
+  const pump = makeTickPump(options.host, performance.now(), fixedDtSec);
+  const timer = setInterval(() => { pump(performance.now()); }, Math.max(4, Math.floor(fixedDtMs * 0.5)));
 
   const port = server.port ?? options.port ?? 0;
   const hostDisplay = options.hostname === undefined || options.hostname === "0.0.0.0" ? "127.0.0.1" : options.hostname;

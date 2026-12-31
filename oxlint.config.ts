@@ -21,7 +21,7 @@ export default defineConfig({
       },
     },
     {
-      files: ["**/packages/kairos/src/net/lan.ts"],
+      files: ["**/packages/kairos/src/net/lan.ts", "**/packages/kairos/src/net/do.ts"],
       rules: {
         "kairos/no-nondeterministic-sim": "off",
       },

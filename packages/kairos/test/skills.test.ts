@@ -266,6 +266,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `import { verifyVfxAndAudio } from "./src/client/kairos-vfx-0.ts";`,
           `import { verify2dHeadless } from "./src/client/kairos-2d-0.ts";`,
           `import { verifyNetHeadless } from "./src/client/kairos-net-0.ts";`,
+          `import { verifyLobbyHeadless } from "./src/client/kairos-net-1.ts";`,
           `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
           `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
           ``,
@@ -282,6 +283,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `verifyVfxAndAudio();`,
           `verify2dHeadless();`,
           `verifyNetHeadless();`,
+          `verifyLobbyHeadless();`,
           `await verifySimulation();`,
           `await verifyClientHeadless();`,
         ].join("\n");

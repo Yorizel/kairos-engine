@@ -1,4 +1,4 @@
-// kairos/net/host — Runtime-agnostic authoritative NetHost (strict FIFO global intent budget, DO hibernation `idle` check, zero ghost entities on restore!).
+// kairos/net/host — Runtime-agnostic authoritative NetHost (strict FIFO global intent budget, ping/pong RTT, peerTimeoutTicks, DO hibernation `idle`, zero ghost entities!).
 
 import { controllerId, seqNo, type ControllerId, type SimTick } from "../protocol/ids.ts";
 import type { Intent, IntentEnvelope } from "../protocol/intent.ts";
@@ -23,6 +23,8 @@ export interface NetHostOptions {
   readonly maxPeers?: number;
   /** Broadcast authoritative post-step StateHash every N ticks for zero-desync verification (default 60; 0 disables). */
   readonly hashEvery?: number;
+  /** Disconnect silent/half-open peers after N ticks without any valid client message (default 0 = disabled). */
+  readonly peerTimeoutTicks?: number;
 }
 
 export interface NetHost {
@@ -52,11 +54,14 @@ interface PeerSeat {
   joined: boolean;
   resyncRequested: boolean;
   lastResyncTick: number;
+  lastHeardTick: number;
+  pingsThisStep: number;
 }
 
 const MAX_INTENTS_PER_PEER_PER_TICK = 32;
 const MAX_GLOBAL_INTENTS_PER_TICK = 480;
 const MAX_PEER_INBOX = 256;
+const MAX_PINGS_PER_STEP = 8;
 const RESYNC_MIN_INTERVAL_TICKS = 60;
 
 // Strict FIFO drain (preserves press -> release order even under lag bursts, and enforces per-peer + global caps under IntentScheduler's 512 limit!).
@@ -80,6 +85,7 @@ function drainPeerInboxFifo(seat: PeerSeat, tick: SimTick, limit: number, nextSe
 export function makeNetHost(options: NetHostOptions): NetHost {
   const maxPeers = Math.max(1, Math.min(64, Math.floor(options.maxPeers ?? 8)));
   const hashEvery = Math.max(0, Math.floor(options.hashEvery ?? 60));
+  const peerTimeoutTicks = Math.max(0, Math.floor(options.peerTimeoutTicks ?? 0));
   const seats = new Map<NetPeer, PeerSeat>();
   const pendingLeaves = new Set<ControllerId>();
 
@@ -125,7 +131,7 @@ export function makeNetHost(options: NetHostOptions): NetHost {
   function handleHello(peer: NetPeer, build: string, fingerprint: number, fixedDt: number): void {
     const existing = seats.get(peer);
     if (existing !== undefined) {
-      // Repeat hello on same socket (e.g. client.open() retry): schedule a clean resync once joined instead of hanging!
+      existing.lastHeardTick = options.world.clock.tick;
       if (existing.joined) existing.resyncRequested = true;
       return;
     }
@@ -139,7 +145,37 @@ export function makeNetHost(options: NetHostOptions): NetHost {
     }
     const ctrl = controllerId(seqRef.nextCtrl);
     seqRef.nextCtrl += 1;
-    seats.set(peer, { peer, controller: ctrl, inbox: [], active: true, joined: false, resyncRequested: false, lastResyncTick: -1000 });
+    seats.set(peer, {
+      peer,
+      controller: ctrl,
+      inbox: [],
+      active: true,
+      joined: false,
+      resyncRequested: false,
+      lastResyncTick: -1000,
+      lastHeardTick: options.world.clock.tick,
+      pingsThisStep: 0,
+    });
+  }
+
+  function handlePing(seat: PeerSeat, ts: number): void {
+    seat.pingsThisStep += 1;
+    if (seat.pingsThisStep > MAX_PINGS_PER_STEP) {
+      try { seat.peer.close(4004, "ping_flood"); } catch { /* ignore */ }
+      dropPeer(seat.peer);
+      return;
+    }
+    safeSend(seat, encodeNetMessage({ t: "pong", ts }));
+  }
+
+  function pruneSilentPeers(tick: SimTick): void {
+    if (peerTimeoutTicks <= 0) return;
+    for (const seat of Array.from(seats.values())) {
+      if (tick - seat.lastHeardTick >= peerTimeoutTicks) {
+        try { seat.peer.close(4008, "peer_timeout"); } catch { /* ignore */ }
+        dropPeer(seat.peer);
+      }
+    }
   }
 
   function sendWelcomesAndResyncs(tick: SimTick): ReadonlyArray<PeerSeat> {
@@ -176,6 +212,8 @@ export function makeNetHost(options: NetHostOptions): NetHost {
       if (msg.t === "hello") { handleHello(peer, msg.build, msg.fingerprint, msg.fixedDt); return; }
       const seat = seats.get(peer);
       if (seat === undefined) { peer.close(4003, "not_authenticated"); return; }
+      seat.lastHeardTick = options.world.clock.tick;
+      if (msg.t === "ping") { handlePing(seat, msg.ts); return; }
       if (msg.t === "resync") { seat.resyncRequested = true; return; }
       if (seat.inbox.length >= MAX_PEER_INBOX) { peer.close(4004, "inbox_overflow"); dropPeer(peer); return; }
       seat.inbox.push({ intent: msg.intent, ...(msg.bufferTicks === undefined ? {} : { bufferTicks: msg.bufferTicks }) });
@@ -183,6 +221,9 @@ export function makeNetHost(options: NetHostOptions): NetHost {
     disconnect: dropPeer,
     step(): void {
       const tick = options.world.clock.tick;
+      pruneSilentPeers(tick);
+      for (const seat of seats.values()) seat.pingsThisStep = 0;
+
       const acceptedJoiners = (() => {
         try { return sendWelcomesAndResyncs(tick); } catch (err: unknown) { closeAll(1011, "host_save_error"); throw err; }
       })();

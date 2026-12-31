@@ -538,7 +538,7 @@ describe("v0.15.0: world.save/restore, Codec Security, Deterministic NetHost/Net
     const h20 = makeNetHost({ world: w20, session: testSession, build: "dt" });
     const closeReason = { code: 0 };
     const badDtPeer: NetPeer = { send(): void {}, close(code): void { closeReason.code = code ?? 0; } };
-    h20.receive(badDtPeer, encodeNetMessage({ t: "hello", v: 1, build: "dt", fingerprint: w20.fingerprint, fixedDt: 1 / 60 }));
+    h20.receive(badDtPeer, encodeNetMessage({ t: "hello", v: 2, build: "dt", fingerprint: w20.fingerprint, fixedDt: 1 / 60 }));
     expect(closeReason.code).toBe(4001);
     expect(() => decodeClientMessage(JSON.stringify({ t: "intent", intent: { kind: "analog", axisId: "move", x: 999, y: 0, magnitude: 1 } }))).toThrow();
 

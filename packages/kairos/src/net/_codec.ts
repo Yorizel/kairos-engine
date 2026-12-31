@@ -20,6 +20,7 @@ const I32 = Schema.Int.check(Schema.isBetween({ minimum: -0x8000_0000, maximum: 
 const TickNum = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const BufferNum = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 60 }));
 const PosFinite = Schema.Finite.check(Schema.isGreaterThan(0));
+const NonNegFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
 const Vec3Schema = Schema.Struct({ x: BoundedNum, y: BoundedNum, z: BoundedNum });
 
@@ -55,6 +56,7 @@ const ClientMsgSchema = Schema.Union([
   Schema.Struct({ t: Schema.Literal("hello"), v: Schema.Literal(NET_PROTOCOL_VERSION), build: BoundedStr, fingerprint: U32, fixedDt: PosFinite }),
   Schema.Struct({ t: Schema.Literal("intent"), intent: IntentSchema, bufferTicks: Schema.optional(BufferNum) }),
   Schema.Struct({ t: Schema.Literal("resync") }),
+  Schema.Struct({ t: Schema.Literal("ping"), ts: NonNegFinite }),
 ]);
 
 const ModKindSchema = Schema.Literals(["flat", "inc", "more", "convert", "gain", "override", "clampMin", "clampMax"]);
@@ -124,10 +126,13 @@ const BundleMsgSchema = Schema.Struct({
   hash: Schema.optional(U32),
 });
 
-const HostMsgSchema = Schema.Union([WelcomeMsgSchema, BundleMsgSchema]);
+const PongMsgSchema = Schema.Struct({ t: Schema.Literal("pong"), ts: NonNegFinite });
+
+const HostMsgSchema = Schema.Union([WelcomeMsgSchema, BundleMsgSchema, PongMsgSchema]);
 
 const decodeClientRaw = Schema.decodeUnknownSync(ClientMsgSchema);
 const decodeHostRaw = Schema.decodeUnknownSync(HostMsgSchema);
+const decodeWorldStateRaw = Schema.decodeUnknownSync(WorldStateSchema);
 
 // Normalize -0 -> +0 on ingest so JSON round-trips never create silent -0 vs +0 divergence!
 const norm0 = (v: number): number => v + 0;
@@ -208,10 +213,15 @@ export function encodeNetMessage(msg: NetMessage): string {
   return JSON.stringify(msg);
 }
 
+export function decodeWorldState(raw: unknown): WorldState {
+  return brandWorldState(decodeWorldStateRaw(raw));
+}
+
 export function decodeClientMessage(raw: string): ClientNetMessage {
   const parsed = parseBoundedJson(raw, MAX_CLIENT_MSG_BYTES);
   const dec = decodeClientRaw(parsed);
   if (dec.t === "hello" || dec.t === "resync") return dec;
+  if (dec.t === "ping") return { t: "ping", ts: norm0(dec.ts) };
   return {
     t: "intent",
     intent: normalizeIntent(dec.intent),
@@ -225,6 +235,7 @@ export function decodeHostMessage(raw: string): HostNetMessage {
   if (dec.t === "welcome") {
     return { t: "welcome", controller: controllerId(dec.controller), state: brandWorldState(dec.state) };
   }
+  if (dec.t === "pong") return { t: "pong", ts: norm0(dec.ts) };
   return {
     t: "bundle",
     tick: simTick(dec.tick),

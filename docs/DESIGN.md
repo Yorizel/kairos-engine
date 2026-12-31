@@ -7,7 +7,7 @@ Engine ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1`, Three.js WebGPU
 - `packages/kairos/src/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `events`, `fsm`, `plugin`).
 - `packages/kairos/src/client/*` — primitivas WebGPU 3D & compartilhadas (`renderer`, `light`, `camera`, `input`, `scene`, `cues`, `model`, `anim`, `vfx`, `sound` Sound Engine v2 Híbrida + `makeSoundStage`, `ui`, `fx-clock`).
 - `packages/kairos/src/client-2d/*` — backend 2D oficial sobre PixiJS v8 (`renderer`, `stage`, `vfx`, `tilemap`) com 0 bytes de `three`.
-- `packages/kairos/src/net/*` — Co-op em LAN determinístico & multiplayer transporte-agnóstico (`host`, `client`, `lan` sobre `world.save()`/`world.restore()` — pronto para `Bun.serve` e Cloudflare Durable Objects / Alchemy, 0 bytes de `three`/`pixi.js`).
+- `packages/kairos/src/net/*` — Co-op LAN & Online determinístico (`host`, `client` com `ping`/`pong` RTT, `lan`, `do` Cloudflare Durable Objects Hibernation + `lobby` transporte-agnóstico sobre `world.save()`/`world.restore()`, 0 bytes de `three`/`pixi.js`).
 - `packages/kairos/src/cli/*` — CLI nativo sem Chrome sobre Dawn (`dev`, `build`, `inspect`, `preview`, `shot`, `doctor`, `bench` com `_dedupe.ts` e zero Chrome/Playwright).
 - `packages/kairos/src/testing/*` — `scenario`, `shuffle`, `invariant`, `bot`, `motion`, `scene`, `scene-2d`.
 - `packages/oxlint/src/*` — regras ESTree `kairos/*` + preset compilado (`dist/*.js` + `.d.ts`) escopado via `overrides.files`.

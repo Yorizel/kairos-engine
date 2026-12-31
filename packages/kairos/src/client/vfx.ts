@@ -163,7 +163,7 @@ export interface VfxSystem {
   /** Shifts all live particles, attractors, ribbons, and VFX PointLights by `(dx, dy, dz)` when a floating origin rebases. */
   shiftOrigin(dx: number, dy: number, dz: number): void;
   ribbon(spec: VfxRibbonSpec): VfxRibbon;
-  warm(renderer: WebGPURenderer, scene: Scene, camera: Camera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
+  warm(renderer: Partial<Pick<WebGPURenderer, "compileAsync">>, scene: Scene, camera: Camera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
   readonly live: number;
   clear(): void;
   dispose(): void;
@@ -257,8 +257,13 @@ function assertCurve(curve: VfxCurve | undefined, label: string): void {
   if (!Number.isFinite(curve[0]) || !Number.isFinite(curve[1])) throw new RangeError(`Non-finite VFX ${label} curve`);
 }
 
-function validateVfxLook(op: VfxLook, textures: Readonly<Record<string, Texture>>): void {
-  if (op.tex !== undefined && !Object.hasOwn(textures, op.tex)) throw new RangeError(`Unknown VFX texture "${op.tex}"`);
+const burstTex = (op: Extract<VfxOp, { readonly kind: "burst" }>): string | undefined =>
+  op.tex === "quad" ? undefined : (op.tex ?? "soft");
+
+function validateVfxLook(op: VfxLook, textures: Readonly<Record<string, Texture>>, allowQuad: boolean): void {
+  if (op.tex !== undefined && !(allowQuad && op.tex === "quad") && !Object.hasOwn(textures, op.tex)) {
+    throw new RangeError(`Unknown VFX texture "${op.tex}"`);
+  }
   if (op.intensity !== undefined) assertPositiveFinite(op.intensity, "intensity");
   assertCurve(op.opacity, "opacity");
   assertFinite(op.yOffset, "yOffset");
@@ -288,7 +293,7 @@ function validateVfxOp(op: VfxOp, textures: Readonly<Record<string, Texture>>, s
     if (op.intensity < 0 || op.range < 0) throw new RangeError("VFX light intensity and range must be >= 0");
     return;
   }
-  validateVfxLook(op, textures);
+  validateVfxLook(op, textures, op.kind === "burst");
   if (op.kind === "mesh") {
     if (!["disc", "ring", "arc", "tube"].includes(op.geo) && !Object.hasOwn(shapes, op.geo)) {
       throw new RangeError(`Unknown VFX shape "${op.geo}"`);
@@ -562,6 +567,9 @@ const DEFAULT_NORMAL: Vec3 = { x: 0, y: 1, z: 0 };
 export function makeVfx(options: VfxOptions): VfxSystem {
   const cap = options.capacityPerBatch ?? 256;
   if (!Number.isInteger(cap) || cap <= 0) throw new RangeError(`Invalid VFX capacityPerBatch: ${String(cap)}`);
+  if (options.textures !== undefined && Object.hasOwn(options.textures, "quad")) {
+    throw new RangeError('VFX texture key "quad" is reserved for untextured bursts');
+  }
   const textures: Readonly<Record<string, Texture>> = { ...getBuiltinVfxTextures(), ...options.textures };
   const shapes = options.shapes ?? {};
   const batches = new Map<string, VfxBatch>();
@@ -626,7 +634,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   }
 
   function emitBurst(op: Extract<VfxOp, { readonly kind: "burst" }>, at: VfxAt, color: number): void {
-    const batch = batchFor("quad", op.tex, op.blend ?? "additive");
+    const batch = batchFor("quad", burstTex(op), op.blend ?? "additive");
     const count = Math.max(0, Math.floor(op.count));
     const intensity = op.intensity ?? 1;
     const py = at.y + (op.yOffset ?? 0);
@@ -789,7 +797,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     async warm(renderer, scene, camera, tables): Promise<void> {
       const warmOp = (op: VfxOp): void => {
         if (op.kind === "burst") {
-          batchFor("quad", op.tex, op.blend ?? "additive");
+          batchFor("quad", burstTex(op), op.blend ?? "additive");
           for (const sub of op.onEnd ?? []) warmOp(sub);
         } else if (op.kind === "mesh") {
           batchFor(op.geo, op.tex, op.blend ?? "additive");

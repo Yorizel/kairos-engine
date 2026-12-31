@@ -1,4 +1,4 @@
-// kairos/net/client — Transport-agnostic deterministic NetClient (applies Host tick bundles, verifies StateHash, recovers cleanly from step throws & tab sleep!).
+// kairos/net/client — Transport-agnostic deterministic NetClient (applies Host tick bundles, measures real RTT via ping/pong, verifies StateHash, auto-resyncs!).
 
 import { type ControllerId } from "../protocol/ids.ts";
 import type { Intent, IntentEnvelope } from "../protocol/intent.ts";
@@ -16,6 +16,8 @@ export interface NetClientOptions {
   readonly session: NetSession;
   readonly build: string;
   readonly send: (data: string) => void;
+  /** Monotonic millisecond clock (e.g. `() => performance.now()`) required when calling `client.ping()`. */
+  readonly nowMs?: () => number;
   /** Maximum catch-up bundles applied in a single `advance()` call (default 8). */
   readonly maxCatchUp?: number;
 }
@@ -26,8 +28,12 @@ export interface NetClient {
   readonly queuedBundles: number;
   readonly desyncs: number;
   readonly resyncs: number;
+  /** Smoothed round-trip time in milliseconds (0 before the first pong sample; EMA alpha 0.25 after). */
+  readonly rttMs: number;
   readonly lastError: unknown;
   open(): void;
+  /** Sends a lightweight RTT probe (safe to call every frame: 1 in-flight max & at most 1/sec; requires `options.nowMs`). */
+  ping(): void;
   receive(data: string): void;
   submit(input: Intent | IntentEnvelope, bufferTicks?: number): void;
   advance(afterStep?: (world: World) => void): number;
@@ -36,6 +42,9 @@ export interface NetClient {
 
 const MAX_CLIENT_QUEUE = 600;
 const MAX_WIRE_BUFFER_TICKS = 60;
+const MIN_PING_INTERVAL_MS = 1000;
+const PING_TIMEOUT_MS = 5000;
+const RTT_EMA_ALPHA = 0.25;
 
 export function makeNetClient(options: NetClientOptions): NetClient {
   const maxCatchUp = Math.max(1, Math.floor(options.maxCatchUp ?? 8));
@@ -45,8 +54,22 @@ export function makeNetClient(options: NetClientOptions): NetClient {
     controller: ControllerId | 0;
     desyncs: number;
     resyncs: number;
+    rttMs: number;
+    hasRtt: boolean;
+    pendingPingTs: number | undefined;
+    lastPingMs: number;
     lastError: unknown;
-  } = { status: "idle", controller: 0, desyncs: 0, resyncs: 0, lastError: undefined };
+  } = {
+    status: "idle",
+    controller: 0,
+    desyncs: 0,
+    resyncs: 0,
+    rttMs: 0,
+    hasRtt: false,
+    pendingPingTs: undefined,
+    lastPingMs: -Infinity,
+    lastError: undefined,
+  };
 
   function sendMsg(msg: ClientNetMessage): void {
     options.send(encodeNetMessage(msg));
@@ -60,15 +83,26 @@ export function makeNetClient(options: NetClientOptions): NetClient {
     sendMsg({ t: "resync" });
   }
 
+  function handlePong(ts: number): void {
+    if (st.pendingPingTs === undefined || ts !== st.pendingPingTs || options.nowMs === undefined) return;
+    st.pendingPingTs = undefined;
+    const sample = Math.max(0, options.nowMs() - ts);
+    if (!Number.isFinite(sample)) return;
+    st.rttMs = st.hasRtt ? st.rttMs + (sample - st.rttMs) * RTT_EMA_ALPHA : sample;
+    st.hasRtt = true;
+  }
+
   return {
     get status(): NetClientStatus { return st.status; },
     get controller(): ControllerId | 0 { return st.controller; },
     get queuedBundles(): number { return queue.length; },
     get desyncs(): number { return st.desyncs; },
     get resyncs(): number { return st.resyncs; },
+    get rttMs(): number { return st.rttMs; },
     get lastError(): unknown { return st.lastError; },
     open(): void {
       st.status = "handshaking";
+      st.pendingPingTs = undefined;
       queue.length = 0;
       sendMsg({
         t: "hello",
@@ -78,9 +112,27 @@ export function makeNetClient(options: NetClientOptions): NetClient {
         fixedDt: options.world.clock.fixedDt,
       });
     },
+    ping(): void {
+      if (options.nowMs === undefined) throw new RangeError("NetClient.ping() requires options.nowMs");
+      if (st.status === "idle" || st.status === "closed") return;
+      const now = options.nowMs();
+      if (!Number.isFinite(now) || now < 0 || now - st.lastPingMs < MIN_PING_INTERVAL_MS) return;
+      // Expire a lost/dropped in-flight ping after PING_TIMEOUT_MS so keepalive & RTT never wedge permanently!
+      if (st.pendingPingTs !== undefined && now - st.pendingPingTs < PING_TIMEOUT_MS) return;
+      // Set pendingPingTs BEFORE sendMsg (supports synchronous in-memory transports) & clear if sendMsg throws!
+      st.pendingPingTs = now;
+      st.lastPingMs = now;
+      try {
+        sendMsg({ t: "ping", ts: now });
+      } catch (err: unknown) {
+        st.pendingPingTs = undefined;
+        throw err;
+      }
+    },
     receive(data): void {
       if (st.status === "closed") return;
       const msg = decodeHostMessage(data);
+      if (msg.t === "pong") { handlePong(msg.ts); return; }
       if (msg.t === "welcome") {
         // Leave "ready" BEFORE restoring so a failed restore never leaves the client falsely reporting "ready"!
         st.status = "resyncing";
@@ -139,6 +191,7 @@ export function makeNetClient(options: NetClientOptions): NetClient {
     },
     close(): void {
       st.status = "closed";
+      st.pendingPingTs = undefined;
       queue.length = 0;
     },
   };
