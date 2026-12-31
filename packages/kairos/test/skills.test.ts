@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate, Schema } from "effect";
 import oxlintPlugin from "../../oxlint/src/plugin.ts";
+import { createKairosOxlintConfig } from "../../oxlint/src/preset.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const PKG_DIR = resolve(import.meta.dir, "..");
@@ -232,14 +233,13 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           throw new Error(`effect-tsgo tsrs failed on skill code blocks:\n${tsrs.stdout}\n${tsrs.stderr}`);
         }
 
-        // 2. Lint EVERY block with the repo's exact .oxlintrc.json (including sim/ overrides)!
-        const rawOxlint = readFileSync(join(REPO_ROOT, ".oxlintrc.json"), "utf8");
-        const patchedOxlint = rawOxlint.replace(
-          "./packages/oxlint/src/plugin.ts",
-          join(REPO_ROOT, "packages/oxlint/src/plugin.ts"),
-        );
+        // 2. Lint EVERY block with the official @kairos/oxlint preset (including sim/ overrides)!
         const oxlintCfgPath = join(tmpDir, ".oxlintrc.json");
-        writeFileSync(oxlintCfgPath, patchedOxlint, "utf8");
+        writeFileSync(
+          oxlintCfgPath,
+          JSON.stringify(createKairosOxlintConfig({ pluginSpecifier: join(REPO_ROOT, "packages/oxlint/src/plugin.ts") }), null, 2),
+          "utf8",
+        );
         const oxlint = spawnSync(
           tsgoBin,
           ["oxlint", "--type-aware", "--deny-warnings", "-c", oxlintCfgPath, ...writtenFiles.map((f) => join(tmpDir, f))],

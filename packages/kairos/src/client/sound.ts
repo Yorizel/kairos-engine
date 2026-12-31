@@ -1,419 +1,315 @@
-// kairos/client/sound — First-party layered procedural Sound Design + URL audio bank (FM/osc/noise, resonant biquad sweep, ADSR, soft drive, feedback micro-reverb, master limiter, 3D pan, headless PCM/WAV, video-record output node).
+// kairos/client/sound — Kairos Sound Engine v2 Hybrid:
+// Lazy on-demand synthesis (+ warm()), deterministic per-variant seed, PolyBLEP/Modal/Karplus, BusGraph (sfx/ui/music/ambience/master + optional HPF + limiter),
+// Sidechain/Ducking, Priority + Voice Stealing + minGapSec, Wwise-style data containers, shared FDN Reverb ConvolverNode (normalize=false, post-bus send),
+// Snapshots, resilient loops, stereo mix & makeSoundStage.
 
 import type { Vec3 } from "../protocol/volume.ts";
+import { makeClientRng } from "./_rng.ts";
+import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb } from "./_sound_dsp.ts";
+import { computeSpatialGains, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type MixSoundTrackOptions, type SoundRecorder } from "./_sound_mix.ts";
+import { makeSoundStage } from "./_sound_stage.ts";
+import type {
+  BusConfig,
+  DuckSpec,
+  KarplusSourceSpec,
+  LayerContainerDef,
+  LayeredSoundDef,
+  ModalModeSpec,
+  ModalSourceSpec,
+  NoiseKind,
+  OscSourceSpec,
+  OscWave,
+  RandomSoundDef,
+  SoundBank,
+  SoundBankOptions,
+  SoundBusId,
+  SoundDef,
+  SoundFilterKind,
+  SoundFilterSpec,
+  SoundLayer,
+  SoundLoopHandle,
+  SoundLoopOptions,
+  SoundLoopRule,
+  SoundPlayOptions,
+  SoundReverbSpec,
+  SoundSink,
+  SoundSnapshotSpec,
+  SoundStage,
+  SoundStageSpec,
+  SoundTrackData,
+  SoundTrackEvent,
+  SoundTrackListenerSample,
+  SoundTrackLoop,
+  SoundTrackLoopSample,
+  StereoPcm,
+  SwitchSoundDef,
+  UrlSoundDef,
+} from "./_sound_types.ts";
 
-export type OscWave = "sine" | "triangle" | "sawtooth" | "square";
-export type NoiseKind = "white" | "pink";
-export type SoundFilterKind = "lowpass" | "bandpass" | "highpass";
-
-export interface OscSourceSpec {
-  readonly wave: OscWave;
-  readonly freqFrom: number;
-  readonly freqTo?: number;
-  readonly fmRatio?: number;
-  readonly fmDepth?: number;
-}
-
-export interface SoundFilterSpec {
-  readonly type: SoundFilterKind;
-  readonly cutFrom: number;
-  readonly cutTo?: number;
-  readonly q?: number;
-}
-
-export interface SoundLayer {
-  readonly osc?: OscSourceSpec;
-  readonly noise?: NoiseKind;
-  readonly filter?: SoundFilterSpec;
-  readonly duration: number;
-  readonly delaySec?: number;
-  readonly rise?: number;
-  readonly decay?: number;
-  readonly sustain?: number;
-  readonly release?: number;
-  readonly gain?: number;
-  readonly drive?: number;
-}
-
-export interface SoundReverbSpec {
-  readonly time?: number;
-  readonly mix?: number;
-}
-
-export interface LayeredSoundDef {
-  readonly layers: ReadonlyArray<SoundLayer>;
-  readonly reverb?: SoundReverbSpec;
-  readonly gain?: number;
-  readonly pitchJitter?: number;
-  readonly gainJitter?: number;
-}
-
-export interface UrlSoundDef {
-  readonly url: string;
-  readonly gain?: number;
-  readonly pitchJitter?: number;
-  readonly gainJitter?: number;
-}
-
-export type SoundDef = LayeredSoundDef | UrlSoundDef;
-
-export interface SoundPlayOptions {
-  readonly gain?: number;
-  /** Optional playback rate multiplier per call (e.g., pentatonic scales/melodies without duplicating sound defs). */
-  readonly rate?: number;
-  readonly x?: number;
-  readonly y?: number;
-  readonly z?: number;
-}
-
-export interface SoundBankOptions {
-  readonly maxVoices?: number;
-  readonly masterGain?: number;
-  readonly sampleRate?: number;
-  readonly seed?: number;
-  readonly context?: AudioContext;
-  readonly onLoadError?: (url: string, error: unknown) => void;
-}
-
-export interface SoundLoopOptions {
-  readonly gain?: number;
-  readonly rate?: number;
-  readonly x?: number;
-  readonly y?: number;
-  readonly z?: number;
-}
-
-export interface SoundLoopHandle {
-  readonly active: boolean;
-  set(opts: SoundLoopOptions): void;
-  stop(fadeSec?: number): void;
-}
-
-export interface SoundBank {
-  readonly output: GainNode | undefined;
-  readonly activeVoices: number;
-  play(id: string, opts?: SoundPlayOptions): void;
-  /** Starts a continuous looping voice (engines, thrusters, wind, ambiance) with smooth gain & rate modulation. */
-  loop(id: string, opts?: SoundLoopOptions): SoundLoopHandle;
-  setListener(pos: Vec3, forward: Vec3): void;
-  dispose(): void;
-}
-
-const TWO_PI = Math.PI * 2;
-
-function oscSample(wave: OscWave, phase: number): number {
-  const p = ((phase % TWO_PI) + TWO_PI) % TWO_PI;
-  const u = p / TWO_PI;
-  switch (wave) {
-    case "sine": return Math.sin(p);
-    case "triangle": return u < 0.25 ? u * 4 : u < 0.75 ? 2 - u * 4 : u * 4 - 4;
-    case "sawtooth": return 2 * u - 1;
-    case "square": return u < 0.5 ? 1 : -1;
-  }
-}
-
-interface EnvParams { readonly a: number; readonly d: number; readonly s: number; readonly r: number }
-
-function adsrEnv(t: number, dur: number, e: EnvParams): number {
-  if (t < 0 || t >= dur) return 0;
-  const relStart = Math.max(0, dur - e.r);
-  const env =
-    t < e.a ? (e.a > 0 ? t / e.a : 1)
-    : t < e.a + e.d ? (e.d > 0 ? 1 - ((t - e.a) / e.d) * (1 - e.s) : e.s)
-    : e.s;
-  if (e.r > 0 && t > relStart) return env * Math.max(0, 1 - (t - relStart) / e.r);
-  return env;
-}
-
-const assertOptNonNeg = (v: number | undefined, label: string): void => {
-  if (v !== undefined && (!Number.isFinite(v) || v < 0)) throw new RangeError(`Invalid SoundLayer ${label}: ${String(v)}`);
+export {
+  computeSpatialGains,
+  encodeWav,
+  makeSoundRecorder,
+  makeSoundStage,
+  mixSoundTrackPcm,
+  polyBlepOsc,
+  renderFdnImpulseResponse,
+  renderSoundPcm,
+  runFdnReverb,
+  type BusConfig,
+  type DuckSpec,
+  type KarplusSourceSpec,
+  type LayerContainerDef,
+  type LayeredSoundDef,
+  type MixSoundTrackOptions,
+  type ModalModeSpec,
+  type ModalSourceSpec,
+  type NoiseKind,
+  type OscSourceSpec,
+  type OscWave,
+  type RandomSoundDef,
+  type SoundBank,
+  type SoundBankOptions,
+  type SoundBusId,
+  type SoundDef,
+  type SoundFilterKind,
+  type SoundFilterSpec,
+  type SoundLayer,
+  type SoundLoopHandle,
+  type SoundLoopOptions,
+  type SoundLoopRule,
+  type SoundPlayOptions,
+  type SoundRecorder,
+  type SoundReverbSpec,
+  type SoundSink,
+  type SoundSnapshotSpec,
+  type SoundStage,
+  type SoundStageSpec,
+  type SoundTrackData,
+  type SoundTrackEvent,
+  type SoundTrackListenerSample,
+  type SoundTrackLoop,
+  type SoundTrackLoopSample,
+  type StereoPcm,
+  type SwitchSoundDef,
+  type UrlSoundDef,
 };
 
-const assertOptPos = (v: number | undefined, label: string): void => {
-  if (v !== undefined && (!Number.isFinite(v) || v <= 0)) throw new RangeError(`Invalid SoundLayer ${label}: ${String(v)}`);
-};
-
-function validateLayer(layer: SoundLayer): void {
-  if (layer.osc === undefined && layer.noise === undefined) throw new RangeError("SoundLayer requires osc or noise");
-  if (!Number.isFinite(layer.duration) || layer.duration <= 0) throw new RangeError(`Invalid SoundLayer duration: ${String(layer.duration)}`);
-  assertOptNonNeg(layer.delaySec, "delaySec");
-  assertOptNonNeg(layer.rise, "rise");
-  assertOptNonNeg(layer.decay, "decay");
-  assertOptNonNeg(layer.sustain, "sustain");
-  assertOptNonNeg(layer.release, "release");
-  assertOptNonNeg(layer.gain, "gain");
-  assertOptNonNeg(layer.drive, "drive");
-  if (layer.osc !== undefined) {
-    assertOptPos(layer.osc.freqFrom, "osc.freqFrom");
-    assertOptPos(layer.osc.freqTo, "osc.freqTo");
-    assertOptNonNeg(layer.osc.fmRatio, "osc.fmRatio");
-    assertOptNonNeg(layer.osc.fmDepth, "osc.fmDepth");
-  }
-  if (layer.filter !== undefined) {
-    assertOptPos(layer.filter.cutFrom, "filter.cutFrom");
-    assertOptPos(layer.filter.cutTo, "filter.cutTo");
-    assertOptPos(layer.filter.q, "filter.q");
-  }
+interface ActiveVoiceRecord {
+  readonly priority: number;
+  readonly startedAt: number;
+  readonly stop: () => void;
 }
 
-function biquadCoeffs(type: SoundFilterKind, cutoff: number, q: number, sr: number) {
-  const fc = Math.max(20, Math.min(sr * 0.45, cutoff));
-  const w0 = (TWO_PI * fc) / sr;
-  const cos = Math.cos(w0);
-  const alpha = Math.sin(w0) / (2 * Math.max(0.1, q));
-  const a0 = 1 + alpha;
-  const b0 = type === "lowpass" ? (1 - cos) / 2 : type === "highpass" ? (1 + cos) / 2 : alpha;
-  const b1 = type === "lowpass" ? 1 - cos : type === "highpass" ? -(1 + cos) : 0;
-  const b2 = type === "lowpass" ? (1 - cos) / 2 : type === "highpass" ? (1 + cos) / 2 : -alpha;
-  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: (-2 * cos) / a0, a2: (1 - alpha) / a0 };
+interface BusNodeGroup {
+  readonly input: GainNode;
+  readonly duckGain: GainNode;
+  readonly userGain: GainNode;
+  readonly reverbTap: GainNode;
 }
 
-function mixLayerInto(out: Float32Array, layer: SoundLayer, sr: number, nextRng: () => number): void {
-  validateLayer(layer);
-  const startIdx = Math.max(0, Math.floor((layer.delaySec ?? 0) * sr));
-  const len = Math.max(1, Math.floor(layer.duration * sr));
-  const env: EnvParams = {
-    a: layer.rise ?? 0.004,
-    d: layer.decay ?? 0.08,
-    s: layer.sustain ?? 0.35,
-    r: layer.release ?? Math.min(0.08, layer.duration * 0.4),
-  };
-  const gain = layer.gain ?? 0.6;
-  const drive = layer.drive ?? 0;
-  const osc = layer.osc;
-  const flt = layer.filter;
-  const st = { carPhase: 0, modPhase: 0, pink0: 0, pink1: 0, pink2: 0, x1: 0, x2: 0, y1: 0, y2: 0 };
-
-  for (let i = 0; i < len; i += 1) {
-    const idx = startIdx + i;
-    if (idx >= out.length) break;
-    const t = i / sr;
-    const u = i / len;
-    const rawOsc = osc === undefined ? 0 : (() => {
-      const f = osc.freqTo === undefined ? osc.freqFrom : osc.freqFrom * Math.pow(Math.max(1, osc.freqTo) / osc.freqFrom, u);
-      const fmRatio = osc.fmRatio ?? 0;
-      const fmDepth = osc.fmDepth ?? 0;
-      st.modPhase += (TWO_PI * f * fmRatio) / sr;
-      const mod = fmRatio > 0 && fmDepth > 0 ? Math.sin(st.modPhase) * fmDepth : 0;
-      st.carPhase += (TWO_PI * f) / sr;
-      return oscSample(osc.wave, st.carPhase + mod);
-    })();
-    const rawNoise = layer.noise === undefined ? 0 : (() => {
-      const w = nextRng() * 2 - 1;
-      if (layer.noise === "white") return w;
-      st.pink0 = 0.997 * st.pink0 + w * 0.029;
-      st.pink1 = 0.985 * st.pink1 + w * 0.032;
-      st.pink2 = 0.950 * st.pink2 + w * 0.048;
-      return (st.pink0 + st.pink1 + st.pink2 + w * 0.18) * 1.6;
-    })();
-    const raw = rawOsc + rawNoise;
-    const filtered = flt === undefined ? raw : (() => {
-      const cut = flt.cutTo === undefined ? flt.cutFrom : flt.cutFrom * Math.pow(Math.max(20, flt.cutTo) / flt.cutFrom, u);
-      const c = biquadCoeffs(flt.type, cut, flt.q ?? 1.0, sr);
-      const y = c.b0 * raw + c.b1 * st.x1 + c.b2 * st.x2 - c.a1 * st.y1 - c.a2 * st.y2;
-      st.x2 = st.x1; st.x1 = raw; st.y2 = st.y1; st.y1 = y;
-      return y;
-    })();
-    const shaped = drive > 0 ? Math.tanh(filtered * (1 + drive * 4)) / Math.tanh(1 + drive * 4) : filtered;
-    out[idx] = (out[idx] ?? 0) + shaped * adsrEnv(t, layer.duration, env) * gain;
-  }
-}
-
-// True feedback comb micro-reverb (3 mutually-prime delay lines): `time` genuinely sets RT60 tail length!
-function applyMicroReverb(buf: Float32Array, rev: SoundReverbSpec, sr: number): void {
-  const mix = Math.max(0, Math.min(0.85, rev.mix ?? 0.25));
-  const rt60 = Math.min(1.5, Math.max(0.05, rev.time ?? 0.18));
-  if (mix <= 0) return;
-  const dry = new Float32Array(buf);
-  const wet = new Float32Array(buf.length);
-  const tapMs = [19, 31, 47];
-  for (const ms of tapMs) {
-    const delay = Math.max(1, Math.floor((ms / 1000) * sr));
-    const fb = Math.min(0.88, Math.pow(0.001, (ms / 1000) / rt60));
-    const comb = new Float32Array(buf.length);
-    for (let i = 0; i < buf.length; i += 1) {
-      const prev = i >= delay ? (comb[i - delay] ?? 0) : 0;
-      const v = (dry[i] ?? 0) + prev * fb;
-      comb[i] = v;
-      wet[i] = (wet[i] ?? 0) + v * (1 / tapMs.length);
-    }
-  }
-  const dryMix = 1 - mix * 0.5;
-  for (let i = 0; i < buf.length; i += 1) {
-    buf[i] = (dry[i] ?? 0) * dryMix + (wet[i] ?? 0) * mix;
-  }
-}
-
-function validateSoundDef(def: Extract<SoundDef, { readonly layers: ReadonlyArray<SoundLayer> }>, sampleRate: number): void {
-  if (!Number.isFinite(sampleRate) || sampleRate < 8000) throw new RangeError(`Invalid sampleRate: ${String(sampleRate)}`);
-  if (def.layers.length === 0) throw new RangeError("SoundDef requires at least one layer");
-  if (def.gain !== undefined && (!Number.isFinite(def.gain) || def.gain < 0)) throw new RangeError(`Invalid SoundDef gain: ${String(def.gain)}`);
-  for (const l of def.layers) validateLayer(l);
-}
-
-export function renderSoundPcm(def: Extract<SoundDef, { readonly layers: ReadonlyArray<SoundLayer> }>, sampleRate = 44100, seed = 1): Float32Array {
-  validateSoundDef(def, sampleRate);
-  const tailSec = def.reverb === undefined ? 0 : Math.min(1.5, Math.max(0.05, def.reverb.time ?? 0.18));
-  const maxEnd = def.layers.reduce((best, l) => Math.max(best, (l.delaySec ?? 0) + l.duration), 0) + tailSec;
-  const out = new Float32Array(Math.max(1, Math.ceil(maxEnd * sampleRate)));
-  const rng = { s: (seed || 1) >>> 0 };
-  const nextRng = (): number => {
-    rng.s = (Math.imul(rng.s, 1664525) + 1013904223) >>> 0;
-    return rng.s / 0xffff_ffff;
-  };
-  for (const layer of def.layers) mixLayerInto(out, layer, sampleRate, nextRng);
-  if (def.reverb !== undefined) applyMicroReverb(out, def.reverb, sampleRate);
-  const master = def.gain ?? 1;
-  for (let i = 0; i < out.length; i += 1) out[i] = Math.max(-1, Math.min(1, (out[i] ?? 0) * master));
-  return out;
-}
-
-export interface SoundTrackEvent {
+interface VirtualLoopEntry {
   readonly id: string;
-  readonly atSec: number;
-  readonly gain?: number;
-  readonly rate?: number;
+  readonly def: SoundDef;
+  opts: SoundLoopOptions;
+  active: boolean;
+  liveSrc: AudioBufferSourceNode | undefined;
+  liveGain: GainNode | undefined;
+  livePan: StereoPannerNode | undefined;
+  liveLeafGain: number;
+  voiceRec: ActiveVoiceRecord | undefined;
 }
 
-const safePosRate = (rate: number | undefined): number => (rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : 1);
-const safeGain = (gain: number | undefined): number => (gain !== undefined && Number.isFinite(gain) && gain >= 0 ? gain : 1);
+const SUB_BUSES: ReadonlyArray<Exclude<SoundBusId, "master">> = ["sfx", "ui", "music", "ambience"];
+const PENDING_PLAY_TTL_SEC = 0.15;
 
-function mixResampledInto(out: Float32Array, pcm: Float32Array, start: number, rate: number, gain: number): void {
-  const outLen = Math.floor(pcm.length / rate);
-  for (let i = 0; i < outLen; i += 1) {
-    const dst = start + i;
-    if (dst >= out.length) break;
-    const srcF = i * rate;
-    const s0 = Math.floor(srcF);
-    const frac = srcF - s0;
-    const sample = (pcm[s0] ?? 0) * (1 - frac) + (pcm[Math.min(pcm.length - 1, s0 + 1)] ?? 0) * frac;
-    out[dst] = (out[dst] ?? 0) + sample * gain;
+function setParamSmooth(param: AudioParam, value: number, now: number, fadeSec: number): void {
+  if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(now);
+  if (fadeSec > 0 && typeof param.linearRampToValueAtTime === "function") {
+    if (typeof param.setValueAtTime === "function") param.setValueAtTime(param.value, now);
+    param.linearRampToValueAtTime(value, now + fadeSec);
+  } else if (typeof param.setTargetAtTime === "function") {
+    param.setTargetAtTime(value, now, 0.02);
+  } else {
+    param.value = value;
   }
 }
-
-/** Mixes timed procedural SoundBank cues into one mono PCM track (pair with `encodeWav` for Chrome-free `.mp4` film audio!). */
-export function mixSoundTrackPcm(
-  defs: Readonly<Record<string, SoundDef>>,
-  events: ReadonlyArray<SoundTrackEvent>,
-  durationSec: number,
-  sampleRate = 44100,
-): Float32Array {
-  if (!Number.isFinite(durationSec) || durationSec <= 0) throw new RangeError(`Invalid soundtrack durationSec: ${String(durationSec)}`);
-  if (!Number.isFinite(sampleRate) || sampleRate < 8000) throw new RangeError(`Invalid soundtrack sampleRate: ${String(sampleRate)}`);
-  const out = new Float32Array(Math.max(1, Math.ceil(durationSec * sampleRate)));
-  const cache = new Map<string, Float32Array>();
-  for (const [idx, ev] of events.entries()) {
-    const def = defs[ev.id];
-    if (def === undefined || !("layers" in def) || !Number.isFinite(ev.atSec) || ev.atSec < 0) continue;
-    const pcm = cache.get(ev.id) ?? (() => { const p = renderSoundPcm(def, sampleRate, 1 + idx); cache.set(ev.id, p); return p; })();
-    mixResampledInto(out, pcm, Math.floor(ev.atSec * sampleRate), safePosRate(ev.rate), safeGain(ev.gain));
-  }
-  for (let i = 0; i < out.length; i += 1) {
-    const v = out[i] ?? 0;
-    out[i] = Math.abs(v) > 1 ? Math.tanh(v) : v;
-  }
-  return out;
-}
-
-export function encodeWav(pcm: Float32Array, sampleRate = 44100): Uint8Array {
-  const bytes = new ArrayBuffer(44 + pcm.length * 2);
-  const view = new DataView(bytes);
-  const writeStr = (off: number, s: string): void => {
-    for (let i = 0; i < s.length; i += 1) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + pcm.length * 2, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, pcm.length * 2, true);
-  for (let i = 0; i < pcm.length; i += 1) {
-    const s = Math.max(-1, Math.min(1, pcm[i] ?? 0));
-    view.setInt16(44 + i * 2, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff), true);
-  }
-  return new Uint8Array(bytes);
-}
-
-const NOOP_LOOP: SoundLoopHandle = { active: false, set(): void {}, stop(): void {} };
 
 export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options: SoundBankOptions = {}): SoundBank {
-  const maxVoices = Math.max(1, Math.floor(options.maxVoices ?? 16));
+  const maxVoices = Math.max(1, Math.floor(options.maxVoices ?? 24));
   const sampleRate = options.sampleRate ?? 44100;
-  const masterLevel = options.masterGain ?? 0.8;
-  const rng = { s: (options.seed ?? 1) >>> 0 };
-  const nextRnd = (): number => {
-    rng.s = (Math.imul(rng.s, 1664525) + 1013904223) >>> 0;
-    return rng.s / 0xffff_ffff;
-  };
-  const pcmCache = new Map<string, Float32Array>();
-  for (const [id, def] of Object.entries(defs)) {
-    if ("layers" in def) pcmCache.set(id, renderSoundPcm(def, sampleRate, rng.s));
-  }
+  const baseSeed = (options.seed ?? 1) >>> 0;
+  const rng = makeClientRng(baseSeed);
+  const readNow = options.nowSec ?? (() => performance.now() / 1000);
 
-  const audio: { ctx: AudioContext | undefined; out: GainNode | undefined; limiter: DynamicsCompressorNode | undefined; owned: boolean; disposed: boolean; active: number } = {
-    ctx: options.context,
-    out: undefined,
-    limiter: undefined,
-    owned: options.context === undefined,
-    disposed: false,
-    active: 0,
-  };
+  const pcmCache = new Map<string, Float32Array>();
   const bufferCache = new Map<string, AudioBuffer>();
   const urlPending = new Map<string, Promise<AudioBuffer | undefined>>();
-  const activeLoops = new Set<SoundLoopHandle>();
+  const urlFailed = new Set<string>();
+  const lastGapAt = new Map<string, number>();
+  const activeVoices = new Set<ActiveVoiceRecord>();
+  const virtualLoops = new Set<VirtualLoopEntry>();
+  const pendingPlays: Array<{ readonly id: string; readonly opts: SoundPlayOptions | undefined; readonly expiresAt: number }> = [];
+
+  const desiredBusGains = new Map<Exclude<SoundBusId, "master">, number>();
+  for (const bId of SUB_BUSES) desiredBusGains.set(bId, options.buses?.[bId]?.gain ?? 1);
+
+  const audio: {
+    ctx: AudioContext | undefined;
+    masterIn: GainNode | undefined;
+    masterLpf: BiquadFilterNode | undefined;
+    limiter: DynamicsCompressorNode | undefined;
+    reverbIn: GainNode | undefined;
+    buses: Map<Exclude<SoundBusId, "master">, BusNodeGroup>;
+    owned: boolean;
+    disposed: boolean;
+    muted: boolean;
+    masterGain: number;
+    snapshot: string | null;
+    listenerPos: Vec3;
+    listenerFwd: Vec3;
+  } = {
+    ctx: options.context,
+    masterIn: undefined,
+    masterLpf: undefined,
+    limiter: undefined,
+    reverbIn: undefined,
+    buses: new Map(),
+    owned: options.context === undefined,
+    disposed: false,
+    muted: options.muted === true,
+    masterGain: options.buses?.master?.gain ?? options.masterGain ?? 0.85,
+    snapshot: null,
+    listenerPos: { x: 0, y: 0, z: 0 },
+    listenerFwd: { x: 0, y: 0, z: -1 },
+  };
+
+  function getOrSynthPcm(key: string, leaf: LayeredSoundDef): Float32Array {
+    const cached = pcmCache.get(key);
+    if (cached !== undefined) return cached;
+    const pcm = renderSoundPcm(leaf, sampleRate, cueSeedFor(baseSeed, key));
+    pcmCache.set(key, pcm);
+    return pcm;
+  }
+
+  const activeSnap = (): SoundSnapshotSpec | undefined =>
+    audio.snapshot === null ? undefined : options.snapshots?.[audio.snapshot];
+
+  const effectiveMasterGain = (): number =>
+    audio.muted ? 0 : (activeSnap()?.buses?.master ?? audio.masterGain);
+
+  const effectiveBusGain = (bId: Exclude<SoundBusId, "master">): number =>
+    activeSnap()?.buses?.[bId] ?? desiredBusGains.get(bId) ?? 1;
+
+  function buildSubBuses(ctx: AudioContext, master: GainNode, reverbIn: GainNode | undefined): void {
+    for (const bId of SUB_BUSES) {
+      const cfg = options.buses?.[bId];
+      const input = ctx.createGain();
+      const duckGain = ctx.createGain();
+      const userGain = ctx.createGain();
+      const reverbTap = ctx.createGain();
+      const bg = effectiveBusGain(bId);
+      userGain.gain.value = bg;
+      reverbTap.gain.value = bg;
+      if (cfg?.hpfHz !== undefined && cfg.hpfHz > 10 && typeof ctx.createBiquadFilter === "function") {
+        const hpf = ctx.createBiquadFilter();
+        hpf.type = "highpass";
+        hpf.frequency.value = cfg.hpfHz;
+        input.connect(hpf);
+        hpf.connect(duckGain);
+      } else {
+        input.connect(duckGain);
+      }
+      duckGain.connect(userGain);
+      userGain.connect(master);
+      if (reverbIn !== undefined) reverbTap.connect(reverbIn);
+      audio.buses.set(bId, { input, duckGain, userGain, reverbTap });
+    }
+  }
+
+  function buildBusGraph(ctx: AudioContext): void {
+    const master = ctx.createGain();
+    master.gain.value = effectiveMasterGain();
+    audio.masterIn = master;
+    const lpf = typeof ctx.createBiquadFilter === "function" ? (() => {
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.value = activeSnap()?.lpfHz ?? 20_000;
+      master.connect(f);
+      return f;
+    })() : undefined;
+    audio.masterLpf = lpf;
+    const masterTail: AudioNode = lpf ?? master;
+    if (typeof ctx.createDynamicsCompressor === "function") {
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -3; comp.knee.value = 6; comp.ratio.value = 12;
+      masterTail.connect(comp);
+      comp.connect(ctx.destination);
+      audio.limiter = comp;
+    } else {
+      masterTail.connect(ctx.destination);
+    }
+    if (typeof ctx.createConvolver === "function") {
+      const revIn = ctx.createGain();
+      const conv = ctx.createConvolver();
+      // Disable ConvolverNode auto-normalization so live FDN reverb matches offline mix at every rt60!
+      conv.normalize = false;
+      const sr = ctx.sampleRate || sampleRate;
+      const ir = renderFdnImpulseResponse(options.reverbTimeSec ?? 0.65, sr);
+      const irBuf = ctx.createBuffer(2, ir.left.length, sr);
+      irBuf.copyToChannel(new Float32Array(ir.left), 0);
+      irBuf.copyToChannel(new Float32Array(ir.right), 1);
+      conv.buffer = irBuf;
+      revIn.connect(conv);
+      conv.connect(master);
+      audio.reverbIn = revIn;
+    }
+    buildSubBuses(ctx, master, audio.reverbIn);
+  }
+
+  function applyStoredListener(ctx: AudioContext): void {
+    const l = ctx.listener;
+    if ("positionX" in l) {
+      l.positionX.value = audio.listenerPos.x; l.positionY.value = audio.listenerPos.y; l.positionZ.value = audio.listenerPos.z;
+      l.forwardX.value = audio.listenerFwd.x; l.forwardY.value = audio.listenerFwd.y; l.forwardZ.value = audio.listenerFwd.z;
+    }
+  }
 
   function ensureContext(): AudioContext | undefined {
     if (audio.disposed) return undefined;
     if (audio.ctx === undefined && typeof AudioContext !== "undefined") audio.ctx = new AudioContext();
-    if (audio.ctx !== undefined && audio.out === undefined) {
-      audio.out = audio.ctx.createGain();
-      audio.out.gain.value = masterLevel;
-      if (typeof audio.ctx.createDynamicsCompressor === "function") {
-        const comp = audio.ctx.createDynamicsCompressor();
-        comp.threshold.value = -3;
-        comp.knee.value = 6;
-        comp.ratio.value = 12;
-        audio.out.connect(comp);
-        comp.connect(audio.ctx.destination);
-        audio.limiter = comp;
-      } else {
-        audio.out.connect(audio.ctx.destination);
+    if (audio.ctx !== undefined && audio.masterIn === undefined) {
+      buildBusGraph(audio.ctx);
+      applyStoredListener(audio.ctx);
+      if (typeof audio.ctx.addEventListener === "function") {
+        audio.ctx.addEventListener("statechange", () => { engagePending(); });
       }
     }
     return audio.ctx;
   }
 
-  function bufferFor(ctx: AudioContext, id: string, def: SoundDef): AudioBuffer | undefined {
-    const cached = bufferCache.get(id);
+  function bufferForLeaf(ctx: AudioContext, key: string, leaf: LayeredSoundDef | UrlSoundDef): AudioBuffer | undefined {
+    const cached = bufferCache.get(key);
     if (cached !== undefined) return cached;
-    if ("layers" in def) {
-      const pcm = pcmCache.get(id);
-      if (pcm === undefined) return undefined;
+    if ("layers" in leaf) {
+      const pcm = getOrSynthPcm(key, leaf);
       const buf = ctx.createBuffer(1, pcm.length, sampleRate);
       buf.copyToChannel(new Float32Array(pcm), 0);
-      bufferCache.set(id, buf);
+      bufferCache.set(key, buf);
       return buf;
     }
-    if (!urlPending.has(id) && typeof fetch === "function") {
+    if (urlFailed.has(leaf.url)) return undefined;
+    if (!urlPending.has(key) && typeof fetch === "function") {
       urlPending.set(
-        id,
-        fetch(def.url)
-          .then((res) => {
-            if (!res.ok) throw new Error(`HTTP ${String(res.status)} fetching "${def.url}"`);
-            return res.arrayBuffer();
-          })
+        key,
+        fetch(leaf.url)
+          .then((res) => { if (!res.ok) throw new Error(`HTTP ${String(res.status)} fetching "${leaf.url}"`); return res.arrayBuffer(); })
           .then((ab) => ctx.decodeAudioData(ab))
-          .then((buf) => { bufferCache.set(id, buf); return buf; })
+          .then((buf) => { urlPending.delete(key); bufferCache.set(key, buf); engagePending(); return buf; })
           .catch((err: unknown) => {
-            urlPending.delete(id);
-            options.onLoadError?.(def.url, err);
+            urlPending.delete(key);
+            urlFailed.add(leaf.url);
+            options.onLoadError?.(leaf.url, err);
             return undefined;
           }),
       );
@@ -421,154 +317,314 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
     return undefined;
   }
 
-  function startVoice(ctx: AudioContext, out: GainNode, buf: AudioBuffer, def: SoundDef, opts?: SoundPlayOptions): void {
+  function triggerDuck(ctx: AudioContext, duck: DuckSpec): void {
+    const minG = Math.pow(10, -Math.abs(duck.db) / 20);
+    const t = ctx.currentTime;
+    const rise = duck.riseSec ?? 0.015;
+    const hold = duck.holdSec ?? 0.08;
+    const rel = duck.releaseSec ?? 0.25;
+    for (const tb of duck.targets) {
+      const node = audio.buses.get(tb)?.duckGain;
+      if (node === undefined) continue;
+      if (typeof node.gain.cancelScheduledValues === "function") node.gain.cancelScheduledValues(t);
+      if (typeof node.gain.setValueAtTime === "function" && typeof node.gain.linearRampToValueAtTime === "function") {
+        node.gain.setValueAtTime(node.gain.value, t);
+        node.gain.linearRampToValueAtTime(minG, t + rise);
+        node.gain.setValueAtTime(minG, t + rise + hold);
+        node.gain.linearRampToValueAtTime(1, t + rise + hold + rel);
+      } else {
+        node.gain.value = minG;
+      }
+    }
+  }
+
+  function ensureVoiceSlot(priority: number, allowEqualSteal: boolean): boolean {
+    if (activeVoices.size < maxVoices) return true;
+    const victim: { rec: ActiveVoiceRecord | undefined } = { rec: undefined };
+    for (const rec of activeVoices) {
+      const canSteal = allowEqualSteal ? rec.priority <= priority : rec.priority < priority;
+      if (!canSteal) continue;
+      if (victim.rec === undefined || rec.priority < victim.rec.priority || (rec.priority === victim.rec.priority && rec.startedAt < victim.rec.startedAt)) {
+        victim.rec = rec;
+      }
+    }
+    if (victim.rec === undefined) return false;
+    victim.rec.stop();
+    return true;
+  }
+
+  function routeTailToBus(ctx: AudioContext, gainNode: GainNode, pan: number, busId: Exclude<SoundBusId, "master">, revSend: number): void {
+    const bus = audio.buses.get(busId);
+    const busOut = bus?.input ?? audio.masterIn;
+    if (busOut === undefined) return;
+    const tail: AudioNode = typeof ctx.createStereoPanner === "function" && Math.abs(pan) > 1e-3 ? (() => {
+      const p = ctx.createStereoPanner();
+      p.pan.value = pan;
+      gainNode.connect(p);
+      return p;
+    })() : gainNode;
+    tail.connect(busOut);
+    if (revSend > 0 && bus !== undefined && audio.reverbIn !== undefined) {
+      const send = ctx.createGain();
+      send.gain.value = Math.min(1, revSend);
+      tail.connect(send);
+      // Route through per-bus reverbTap so muting/lowering the bus also scales its reverb send!
+      send.connect(bus.reverbTap);
+    }
+  }
+
+  function computeLeafGain(def: SoundDef, leaf: LayeredSoundDef | UrlSoundDef, atten: number, opts?: SoundPlayOptions): number {
+    const gj = leaf.gainJitter ?? def.gainJitter ?? 0.05;
+    const leafGain = "url" in leaf ? (leaf.gain ?? 1) : 1;
+    const outerGain = "layers" in def ? 1 : (def.gain ?? 1);
+    return Math.max(0, safeGain(opts?.gain) * outerGain * leafGain * atten * (1 + (rng.next() * 2 - 1) * gj));
+  }
+
+  function startOneShotLeaf(ctx: AudioContext, buf: AudioBuffer, def: SoundDef, leaf: LayeredSoundDef | UrlSoundDef, opts?: SoundPlayOptions): void {
+    const prio = opts?.priority ?? def.priority ?? 0;
+    if (!ensureVoiceSlot(prio, true)) return;
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    const pj = def.pitchJitter ?? 0.04;
-    const gj = def.gainJitter ?? 0.05;
-    src.playbackRate.value = Math.max(0.1, safePosRate(opts?.rate) * (1 + (nextRnd() * 2 - 1) * pj));
+    const pj = leaf.pitchJitter ?? def.pitchJitter ?? 0.04;
+    src.playbackRate.value = Math.max(0.1, safePosRate(opts?.rate) * (1 + (rng.next() * 2 - 1) * pj));
     const gainNode = ctx.createGain();
-    // Procedural PCM already baked `def.gain`; apply `def.gain` here ONLY for URL audio (prevents double attenuation!).
-    const baseGain = "url" in def ? (def.gain ?? 1) : 1;
-    gainNode.gain.value = Math.max(0, (opts?.gain ?? 1) * baseGain * (1 + (nextRnd() * 2 - 1) * gj));
+    const sp = computeSpatialGains(opts, audio.listenerPos, audio.listenerFwd);
+    gainNode.gain.value = computeLeafGain(def, leaf, sp.atten, opts);
     src.connect(gainNode);
-    if (opts?.x !== undefined && opts.y !== undefined && opts.z !== undefined && typeof ctx.createPanner === "function") {
-      const panner = ctx.createPanner();
-      panner.panningModel = "HRTF";
-      panner.positionX.value = opts.x; panner.positionY.value = opts.y; panner.positionZ.value = opts.z;
-      gainNode.connect(panner);
-      panner.connect(out);
-    } else {
-      gainNode.connect(out);
-    }
-    audio.active += 1;
-    src.addEventListener("ended", () => { audio.active = Math.max(0, audio.active - 1); }, { once: true });
+    routeTailToBus(ctx, gainNode, sp.pan, opts?.bus ?? def.bus ?? "sfx", def.reverbSend ?? 0);
+    const rec: ActiveVoiceRecord = { priority: prio, startedAt: readNow(), stop: () => { activeVoices.delete(rec); try { src.stop(); } catch { /* stopped */ } } };
+    activeVoices.add(rec);
+    src.addEventListener("ended", () => { activeVoices.delete(rec); }, { once: true });
     src.start();
   }
 
-  function startLoopVoice(ctx: AudioContext, out: GainNode, buf: AudioBuffer, def: SoundDef, opts?: SoundLoopOptions): SoundLoopHandle {
+  function connectLoopNode(ctx: AudioContext, gainNode: GainNode, pan: number, busId: Exclude<SoundBusId, "master">): StereoPannerNode | undefined {
+    const busOut = audio.buses.get(busId)?.input ?? audio.masterIn;
+    if (busOut === undefined) return undefined;
+    if (typeof ctx.createStereoPanner === "function") {
+      const p = ctx.createStereoPanner();
+      p.pan.value = pan;
+      gainNode.connect(p);
+      p.connect(busOut);
+      return p;
+    }
+    gainNode.connect(busOut);
+    return undefined;
+  }
+
+  function bindLoopNodes(ctx: AudioContext, vl: VirtualLoopEntry, buf: AudioBuffer, leafGain: number, prio: number): void {
     const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.loop = true;
-    const baseGain = "url" in def ? (def.gain ?? 1) : 1;
-    src.playbackRate.value = Math.max(0.1, opts?.rate ?? 1);
+    src.buffer = buf; src.loop = true; src.playbackRate.value = safePosRate(vl.opts.rate);
     const gainNode = ctx.createGain();
-    gainNode.gain.value = Math.max(0, (opts?.gain ?? 1) * baseGain);
+    const sp = computeSpatialGains(vl.opts, audio.listenerPos, audio.listenerFwd);
+    gainNode.gain.value = safeGain(vl.opts.gain) * leafGain * sp.atten;
     src.connect(gainNode);
-    const panner =
-      opts?.x !== undefined && opts.y !== undefined && opts.z !== undefined && typeof ctx.createPanner === "function"
-        ? (() => {
-            const p = ctx.createPanner();
-            p.panningModel = "HRTF";
-            p.positionX.value = opts.x; p.positionY.value = opts.y; p.positionZ.value = opts.z;
-            gainNode.connect(p);
-            p.connect(out);
-            return p;
-          })()
-        : (() => { gainNode.connect(out); return undefined; })();
-    audio.active += 1;
-    const st = { active: true };
-    src.addEventListener("ended", () => {
-      if (st.active) { st.active = false; audio.active = Math.max(0, audio.active - 1); }
-      activeLoops.delete(handle);
-    }, { once: true });
-    src.start();
-    const handle: SoundLoopHandle = {
-      get active(): boolean { return st.active; },
-      set(next): void {
-        if (!st.active || audio.disposed) return;
-        const t = ctx.currentTime;
-        if (next.gain !== undefined && Number.isFinite(next.gain)) {
-          const g = Math.max(0, next.gain * baseGain);
-          if (typeof gainNode.gain.setTargetAtTime === "function") gainNode.gain.setTargetAtTime(g, t, 0.025);
-          else gainNode.gain.value = g;
-        }
-        if (next.rate !== undefined && Number.isFinite(next.rate)) {
-          const r = Math.max(0.1, next.rate);
-          if (typeof src.playbackRate.setTargetAtTime === "function") src.playbackRate.setTargetAtTime(r, t, 0.025);
-          else src.playbackRate.value = r;
-        }
-        if (panner !== undefined && next.x !== undefined && next.y !== undefined && next.z !== undefined) {
-          panner.positionX.value = next.x; panner.positionY.value = next.y; panner.positionZ.value = next.z;
-        }
-      },
-      stop(fadeSec = 0): void {
-        if (!st.active) return;
-        st.active = false;
-        audio.active = Math.max(0, audio.active - 1);
-        activeLoops.delete(handle);
-        const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
-        if (fade > 0 && typeof gainNode.gain.linearRampToValueAtTime === "function") {
-          const t = ctx.currentTime;
-          if (typeof gainNode.gain.setValueAtTime === "function") gainNode.gain.setValueAtTime(gainNode.gain.value, t);
-          gainNode.gain.linearRampToValueAtTime(0, t + fade);
-          try { src.stop(t + fade); } catch { /* already stopped */ }
-        } else {
-          try { src.stop(); } catch { /* already stopped */ }
-        }
+    const panner = connectLoopNode(ctx, gainNode, sp.pan, vl.opts.bus ?? vl.def.bus ?? "sfx");
+    const rec: ActiveVoiceRecord = {
+      priority: prio,
+      startedAt: readNow(),
+      stop: () => {
+        activeVoices.delete(rec);
+        if (vl.liveSrc === src) vl.liveSrc = undefined;
+        try { src.stop(); } catch { /* stopped */ }
       },
     };
-    activeLoops.add(handle);
-    return handle;
+    activeVoices.add(rec);
+    vl.liveSrc = src; vl.liveGain = gainNode; vl.livePan = panner; vl.liveLeafGain = leafGain; vl.voiceRec = rec;
+    // Guard against stale ended events from previously stolen sources clearing the replacement source!
+    src.addEventListener("ended", () => {
+      activeVoices.delete(rec);
+      if (vl.liveSrc === src) vl.liveSrc = undefined;
+    }, { once: true });
+    src.start();
+  }
+
+  function tryEngageLoop(vl: VirtualLoopEntry): void {
+    if (!vl.active || vl.liveSrc !== undefined || audio.disposed) return;
+    const ctx = ensureContext();
+    if (ctx === undefined || ctx.state !== "running") return;
+    const resolved = resolveSoundLeaves(vl.id, vl.def, vl.opts.variant, () => rng.next())[0];
+    const prio = vl.def.priority ?? 5;
+    const buf = resolved === undefined ? undefined : bufferForLeaf(ctx, resolved.key, resolved.leaf);
+    // Continuous loops only steal strictly lower-priority voices (prevents equal-priority loop thrashing!).
+    if (resolved === undefined || buf === undefined || !ensureVoiceSlot(prio, false)) return;
+    const outerGain = "layers" in vl.def ? 1 : (vl.def.gain ?? 1);
+    const leafGain = outerGain * ("url" in resolved.leaf ? (resolved.leaf.gain ?? 1) : 1);
+    bindLoopNodes(ctx, vl, buf, leafGain, prio);
+  }
+
+  function emitOnPlay(id: string, now: number, opts?: SoundPlayOptions): void {
+    if (options.onPlay === undefined) return;
+    options.onPlay(opts === undefined ? { id, atSec: now } : { id, atSec: now, ...opts });
+  }
+
+  function checkGapAllowed(id: string, minGapSec: number | undefined, now: number): boolean {
+    if (minGapSec === undefined || minGapSec <= 0) return true;
+    const prev = lastGapAt.get(id);
+    if (prev !== undefined && now - prev < minGapSec) return false;
+    lastGapAt.set(id, now);
+    return true;
+  }
+
+  function dispatchAudible(ctx: AudioContext, id: string, def: SoundDef, opts?: SoundPlayOptions): void {
+    if (def.duck !== undefined) triggerDuck(ctx, def.duck);
+    for (const { key, leaf } of resolveSoundLeaves(id, def, opts?.variant, () => rng.next())) {
+      const buf = bufferForLeaf(ctx, key, leaf);
+      if (buf !== undefined) startOneShotLeaf(ctx, buf, def, leaf, opts);
+    }
+  }
+
+  function engagePending(): void {
+    if (audio.disposed || audio.ctx === undefined || audio.ctx.state !== "running") return;
+    const ctx = audio.ctx;
+    const now = readNow();
+    const ready = pendingPlays.splice(0);
+    for (const p of ready) {
+      const def = defs[p.id];
+      // Dispatch directly without re-running minGapSec or firing onPlay a second time!
+      if (p.expiresAt >= now && def !== undefined) dispatchAudible(ctx, p.id, def, p.opts);
+    }
+    for (const vl of virtualLoops) {
+      if (vl.active && vl.liveSrc === undefined) tryEngageLoop(vl);
+    }
+  }
+
+  function playInternal(id: string, opts?: SoundPlayOptions): void {
+    if (audio.disposed) return;
+    const def = defs[id];
+    if (def === undefined) throw new RangeError(`Unknown sound id "${id}"`);
+    const now = readNow();
+    if (!checkGapAllowed(id, def.minGapSec, now)) return;
+    emitOnPlay(id, now, opts);
+    const ctx = ensureContext();
+    if (ctx === undefined) return;
+    if (ctx.state !== "running") {
+      if (ctx.state === "suspended") void ctx.resume();
+      if (pendingPlays.length >= maxVoices * 2) pendingPlays.shift();
+      pendingPlays.push({ id, opts, expiresAt: now + PENDING_PLAY_TTL_SEC });
+      return;
+    }
+    dispatchAudible(ctx, id, def, opts);
+  }
+
+  function applyBusParams(fadeSec: number): void {
+    const ctx = audio.ctx;
+    if (ctx === undefined) return;
+    const t = ctx.currentTime;
+    if (audio.masterIn !== undefined) setParamSmooth(audio.masterIn.gain, effectiveMasterGain(), t, fadeSec);
+    for (const bId of SUB_BUSES) {
+      const node = audio.buses.get(bId);
+      if (node === undefined) continue;
+      const g = effectiveBusGain(bId);
+      setParamSmooth(node.userGain.gain, g, t, fadeSec);
+      setParamSmooth(node.reverbTap.gain, g, t, fadeSec);
+    }
+    if (audio.masterLpf !== undefined) setParamSmooth(audio.masterLpf.frequency, activeSnap()?.lpfHz ?? 20_000, t, fadeSec);
   }
 
   return {
-    get output(): GainNode | undefined {
-      ensureContext();
-      return audio.out;
-    },
-    get activeVoices(): number { return audio.active; },
-    play(id, opts): void {
-      if (audio.disposed) return;
-      const def = defs[id];
-      if (def === undefined) throw new RangeError(`Unknown sound id "${id}"`);
-      if (audio.active >= maxVoices) return;
-      const ctx = ensureContext();
-      if (ctx === undefined || audio.out === undefined) return;
-      // Never queue voices onto a suspended context (avoids 16-voice burst on first user click!).
-      if (ctx.state !== "running") {
-        if (ctx.state === "suspended") void ctx.resume();
-        return;
+    get output(): GainNode | undefined { ensureContext(); return audio.masterIn; },
+    get activeVoices(): number { return activeVoices.size; },
+    get muted(): boolean { return audio.muted; },
+    setMuted(muted): void {
+      audio.muted = muted;
+      if (audio.masterIn !== undefined && audio.ctx !== undefined) {
+        setParamSmooth(audio.masterIn.gain, effectiveMasterGain(), audio.ctx.currentTime, 0.02);
       }
-      const buf = bufferFor(ctx, id, def);
-      if (buf !== undefined) startVoice(ctx, audio.out, buf, def, opts);
     },
+    setBusGain(bus, gain, fadeSec = 0.04): void {
+      const g = safeGain(gain);
+      if (bus === "master") audio.masterGain = g;
+      else desiredBusGains.set(bus, g);
+      applyBusParams(fadeSec);
+    },
+    setSnapshot(name, fadeSec = 0.15): void {
+      audio.snapshot = name;
+      applyBusParams(fadeSec);
+    },
+    warm(ids): void {
+      const ctx = audio.ctx;
+      for (const id of ids ?? Object.keys(defs)) {
+        const def = defs[id];
+        if (def === undefined) continue;
+        for (const { key, leaf } of listAllSoundLeaves(id, def)) {
+          if ("layers" in leaf) getOrSynthPcm(key, leaf);
+          else if (ctx !== undefined) bufferForLeaf(ctx, key, leaf);
+        }
+      }
+    },
+    play: playInternal,
     loop(id, opts): SoundLoopHandle {
-      if (audio.disposed) return NOOP_LOOP;
       const def = defs[id];
       if (def === undefined) throw new RangeError(`Unknown sound id "${id}"`);
-      if (audio.active >= maxVoices) return NOOP_LOOP;
+      if (audio.disposed) return { active: false, set(): void {}, stop(): void {} };
+      const vl: VirtualLoopEntry = { id, def, opts: opts ?? {}, active: true, liveSrc: undefined, liveGain: undefined, livePan: undefined, liveLeafGain: 1, voiceRec: undefined };
+      virtualLoops.add(vl);
       const ctx = ensureContext();
-      if (ctx === undefined || audio.out === undefined) return NOOP_LOOP;
-      if (ctx.state !== "running") {
-        if (ctx.state === "suspended") void ctx.resume();
-        return NOOP_LOOP;
-      }
-      const buf = bufferFor(ctx, id, def);
-      return buf === undefined ? NOOP_LOOP : startLoopVoice(ctx, audio.out, buf, def, opts);
+      if (ctx !== undefined && ctx.state === "suspended") void ctx.resume();
+      tryEngageLoop(vl);
+      return {
+        get active(): boolean { return vl.active; },
+        set(next): void {
+          if (!vl.active || audio.disposed) return;
+          vl.opts = { ...vl.opts, ...next };
+          if (vl.liveSrc === undefined) { tryEngageLoop(vl); return; }
+          const c = audio.ctx;
+          if (c === undefined) return;
+          const sp = computeSpatialGains(vl.opts, audio.listenerPos, audio.listenerFwd);
+          if (vl.liveGain !== undefined) setParamSmooth(vl.liveGain.gain, safeGain(vl.opts.gain) * vl.liveLeafGain * sp.atten, c.currentTime, 0.02);
+          if (next.rate !== undefined) setParamSmooth(vl.liveSrc.playbackRate, safePosRate(next.rate), c.currentTime, 0.02);
+          if (vl.livePan !== undefined) vl.livePan.pan.value = sp.pan;
+        },
+        stop(fadeSec = 0): void {
+          if (!vl.active) return;
+          vl.active = false;
+          virtualLoops.delete(vl);
+          if (vl.voiceRec !== undefined) activeVoices.delete(vl.voiceRec);
+          const src = vl.liveSrc;
+          const g = vl.liveGain;
+          const c = audio.ctx;
+          vl.liveSrc = undefined; vl.liveGain = undefined; vl.livePan = undefined; vl.voiceRec = undefined;
+          if (src === undefined) return;
+          const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
+          if (fade > 0 && g !== undefined && c !== undefined && typeof g.gain.linearRampToValueAtTime === "function") {
+            setParamSmooth(g.gain, 0, c.currentTime, fade);
+            try { src.stop(c.currentTime + fade); } catch { /* stopped */ }
+          } else {
+            try { src.stop(); } catch { /* stopped */ }
+          }
+        },
+      };
     },
     setListener(pos, forward): void {
-      const ctx = audio.ctx;
-      if (ctx === undefined || audio.disposed) return;
-      const l = ctx.listener;
-      if ("positionX" in l) {
-        l.positionX.value = pos.x; l.positionY.value = pos.y; l.positionZ.value = pos.z;
-        l.forwardX.value = forward.x; l.forwardY.value = forward.y; l.forwardZ.value = forward.z;
-      }
+      audio.listenerPos = { x: pos.x, y: pos.y, z: pos.z };
+      audio.listenerFwd = { x: forward.x, y: forward.y, z: forward.z };
+      if (audio.ctx !== undefined && !audio.disposed) applyStoredListener(audio.ctx);
     },
     dispose(): void {
-      for (const h of Array.from(activeLoops)) h.stop(0);
-      activeLoops.clear();
       audio.disposed = true;
+      for (const vl of Array.from(virtualLoops)) {
+        vl.active = false;
+        if (vl.liveSrc !== undefined) { try { vl.liveSrc.stop(); } catch { /* stopped */ } }
+      }
+      virtualLoops.clear();
+      for (const rec of Array.from(activeVoices)) rec.stop();
+      activeVoices.clear();
+      pendingPlays.length = 0;
       bufferCache.clear();
       urlPending.clear();
-      audio.out?.disconnect();
+      urlFailed.clear();
+      audio.masterIn?.disconnect();
+      audio.masterLpf?.disconnect();
       audio.limiter?.disconnect();
+      audio.reverbIn?.disconnect();
+      audio.buses.clear();
       if (audio.owned && audio.ctx !== undefined) void audio.ctx.close();
       audio.ctx = undefined;
-      audio.out = undefined;
+      audio.masterIn = undefined;
+      audio.masterLpf = undefined;
       audio.limiter = undefined;
-      audio.active = 0;
+      audio.reverbIn = undefined;
     },
   };
 }

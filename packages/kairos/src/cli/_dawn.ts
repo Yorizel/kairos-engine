@@ -1,34 +1,12 @@
-// Internal shared Dawn (`bun-webgpu`) headless WebGPU host: clean rAF shutdown, frame-id tick helper, PNG encoder/unpacker,
-// raw RGB24 extractor for ffmpeg, and Bun GLB DataTexture (PNG/JPG/WebP + EXT_texture_webp) + Meshopt loader (0 DOM!).
+// Internal shared Dawn (`bun-webgpu`) headless WebGPU host (ZERO Three.js / ZERO PixiJS imports!):
+// clean rAF shutdown, frame-id tick helper, PNG encoder/unpacker, Bun.Image RGBA decoder, SVG rasterizer, RGBA compositor & raw RGB24 extractor.
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync, inflateSync } from "node:zlib";
 import { Predicate } from "effect";
-import {
-  ClampToEdgeWrapping,
-  DataTexture,
-  LinearFilter,
-  LinearMipmapLinearFilter,
-  LinearMipmapNearestFilter,
-  MirroredRepeatWrapping,
-  NearestFilter,
-  NearestMipmapLinearFilter,
-  NearestMipmapNearestFilter,
-  RepeatWrapping,
-  RGBAFormat,
-  UnsignedByteType,
-  type AnimationClip,
-  type Group,
-  type MagnificationTextureFilter,
-  type MinificationTextureFilter,
-  type Wrapping,
-} from "three/webgpu";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
 
 function crc32(buf: Uint8Array): number {
   const state = { c: 0xffff_ffff };
@@ -156,7 +134,7 @@ export function unpackUnfilteredPng(png: Uint8Array): DecodedRgba {
   return { width, height, data: unpackRows(collectPngIdat(png, dv), width, height, channels) };
 }
 
-async function decodeViaBunImage(bytes: Uint8Array): Promise<DecodedRgba> {
+export async function decodeImageToRgba(bytes: Uint8Array): Promise<DecodedRgba> {
   const bunObj: unknown = globalThis.Bun;
   if (!Predicate.isObject(bunObj) || !("Image" in bunObj) || typeof bunObj.Image !== "function") {
     return unpackUnfilteredPng(bytes);
@@ -174,151 +152,10 @@ async function decodeViaBunImage(bytes: Uint8Array): Promise<DecodedRgba> {
   return unpackUnfilteredPng(rawBytes);
 }
 
-export async function decodeImageToRgba(bytes: Uint8Array): Promise<DecodedRgba> {
-  return decodeViaBunImage(bytes);
-}
-
-/** Decodes PNG/JPG/WebP bytes to a DataTexture (leaving colorSpace untouched so GLTFLoader assigns sRGB vs linear accurately!). */
-export async function decodeImageToDataTexture(bytes: Uint8Array): Promise<DataTexture> {
-  const decoded = await decodeViaBunImage(bytes);
-  const tex = new DataTexture(decoded.data, decoded.width, decoded.height, RGBAFormat, UnsignedByteType);
-  tex.flipY = false;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-const mapWrap = (w: number | undefined): Wrapping =>
-  w === 33071 ? ClampToEdgeWrapping : w === 33648 ? MirroredRepeatWrapping : RepeatWrapping;
-
-const mapMag = (f: number | undefined): MagnificationTextureFilter => (f === 9728 ? NearestFilter : LinearFilter);
-
-function mapMin(f: number | undefined): MinificationTextureFilter {
-  switch (f ?? 0) {
-    case 9728: return NearestFilter;
-    case 9729: return LinearFilter;
-    case 9984: return NearestMipmapNearestFilter;
-    case 9985: return LinearMipmapNearestFilter;
-    case 9986: return NearestMipmapLinearFilter;
-    default: return LinearMipmapLinearFilter;
-  }
-}
-
-function applyGltfSampler(tex: DataTexture, sampler: unknown): void {
-  if (!Predicate.isObject(sampler)) {
-    tex.wrapS = RepeatWrapping; tex.wrapT = RepeatWrapping;
-    tex.magFilter = LinearFilter; tex.minFilter = LinearMipmapLinearFilter;
-    tex.generateMipmaps = true;
-    return;
-  }
-  tex.wrapS = mapWrap(typeof sampler.wrapS === "number" ? sampler.wrapS : undefined);
-  tex.wrapT = mapWrap(typeof sampler.wrapT === "number" ? sampler.wrapT : undefined);
-  tex.magFilter = mapMag(typeof sampler.magFilter === "number" ? sampler.magFilter : undefined);
-  tex.minFilter = mapMin(typeof sampler.minFilter === "number" ? sampler.minFilter : undefined);
-  tex.generateMipmaps = tex.minFilter !== NearestFilter && tex.minFilter !== LinearFilter;
-}
-
-function resolveGltfImageIndex(texDef: unknown): number | undefined {
-  if (!Predicate.isObject(texDef)) return undefined;
-  if (Predicate.isObject(texDef.extensions) && Predicate.isObject(texDef.extensions.EXT_texture_webp) && typeof texDef.extensions.EXT_texture_webp.source === "number") {
-    return texDef.extensions.EXT_texture_webp.source;
-  }
-  return typeof texDef.source === "number" ? texDef.source : undefined;
-}
-
-export async function loadGlbHeadless(glbPath: string): Promise<{ readonly scene: Group; readonly animations: ReadonlyArray<AnimationClip> }> {
-  const raw = readFileSync(glbPath);
-  const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-  const loader = new GLTFLoader();
-  loader.setMeshoptDecoder(MeshoptDecoder);
-  // Register headless Bun DataTexture decoder for ALL embedded GLB textures (PNG, JPG, WebP + EXT_texture_webp)!
-  loader.register((parser) => ({
-    name: "EXT_texture_webp",
-    loadTexture: (textureIndex: number) => {
-      const json: unknown = parser.json;
-      if (!Predicate.isObject(json) || !Array.isArray(json.textures) || !Array.isArray(json.images)) return null;
-      const texDef: unknown = json.textures[textureIndex];
-      const imgIdx = resolveGltfImageIndex(texDef);
-      if (imgIdx === undefined) return null;
-      const imgDef: unknown = json.images[imgIdx];
-      if (!Predicate.isObject(imgDef) || typeof imgDef.bufferView !== "number") return null;
-      const bvIndex = imgDef.bufferView;
-      const samplerIdx = Predicate.isObject(texDef) && typeof texDef.sampler === "number" ? texDef.sampler : undefined;
-      const sampler: unknown = samplerIdx !== undefined && Array.isArray(json.samplers) ? json.samplers[samplerIdx] : undefined;
-      return (async () => {
-        const bv: unknown = await parser.getDependency("bufferView", bvIndex);
-        if (!(bv instanceof ArrayBuffer)) throw new RangeError(`Failed to read GLB texture bufferView ${String(bvIndex)}`);
-        const tex = await decodeImageToDataTexture(new Uint8Array(bv));
-        applyGltfSampler(tex, sampler);
-        tex.needsUpdate = true;
-        return tex;
-      })();
-    },
-  }));
-  return new Promise<{ readonly scene: Group; readonly animations: ReadonlyArray<AnimationClip> }>((ok, fail) => {
-    loader.parse(ab, "", (gltf) => { ok({ scene: gltf.scene, animations: gltf.animations }); }, fail);
-  });
-}
-
 export function awaitNextFrame(): Promise<void> {
   return new Promise((ok) => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => { ok(); });
     else setTimeout(ok, 16);
-  });
-}
-
-interface DawnDeviceLike {
-  createTexture(desc: { readonly size: readonly [number, number]; readonly format: GPUTextureFormat; readonly usage: number }): unknown;
-  createBuffer(desc: { readonly size: number; readonly usage: number }): unknown;
-  createCommandEncoder(): unknown;
-  readonly queue: { submit(cmds: ReadonlyArray<unknown>): void; onSubmittedWorkDone?(): Promise<void> };
-  destroy?(): void;
-}
-
-function isDawnDevice(v: unknown): v is DawnDeviceLike {
-  return (
-    Predicate.isObject(v) &&
-    typeof v.createTexture === "function" &&
-    typeof v.createBuffer === "function" &&
-    typeof v.createCommandEncoder === "function" &&
-    Predicate.isObject(v.queue) &&
-    typeof v.queue.submit === "function"
-  );
-}
-
-const dedupedRoots = new Set<string>();
-
-/** Deduplicates `three` and `pixi.js` imports to the consumer project's `node_modules` (prevents dual-instance bugs under `link:`!). */
-export function installPeerDedupe(entryPath: string): void {
-  const abs = resolve(entryPath);
-  if (dedupedRoots.has(abs)) return;
-  const bunObj: unknown = globalThis.Bun;
-  if (!Predicate.isObject(bunObj) || typeof bunObj.plugin !== "function") return;
-  const req = createRequire(abs);
-  dedupedRoots.add(abs);
-  bunObj.plugin({
-    name: `kairos-peer-dedupe:${abs}`,
-    setup(build: { onResolve(opts: { filter: RegExp }, cb: (args: { path: string }) => { path: string } | undefined): void }): void {
-      build.onResolve({ filter: /^(three|pixi\.js)(\/.*)?$/u }, (args) => {
-        try { return { path: req.resolve(args.path) }; } catch { return undefined; }
-      });
-    },
-  });
-}
-
-function resolveDawnPath(entryPath: string): string | undefined {
-  const pkgName = "bun-webgpu";
-  for (const base of [resolve(entryPath), join(process.cwd(), "package.json")]) {
-    try { return createRequire(base).resolve(pkgName); } catch { /* next */ }
-  }
-  return undefined;
-}
-
-async function loadBunWebGpu(entryPath: string): Promise<unknown> {
-  const resolved = resolveDawnPath(entryPath);
-  if (resolved !== undefined) return import(pathToFileURL(resolved).href);
-  const pkgName = "bun-webgpu";
-  return import(pkgName).catch(() => {
-    throw new RangeError('Dawn commands require optional "bun-webgpu" (install in consumer project or scratch dir; never needed for bun test)');
   });
 }
 
@@ -359,7 +196,7 @@ export function compositeRgbaOver(dst: FramebufferTarget, overlay: RgbaOverlay):
   }
 }
 
-/** Rasterizes an SVG string into RGBA8 pixels via ImageMagick (`magick`) + `decodeViaBunImage` without Chrome! */
+/** Rasterizes an SVG string into RGBA8 pixels via ImageMagick (`magick`) + `decodeImageToRgba` without Chrome! */
 export async function rasterizeSvgToRgba(svg: string, width: number, height: number): Promise<DecodedRgba> {
   const res = spawnSync("magick", ["-background", "none", "-size", `${String(width)}x${String(height)}`, "svg:-", "png32:-"], {
     input: Buffer.from(svg, "utf8"),
@@ -369,7 +206,43 @@ export async function rasterizeSvgToRgba(svg: string, width: number, height: num
     const errText = res.stderr instanceof Uint8Array ? Buffer.from(res.stderr).toString("utf8").trim() : "magick failed";
     throw new RangeError(`SVG overlay rasterization failed (requires ImageMagick 'magick'): ${errText}`);
   }
-  return decodeViaBunImage(new Uint8Array(res.stdout));
+  return decodeImageToRgba(new Uint8Array(res.stdout));
+}
+
+interface DawnDeviceLike {
+  createTexture(desc: { readonly size: readonly [number, number]; readonly format: GPUTextureFormat; readonly usage: number }): unknown;
+  createBuffer(desc: { readonly size: number; readonly usage: number }): unknown;
+  createCommandEncoder(): unknown;
+  readonly queue: { submit(cmds: ReadonlyArray<unknown>): void; onSubmittedWorkDone?(): Promise<void> };
+  destroy?(): void;
+}
+
+function isDawnDevice(v: unknown): v is DawnDeviceLike {
+  return (
+    Predicate.isObject(v) &&
+    typeof v.createTexture === "function" &&
+    typeof v.createBuffer === "function" &&
+    typeof v.createCommandEncoder === "function" &&
+    Predicate.isObject(v.queue) &&
+    typeof v.queue.submit === "function"
+  );
+}
+
+function resolveDawnPath(entryPath: string): string | undefined {
+  const pkgName = "bun-webgpu";
+  for (const base of [resolve(entryPath), join(process.cwd(), "package.json")]) {
+    try { return createRequire(base).resolve(pkgName); } catch { /* next */ }
+  }
+  return undefined;
+}
+
+async function loadBunWebGpu(entryPath: string): Promise<unknown> {
+  const resolved = resolveDawnPath(entryPath);
+  if (resolved !== undefined) return import(pathToFileURL(resolved).href);
+  const pkgName = "bun-webgpu";
+  return import(pkgName).catch(() => {
+    throw new RangeError('Dawn commands require optional "bun-webgpu" (install in consumer project or scratch dir; never needed for bun test)');
+  });
 }
 
 export interface DawnHost {
@@ -421,9 +294,7 @@ export async function openDawnHost(resolveFrom: string, width: number, height: n
     throw new RangeError("Dawn WebGPU adapter unavailable on this host");
   }
   const adapter: unknown = await gpuNav.gpu.requestAdapter();
-  if (!isGpuAdapterLike(adapter)) {
-    throw new RangeError("No WebGPU adapter returned by Dawn");
-  }
+  if (!isGpuAdapterLike(adapter)) throw new RangeError("No WebGPU adapter returned by Dawn");
   const rawDevice: unknown = await adapter.requestDevice();
   if (!isGpuDeviceLike(rawDevice)) throw new RangeError("Invalid GPUDevice returned by Dawn");
   const device = rawDevice;

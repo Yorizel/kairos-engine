@@ -8,16 +8,20 @@ description: Craft layered GPU VFX (makeVfx burst/mesh/light/ribbon/shapes/warm)
 Combine layered GPU particles/ribbons, Fresnel rim flashes, and tactile layered procedural audio — all within the T480 budget (**2 VFX PointLights default**, bounded `addUpdateRange` uploads, zero per-frame allocations).
 
 ## Subpath Map
-- `kairos/client/vfx`: `makeVfx` — `burst`, `mesh`, `light`, `ribbon`, `stepTrails`, `warm`
-- `kairos/client/sound`: `makeSoundBank`, `renderSoundPcm`, `encodeWav`
+- `kairos/client/vfx`: `makeVfx` — built-in default textures (`soft`, `spark`, `puff`), `burst`, `mesh`, `light`, `ribbon` (`cut()`), `stepTrails`, `shiftOrigin`, `warm`
+- `kairos/client/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `mixSoundTrackPcm`, `renderSoundPcm`, `encodeWav`
+- `kairos/client/cues`: `makeCuePresenter`, `defineEventCue`
 
 ## Layering Formula
-- **VFX (`makeVfx`):** stack 2–3 contrasting ops per cue:
+- **VFX (`makeVfx`):** stack 2–3 contrasting ops per cue (uses `StaticDrawUsage` + built-in `soft`/`spark`/`puff` textures automatically!):
   1. **Directional sparks (`burst`):** `cone`, velocity-aligned `stretch`, relative `floor` bounce, HDR `intensity` (`1.5..4`), real per-instance `opacity: [0.9, 0]`, optional `forces` (`point` attractor/repulsor or `vortex`), and bounded depth-1 `onEnd` sub-emitters.
   2. **Ground/impact shape (`mesh`):** `"disc" | "ring" | "arc" | "tube"` or custom `shapes`, with yaw-composed `tilt`, `hold`, and `align: "normal"` for wall/floor decals.
-  3. **Motion ribbon (`vfx.ribbon`):** continuous moving-socket trail fading smoothly by `(1 - age/life) * strength`.
-  4. **Pre-warm:** call `vfx.warm(renderer, scene, camera, tables)` on startup to avoid first-hit shader hitches.
-- **Sound (`makeSoundBank`):** stack `Whoosh (bandpass pink noise) + Contact (highpass white) + Sub-Thud (driven sine sweep) + FM Ring (metallic/crystalline ratio)` + feedback micro-reverb + master limiter. Use `bank.loop(id, { gain, rate })` for continuous engines/wind/thrusters (check `handle.active` and retry after first user gesture if `AudioContext` starts suspended).
+  3. **Motion ribbon (`vfx.ribbon`):** continuous moving-socket trail (`cut()` breaks strokes cleanly without bridging; hidden when empty).
+  4. **Pre-warm:** call `vfx.warm(...)` + `kr.warm(scene, camera)` on startup to compile shaders against the real post target.
+- **Sound Engine v2 (`makeSoundBank` + `makeSoundStage`):**
+  - **Lazy boot + `bank.warm()`:** zero constructor freeze; call `bank.warm()` during load to pre-synthesize procedural cues.
+  - **Clean DSP (zero Atari buzz):** anti-aliased **PolyBLEP** oscillators, **`modal`** resonator banks (metal/bell/ceramic/wood), **`karplus`** plucked strings, **BusGraph** (`sfx`/`ui`/`music`/`ambience`/`master` + optional per-bus HPF e.g. `buses: { sfx: { hpfHz: 80 } }` + master limiter), sidechain **`duck`**, priority + voice stealing + `minGapSec`, shared **8-line FDN Reverb** (`reverbSend`), **`Snapshot`** (`setSnapshot`), and Wwise-style data containers (`kind: "random" | "switch" | "layer"` mixing CC0 Opus/WAV samples with procedural sub/whoosh!).
+  - **Full-ECS parity:** declare continuous loops via `makeSoundStage(sink, { loops, listener })` — the exact same code drives live WebAudio AND offline `makeSoundRecorder` -> stereo `mixSoundTrackPcm` in `kairos shot`!
 - **Preview (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --cue impact --frames 6 --out vfx.png` (dark + daylight split).
 
 ```ts

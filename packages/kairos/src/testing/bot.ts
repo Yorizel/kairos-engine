@@ -15,6 +15,8 @@ export interface BotCueRecord {
 export interface BotPressOptions {
   readonly bufferTicks?: number;
   readonly point?: Vec3;
+  readonly value?: number;
+  readonly target?: EntityId;
 }
 
 export interface BotTapOptions extends BotPressOptions {
@@ -39,6 +41,41 @@ export interface Bot {
   readonly until: (predicate: () => boolean, opts?: BotUntilOptions) => number;
   readonly get: <K extends string>(field: FieldHandle<K>, target?: EntityId) => number;
   readonly set: <K extends string>(field: FieldHandle<K>, value: number, target?: EntityId) => void;
+}
+
+const botCueBuffers = new WeakMap<Bot, BotCueRecord[]>();
+
+function appendWorldCues(world: World, buf: BotCueRecord[]): void {
+  for (let i = 0; i < world.cues.count; i += 1) {
+    buf.push({
+      cueId: world.cues.cueIdAt(i),
+      source: world.cues.sourceAt(i),
+      target: world.cues.targetAt(i),
+      tick: world.clock.tick,
+    });
+  }
+}
+
+/** Steps `world` for `ticks` ticks in multi-bot Co-op / PvP scenarios while keeping every bot's `.cues` buffer populated! */
+export function stepBots(
+  world: World,
+  bots: ReadonlyArray<Bot>,
+  ticks: number,
+  perTick?: (tickIndex: number) => void,
+): void {
+  if (!Number.isInteger(ticks) || ticks < 0) throw new RangeError(`stepBots requires non-negative integer ticks, got ${String(ticks)}`);
+  for (const b of bots) {
+    const buf = botCueBuffers.get(b);
+    if (buf !== undefined) buf.length = 0;
+  }
+  for (let t = 0; t < ticks; t += 1) {
+    perTick?.(t);
+    world.step();
+    for (const b of bots) {
+      const buf = botCueBuffers.get(b);
+      if (buf !== undefined) appendWorldCues(world, buf);
+    }
+  }
 }
 
 const toActionList = (actions: string | ReadonlyArray<string>): ReadonlyArray<string> =>
@@ -78,6 +115,8 @@ export function makeBot(world: World, controller: ControllerId, entity?: EntityI
         actions: toActionList(actions),
         pressed: true,
         ...(opts?.point === undefined ? {} : { point: opts.point }),
+        ...(opts?.value === undefined ? {} : { value: opts.value }),
+        ...(opts?.target === undefined ? {} : { target: opts.target }),
       },
     });
   }
@@ -97,7 +136,7 @@ export function makeBot(world: World, controller: ControllerId, entity?: EntityI
     for (let i = 0; i < ticks; i += 1) stepOne();
   }
 
-  return {
+  const bot: Bot = {
     controller,
     get entity(): EntityId { return activeEntity(); },
     get cues(): ReadonlyArray<BotCueRecord> { return recordedCues; },
@@ -146,4 +185,6 @@ export function makeBot(world: World, controller: ControllerId, entity?: EntityI
       world.write(field).set(slot, value);
     },
   };
+  botCueBuffers.set(bot, recordedCues);
+  return bot;
 }

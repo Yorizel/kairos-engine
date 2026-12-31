@@ -3,7 +3,8 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { awaitNextFrame, installPeerDedupe, openDawnHost } from "./_dawn.ts";
+import { awaitNextFrame, openDawnHost } from "./_dawn.ts";
+import { installPeerDedupe } from "./_dedupe.ts";
 
 export interface BenchOptions {
   readonly entry: string;
@@ -19,12 +20,12 @@ export interface BenchReport {
   readonly p95Ms: number;
   readonly maxMs: number;
   readonly fpsEst: number;
-  readonly draws: number;
-  readonly triangles: number;
+  readonly draws: number | undefined;
+  readonly triangles: number | undefined;
   readonly summary: string;
 }
 
-export function computeBenchStats(samplesMs: ReadonlyArray<number>, draws = 0, triangles = 0): BenchReport {
+export function computeBenchStats(samplesMs: ReadonlyArray<number>, draws?: number, triangles?: number): BenchReport {
   if (samplesMs.length === 0) throw new RangeError("computeBenchStats requires at least 1 frame sample");
   const sorted = samplesMs.toSorted((a, b) => a - b);
   const pick = (q: number): number => sorted[Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1)))] ?? 0;
@@ -32,7 +33,9 @@ export function computeBenchStats(samplesMs: ReadonlyArray<number>, draws = 0, t
   const p95Ms = pick(0.95);
   const maxMs = sorted[sorted.length - 1] ?? 0;
   const fpsEst = p50Ms > 1e-4 ? 1000 / p50Ms : 0;
-  const summary = `[kairos bench] frames=${String(samplesMs.length)} p50=${p50Ms.toFixed(2)}ms (${fpsEst.toFixed(1)} fps) p95=${p95Ms.toFixed(2)}ms max=${maxMs.toFixed(2)}ms draws=${String(draws)} tris=${String(triangles)}`;
+  const drawsStr = draws === undefined ? "n/a" : String(draws);
+  const trisStr = triangles === undefined ? "n/a" : String(triangles);
+  const summary = `[kairos bench] frames=${String(samplesMs.length)} p50=${p50Ms.toFixed(2)}ms (${fpsEst.toFixed(1)} fps) p95=${p95Ms.toFixed(2)}ms max=${maxMs.toFixed(2)}ms draws=${drawsStr} tris=${trisStr}`;
   return { frames: samplesMs.length, p50Ms, p95Ms, maxMs, fpsEst, draws, triangles, summary };
 }
 
@@ -63,7 +66,7 @@ export async function runDawnBench(opts: BenchOptions): Promise<BenchReport> {
   const disposeFn = typeof harness.dispose === "function" ? harness.dispose : undefined;
 
   const samples: number[] = [];
-  const meta = { draws: 0, triangles: 0 };
+  const meta: { draws: number | undefined; triangles: number | undefined } = { draws: undefined, triangles: undefined };
   try {
     const stepOne = async (i: number, record: boolean): Promise<void> => {
       await awaitNextFrame();
@@ -73,7 +76,6 @@ export async function runDawnBench(opts: BenchOptions): Promise<BenchReport> {
       const dt = performance.now() - t0;
       if (record) samples.push(dt);
       if (Predicate.isObject(info)) {
-        // Record the latest frame's draws/triangles (entry should call `renderer.info.reset()` before render if reporting Three.js info).
         if (typeof info.draws === "number") meta.draws = info.draws;
         if (typeof info.triangles === "number") meta.triangles = info.triangles;
       }

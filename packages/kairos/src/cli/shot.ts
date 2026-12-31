@@ -5,20 +5,19 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { encodeWav, mixSoundTrackPcm, type SoundDef, type SoundTrackEvent } from "../client/sound.ts";
+import { encodeWav, mixSoundTrackPcm, type SoundBusId, type SoundDef, type SoundTrackEvent, type SoundTrackListenerSample, type SoundTrackLoop } from "../client/sound.ts";
+import { decodeLocalAudioViaFfmpeg } from "./_audio.ts";
 import {
   awaitNextFrame,
   compositeRgbaOver,
   decodeImageToRgba,
   encodePng,
-  installPeerDedupe,
   openDawnHost,
   rasterizeSvgToRgba,
   stripRowPaddingRgb,
   type RgbaOverlay,
 } from "./_dawn.ts";
-
-export { encodePng };
+import { installPeerDedupe } from "./_dedupe.ts";
 
 export type ShotOverlay =
   | RgbaOverlay
@@ -98,54 +97,115 @@ export function startFfmpegMuxer(outMp4: string, width: number, height: number, 
   };
 }
 
-async function resolveOverlayRgba(overlay: ShotOverlay, width: number, height: number): Promise<RgbaOverlay> {
+const SVG_CACHE_LIMIT = 64;
+
+function makeSvgOverlayCache(width: number, height: number): (svg: string) => Promise<RgbaOverlay> {
+  const lru = new Map<string, RgbaOverlay>();
+  return async (svg: string): Promise<RgbaOverlay> => {
+    const cached = lru.get(svg);
+    if (cached !== undefined) {
+      lru.delete(svg);
+      lru.set(svg, cached);
+      return cached;
+    }
+    const dec = await rasterizeSvgToRgba(svg, width, height);
+    const entry: RgbaOverlay = { rgba: dec.data, width: dec.width, height: dec.height };
+    if (lru.size >= SVG_CACHE_LIMIT) {
+      const oldest = lru.keys().next().value;
+      if (oldest !== undefined) lru.delete(oldest);
+    }
+    lru.set(svg, entry);
+    return entry;
+  };
+}
+
+async function resolveOverlayRgba(overlay: ShotOverlay, getSvg: (svg: string) => Promise<RgbaOverlay>): Promise<RgbaOverlay> {
   if ("rgba" in overlay) return overlay;
-  const dec = "svg" in overlay ? await rasterizeSvgToRgba(overlay.svg, width, height) : await decodeImageToRgba(overlay.png);
+  if ("svg" in overlay) return getSvg(overlay.svg);
+  const dec = await decodeImageToRgba(overlay.png);
   return { rgba: dec.data, width: dec.width, height: dec.height };
 }
 
 export interface ShotAudioSpec {
   readonly defs: Readonly<Record<string, SoundDef>>;
   readonly events: ReadonlyArray<SoundTrackEvent>;
+  readonly loops?: ReadonlyArray<SoundTrackLoop>;
+  readonly listeners?: ReadonlyArray<SoundTrackListenerSample>;
   readonly durationSec?: number;
   readonly sampleRate?: number;
 }
 
+const isSubBus = (v: unknown): v is Exclude<SoundBusId, "master"> =>
+  v === "sfx" || v === "ui" || v === "music" || v === "ambience";
+
 function isSoundDefLike(v: unknown): v is SoundDef {
-  return Predicate.isObject(v) && ((Array.isArray(v.layers)) || typeof v.url === "string");
+  return Predicate.isObject(v) && (Array.isArray(v.layers) || typeof v.url === "string" || v.kind === "random" || v.kind === "switch" || v.kind === "layer");
+}
+
+function isLoopLike(v: unknown): v is SoundTrackLoop {
+  return Predicate.isObject(v) && typeof v.id === "string" && typeof v.startSec === "number" && typeof v.endSec === "number" && Array.isArray(v.samples);
+}
+
+function isListenerSampleLike(v: unknown): v is SoundTrackListenerSample {
+  return Predicate.isObject(v) && typeof v.atSec === "number" && Predicate.isObject(v.pos) && Predicate.isObject(v.forward);
+}
+
+function parseShotEvent(item: unknown): SoundTrackEvent | undefined {
+  if (!Predicate.isObject(item) || typeof item.id !== "string" || typeof item.atSec !== "number") return undefined;
+  return {
+    id: item.id,
+    atSec: item.atSec,
+    ...(typeof item.gain === "number" ? { gain: item.gain } : {}),
+    ...(typeof item.rate === "number" ? { rate: item.rate } : {}),
+    ...(typeof item.variant === "string" ? { variant: item.variant } : {}),
+    ...(isSubBus(item.bus) ? { bus: item.bus } : {}),
+    ...(typeof item.x === "number" ? { x: item.x } : {}),
+    ...(typeof item.y === "number" ? { y: item.y } : {}),
+    ...(typeof item.z === "number" ? { z: item.z } : {}),
+  };
+}
+
+function extractSoundDefs(raw: Record<string, unknown>): Record<string, SoundDef> {
+  const defs: Record<string, SoundDef> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (isSoundDefLike(v)) defs[k] = v;
+  }
+  return defs;
 }
 
 function extractShotAudio(result: unknown): ShotAudioSpec | undefined {
   if (!Predicate.isObject(result) || !Predicate.isObject(result.audio)) return undefined;
   const a = result.audio;
   if (!Predicate.isObject(a.defs) || !Array.isArray(a.events)) return undefined;
-  const defs: Record<string, SoundDef> = {};
-  for (const [k, v] of Object.entries(a.defs)) {
-    if (isSoundDefLike(v)) defs[k] = v;
-  }
+  const defs = extractSoundDefs(a.defs);
   const events: SoundTrackEvent[] = [];
   for (const item of a.events) {
-    if (Predicate.isObject(item) && typeof item.id === "string" && typeof item.atSec === "number") {
-      events.push({
-        id: item.id,
-        atSec: item.atSec,
-        ...(typeof item.gain === "number" ? { gain: item.gain } : {}),
-        ...(typeof item.rate === "number" ? { rate: item.rate } : {}),
-      });
-    }
+    const parsed = parseShotEvent(item);
+    if (parsed !== undefined) events.push(parsed);
   }
+  const loops = Array.isArray(a.loops) ? a.loops.filter(isLoopLike) : undefined;
+  const listeners = Array.isArray(a.listeners) ? a.listeners.filter(isListenerSampleLike) : undefined;
   return {
     defs,
     events,
+    ...(loops !== undefined && loops.length > 0 ? { loops } : {}),
+    ...(listeners !== undefined && listeners.length > 0 ? { listeners } : {}),
     ...(typeof a.durationSec === "number" ? { durationSec: a.durationSec } : {}),
     ...(typeof a.sampleRate === "number" ? { sampleRate: a.sampleRate } : {}),
   };
 }
 
-function muxAudioOntoMp4(mp4Path: string, audio: ShotAudioSpec, frameCount: number, fps: number): void {
+function muxAudioOntoMp4(mp4Path: string, entryPath: string, audio: ShotAudioSpec, frameCount: number, fps: number): void {
   const sr = audio.sampleRate ?? 44100;
   const dur = audio.durationSec ?? Math.max(0.1, frameCount / Math.max(1, fps));
-  const wavBytes = encodeWav(mixSoundTrackPcm(audio.defs, audio.events, dur, sr), sr);
+  const entryDir = dirname(resolve(entryPath));
+  const stereo = mixSoundTrackPcm(audio.defs, audio.events, dur, {
+    sampleRate: sr,
+    ...(audio.loops === undefined ? {} : { loops: audio.loops }),
+    ...(audio.listeners === undefined ? {} : { listeners: audio.listeners }),
+    decodeUrl: (url, rate) => decodeLocalAudioViaFfmpeg(url, rate, entryDir),
+  });
+  const wavBytes = encodeWav(stereo, sr);
   const tmpWav = `${mp4Path}.tmp.wav`;
   const tmpMp4 = `${mp4Path}.tmp.mp4`;
   writeFileSync(tmpWav, wavBytes);
@@ -170,12 +230,13 @@ export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<
   const muxer = isFilm ? startFfmpegMuxer(opts.out, opts.width, opts.height, fps, opts.wav) : undefined;
   const saved: string[] = [];
   const frames = { count: 0 };
+  const getSvg = makeSvgOverlayCache(opts.width, opts.height);
   if (!isFilm) mkdirSync(resolve(opts.out), { recursive: true });
 
   async function saveFrame(name: string, overlay?: ShotOverlay): Promise<string> {
     const { bytes, bgra, bytesPerRow } = await host.readPixels();
     if (overlay !== undefined) {
-      const ov = await resolveOverlayRgba(overlay, opts.width, opts.height);
+      const ov = await resolveOverlayRgba(overlay, getSvg);
       compositeRgbaOver({ bytes, width: opts.width, height: opts.height, bgra, bytesPerRow }, ov);
     }
     frames.count += 1;
@@ -201,7 +262,9 @@ export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<
       await muxer.finish();
       const outMp4 = resolve(opts.out);
       const inlineAudio = opts.wav === undefined ? extractShotAudio(result) : undefined;
-      if (inlineAudio !== undefined && inlineAudio.events.length > 0) muxAudioOntoMp4(outMp4, inlineAudio, frames.count, fps);
+      if (inlineAudio !== undefined && (inlineAudio.events.length > 0 || (inlineAudio.loops?.length ?? 0) > 0)) {
+        muxAudioOntoMp4(outMp4, opts.entry, inlineAudio, frames.count, fps);
+      }
       saved.push(outMp4);
     }
     return saved;

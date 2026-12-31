@@ -1,6 +1,6 @@
 // kairos/protocol/cue — Declarative presentation CueTrigger, CueBinding, ContactConfirmed & CueEmission (100% genre-agnostic).
 
-import type { EntityId, SimTick, SocketId } from "./ids.ts";
+import type { EntityId, SimTick } from "./ids.ts";
 import type { Vec3 } from "./volume.ts";
 
 export type CueTrigger = "on_window" | "on_tag_enter" | "on_contact" | "on_event";
@@ -9,7 +9,6 @@ export interface CueBinding {
   readonly trigger: CueTrigger;
   readonly key: string;
   readonly cueId: string;
-  readonly socket?: SocketId;
 }
 
 export interface ContactConfirmed {
@@ -24,7 +23,6 @@ export interface ContactConfirmed {
 export interface CueEmission {
   readonly cueId: string;
   readonly trigger: CueTrigger;
-  readonly socket?: SocketId;
   readonly payload: ContactConfirmed;
 }
 
@@ -32,9 +30,8 @@ export function cueBinding(
   trigger: CueTrigger,
   key: string,
   cueId: string,
-  socket?: SocketId,
 ): CueBinding {
   if (key.trim().length === 0) throw new RangeError(`Invalid CueBinding key: "${key}"`);
   if (cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${cueId}"`);
-  return socket === undefined ? { trigger, key, cueId } : { trigger, key, cueId, socket };
+  return { trigger, key, cueId };
 }

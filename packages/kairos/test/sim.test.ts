@@ -7,7 +7,7 @@ import { makeSimClock } from "kairos/sim/clock";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
 import { Event } from "kairos/sim/events";
 import { StateMachine } from "kairos/sim/fsm";
-import { makeIntentScheduler } from "kairos/sim/intents";
+import { makeIntentScheduler } from "../src/sim/intents.ts";
 import { Plugin, Table } from "kairos/sim/plugin";
 import { definePrefab, part } from "kairos/sim/prefab";
 import { compileStatGraph, makeStatStore } from "kairos/sim/stats";

@@ -157,7 +157,9 @@ export function makeLightRig(scene: Scene, initial?: Partial<LightRigSpec>): Lig
 
   const yAxis = new Vector3(0, 1, 0);
   const tmpUp = new Vector3();
-  const tmpOff = new Vector3();
+  const tmpDir = new Vector3();
+  const tmpRight = new Vector3();
+  const tmpLightUp = new Vector3();
   const tmpQuat = new Quaternion();
 
   function updateSunTransform(): void {
@@ -165,28 +167,33 @@ export function makeLightRig(scene: Scene, initial?: Partial<LightRigSpec>): Lig
     const cosEl = Math.cos(state.sun.elevation);
     const sinAz = Math.sin(state.sun.azimuth);
     const cosAz = Math.cos(state.sun.azimuth);
-    const dx = sinAz * cosEl * r;
-    const dy = Math.sin(state.sun.elevation) * r;
-    const dz = cosAz * cosEl * r;
-    // Standard Y-up fast path with texel snapping (zero shimmer on flat worlds).
-    if (Math.abs(state.upX) < 1e-4 && Math.abs(state.upZ) < 1e-4 && state.upY > 0.99) {
-      const texel = (2 * state.reach) / SHADOW_MAP_SIZE;
-      const rx = cosAz; const rz = -sinAz;
-      const uProj = Math.round((state.focusX * rx + state.focusZ * rz) / texel) * texel;
-      const vProj = Math.round((state.focusX * sinAz + state.focusZ * cosAz) / texel) * texel;
-      const sx = uProj * rx + vProj * sinAz;
-      const sz = uProj * rz + vProj * cosAz;
-      sun.target.position.set(sx, state.focusY, sz);
-      sun.position.set(sx + dx, state.focusY + dy, sz + dz);
-      sun.target.updateMatrixWorld();
-      return;
-    }
-    // Smooth shortest-arc rotation from +Y to local `up` (matches Y-up fast path seamlessly at the pole!).
+    tmpDir.set(sinAz * cosEl, Math.sin(state.sun.elevation), cosAz * cosEl);
     tmpUp.set(state.upX, state.upY, state.upZ).normalize();
-    tmpQuat.setFromUnitVectors(yAxis, tmpUp);
-    tmpOff.set(dx, dy, dz).applyQuaternion(tmpQuat);
-    sun.target.position.set(state.focusX, state.focusY, state.focusZ);
-    sun.position.set(state.focusX + tmpOff.x, state.focusY + tmpOff.y, state.focusZ + tmpOff.z);
+    if (Math.abs(tmpUp.x) > 1e-4 || Math.abs(tmpUp.z) > 1e-4 || tmpUp.y < 0.9999) {
+      tmpQuat.setFromUnitVectors(yAxis, tmpUp);
+      tmpDir.applyQuaternion(tmpQuat);
+    }
+    tmpDir.normalize();
+    // Align Three.js shadow camera `up` with our snap basis (use Z fallback if dir is near ±X to avoid collinearity at 90deg!).
+    const fallbackUp = Math.abs(tmpDir.x) > 0.9 ? new Vector3(0, 0, 1) : new Vector3(1, 0, 0);
+    const refUp = Math.abs(tmpDir.dot(tmpUp)) > 0.99 ? fallbackUp : tmpUp;
+    sun.shadow.camera.up.copy(refUp);
+    tmpRight.crossVectors(refUp, tmpDir).normalize();
+    tmpLightUp.crossVectors(tmpDir, tmpRight).normalize();
+    const texel = (2 * state.reach) / SHADOW_MAP_SIZE;
+    const uSnap = Math.round((state.focusX * tmpRight.x + state.focusY * tmpRight.y + state.focusZ * tmpRight.z) / texel) * texel;
+    const vSnap = Math.round((state.focusX * tmpLightUp.x + state.focusY * tmpLightUp.y + state.focusZ * tmpLightUp.z) / texel) * texel;
+    // Slide along lightDir (invariant for orthographic shadow projection!) so target stays on the focus plane when well-conditioned and bit-identical across sub-texel moves!
+    const dProj = state.focusX * tmpDir.x + state.focusY * tmpDir.y + state.focusZ * tmpDir.z;
+    const dVal =
+      Math.abs(tmpDir.y) > 0.05
+        ? (state.focusY - tmpRight.y * uSnap - tmpLightUp.y * vSnap) / tmpDir.y
+        : Math.round(dProj / texel) * texel;
+    const sx = tmpRight.x * uSnap + tmpLightUp.x * vSnap + tmpDir.x * dVal;
+    const sy = tmpRight.y * uSnap + tmpLightUp.y * vSnap + tmpDir.y * dVal;
+    const sz = tmpRight.z * uSnap + tmpLightUp.z * vSnap + tmpDir.z * dVal;
+    sun.target.position.set(sx, sy, sz);
+    sun.position.set(sx + tmpDir.x * r, sy + tmpDir.y * r, sz + tmpDir.z * r);
     sun.target.updateMatrixWorld();
   }
 

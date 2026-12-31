@@ -18,6 +18,9 @@ Author expressive, non-robotic 3D animations declaratively with **1 `SkinnedMesh
   3. `hold` (brief beat so the silhouette reads!)
   4. `followThrough` (overshoot past rest)
   5. `settle` (return cleanly to rest pose)
+- **Weight = COM + Timing/Ease (never mesh):** hips/COM transfer weight *before* the foot steps; heavy actors use slow-in/slow-out and longer holds, light actors snap fast.
+- **Overlapping Action & Drag:** limbs, props, and cloth never start and stop on the exact same frame — stagger follow-through by 2–4 frames.
+- **3-Layer First-Person Animation:** separate (1) local mechanism motion, (2) inertia/drag sway on turns & steps, and (3) subtle camera impulse that never loses the center target.
 - **State Graph (`defineAnimGraph`):** declare `states` (`clip`, `blend1d`, `blend2d`), crossfade `transitions`, and timestamped `events` (dominant-clip SFX/VFX triggers). Attach via `VisualAsset.graph` + `StageOptions.paramsOf` + `onAnimEvent` (mutually exclusive with `clipOf`).
 - **Sim-driven playback in `makeStage`:** attach clips via `rig.instantiate([idle, swing])`, then drive `clipOf` (`play`, `atSec`, `fade`, `upperBone` + `lower` split-body blends) OR `graph` + `paramsOf` + boneless `recoil`.
 - **Verify (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --clip pulse --frames 6 --out anim.png` + `measurePoseJump` (`kairos/testing/motion`).

@@ -241,9 +241,8 @@ export function makeSharedSystemFacades(w: ScopedViewHost): SharedSystemFacades 
   };
 }
 
-function makeScopedSpatial(w: ScopedViewHost, scope: AccessScope): SystemSpatialView {
+function makeScopedSpatial(w: ScopedViewHost): SystemSpatialView {
   return {
-    worldPosition(entity, out): void { w.requireTransformRead(scope.sysId, scope.readsSet); w.spatial.worldPosition(entity, out); },
     phaseOf: (entity) => w.spatial.phaseOf(entity),
   };
 }
@@ -284,7 +283,7 @@ export function requireTransformRead(sysId: string, readsSet: ReadonlySet<string
 
 export function makeScopedSystemView(w: ScopedViewHost, sys: SystemDef, scope: AccessScope, shared: SharedSystemFacades): SystemView {
   const { ownsSet, readsSet, ownsEventsSet, readsEventsSet } = scope;
-  const scopedSpatial = makeScopedSpatial(w, scope);
+  const scopedSpatial = makeScopedSpatial(w);
   const scopedActions = makeScopedActions(w, scope);
   return {
     clock: shared.clock, spatial: scopedSpatial, tags: shared.tags, tagGraph: w.tagGraph,

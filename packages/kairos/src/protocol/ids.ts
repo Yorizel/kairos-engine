@@ -9,9 +9,6 @@ export type EntityId = number & { readonly [EntityIdBrand]: "EntityId" };
 declare const SimTickBrand: unique symbol;
 export type SimTick = number & { readonly [SimTickBrand]: "SimTick" };
 
-declare const SocketIdBrand: unique symbol;
-export type SocketId = string & { readonly [SocketIdBrand]: "SocketId" };
-
 declare const ControllerIdBrand: unique symbol;
 export type ControllerId = number & { readonly [ControllerIdBrand]: "ControllerId" };
 
@@ -61,17 +58,6 @@ export function nextTick(tick: SimTick, delta = 1): SimTick {
     throw new RangeError(`Invalid tick delta: ${String(delta)}`);
   }
   return simTick(tick + delta);
-}
-
-export function isSocketId(value: string): value is SocketId {
-  return value.trim().length > 0 && value === value.trim();
-}
-
-export function socketId(value: string): SocketId {
-  if (!isSocketId(value)) {
-    throw new RangeError(`Invalid SocketId: "${value}"`);
-  }
-  return value;
 }
 
 export function isControllerId(value: number): value is ControllerId {

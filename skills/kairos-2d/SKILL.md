@@ -8,10 +8,12 @@ description: Build high-FPS 2D games in Kairos Engine over PixiJS v8 (createKair
 Build crisp 2D games over **PixiJS v8** (`pixi.js` as optional `peerDependency` — **0 bytes of Three.js** loaded!) sharing the exact same deterministic `kairos/sim/*`, `kairos/client/input`, `kairos/client/sound`, `kairos/client/fx-clock`, and `effect/ui` HUDs.
 
 ## Subpath Map
-- `kairos/client-2d/renderer`: `createKairos2dRenderer`, `createDrsController`, `createDrsDriver`, `createFixedLoop`
-- `kairos/client-2d/stage`: `makeStage2d`, `makeCamera2d`
+- `kairos/client-2d/renderer`: `createKairos2dRenderer`, `createDrsController`, `createFixedLoop`
+- `kairos/client-2d/stage`: `makeStage2d`, `makeCamera2d`, `makeRgbaTexture2d`
 - `kairos/client-2d/vfx`: `makeVfx2d`
 - `kairos/client-2d/tilemap`: `makeTilemap2d`
+- `kairos/client/cues`: `makeCuePresenter`, `defineEventCue` (Three-free!)
+- `kairos/testing/scene-2d`: `auditScene2d` (GPU-free 2D audit used by `kairos doctor`)
 
 ## Core Architecture & T480 Rules
 - **Renderer (`createKairos2dRenderer`):** uses `preference: ["webgpu", "webgl"]` (never falls back silently to Canvas2D), `maxPixelRatio: 1.5`, injectable-clock DRS (with 60 Hz VSync plateau probing), and `pixelArt: true` (`nearest` scaleMode + `roundPixels: true`). Under strict CSP, import `"pixi.js/unsafe-eval"`.

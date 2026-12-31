@@ -21,8 +21,8 @@ import {
   RingGeometry,
   StaticDrawUsage,
   Vector3,
+  type Camera,
   type Material,
-  type PerspectiveCamera,
   type Scene,
   type Texture,
   type WebGPURenderer,
@@ -32,6 +32,8 @@ import type { EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import { Transform, type AnyComponentDef } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
+import { makeClientRng } from "./_rng.ts";
+import { getBuiltinVfxTextures } from "./_vfx_textures.ts";
 
 export type VfxCurve = readonly [from: number, to: number];
 export type VfxBuiltInGeo = "disc" | "ring" | "arc" | "tube";
@@ -156,12 +158,12 @@ export interface VfxOptions {
 
 export interface VfxSystem {
   play(ops: ReadonlyArray<VfxOp>, at: VfxAt): void;
-  step(dtSec: number, camera: PerspectiveCamera): void;
+  step(dtSec: number, camera: Camera): void;
   stepTrails(world: World, dtSec: number, rules: ReadonlyArray<VfxTrailRule>): void;
   /** Shifts all live particles, attractors, ribbons, and VFX PointLights by `(dx, dy, dz)` when a floating origin rebases. */
   shiftOrigin(dx: number, dy: number, dz: number): void;
   ribbon(spec: VfxRibbonSpec): VfxRibbon;
-  warm(renderer: WebGPURenderer, scene: Scene, camera: PerspectiveCamera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
+  warm(renderer: WebGPURenderer, scene: Scene, camera: Camera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
   readonly live: number;
   clear(): void;
   dispose(): void;
@@ -325,7 +327,7 @@ function computeConeVelocity(normal: Vec3 | undefined, cone: number, spd: number
   return { vx: sc.v2.x, vy: sc.v2.y, vz: sc.v2.z };
 }
 
-function orientParticle(p: Particle, s: number, t: number, camera: PerspectiveCamera, sc: VfxScratch): void {
+function orientParticle(p: Particle, s: number, t: number, camera: Camera, sc: VfxScratch): void {
   if (p.billboard) {
     sc.q.copy(camera.quaternion);
     if (p.stretch > 0) {
@@ -378,7 +380,7 @@ function applyParticleForces(p: Particle, dt: number): void {
   }
 }
 
-function stepBatch(batch: VfxBatch, dt: number, camera: PerspectiveCamera, sc: VfxScratch, subQueue: PendingSubEmit[]): void {
+function stepBatch(batch: VfxBatch, dt: number, camera: Camera, sc: VfxScratch, subQueue: PendingSubEmit[]): void {
   const { mesh, live, opacityAttr } = batch;
   const cursor = { write: 0 };
   for (const p of live) {
@@ -560,7 +562,7 @@ const DEFAULT_NORMAL: Vec3 = { x: 0, y: 1, z: 0 };
 export function makeVfx(options: VfxOptions): VfxSystem {
   const cap = options.capacityPerBatch ?? 256;
   if (!Number.isInteger(cap) || cap <= 0) throw new RangeError(`Invalid VFX capacityPerBatch: ${String(cap)}`);
-  const textures = options.textures ?? {};
+  const textures: Readonly<Record<string, Texture>> = { ...getBuiltinVfxTextures(), ...options.textures };
   const shapes = options.shapes ?? {};
   const batches = new Map<string, VfxBatch>();
   const ribbons = new Set<VfxRibbon>();
@@ -572,11 +574,9 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     options.scene.add(light);
     return { light, age: 1, life: 1, peak: 0 };
   });
-  const state = { lightCursor: 0, seed: (options.seed ?? 1) >>> 0 };
-  const rnd = (): number => {
-    state.seed = (Math.imul(state.seed, 1664525) + 1013904223) >>> 0;
-    return state.seed / 0xffff_ffff;
-  };
+  const state = { lightCursor: 0 };
+  const rng = makeClientRng(options.seed ?? 1);
+  const rnd = (): number => rng.next();
   const sc: VfxScratch = {
     m: new Matrix4(), q: new Quaternion(), q2: new Quaternion(),
     pos: new Vector3(), scl: new Vector3(), v1: new Vector3(), v2: new Vector3(), col: new Color(),

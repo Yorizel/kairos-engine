@@ -1,8 +1,20 @@
 // kairos/client/renderer — WebGPU-first Three.js r188 renderer: economic T480 defaults (antialias:false + FXAA, maxPixelRatio:1.5,
-// Bloom 0.25x, single composable pipeline scene -> bloom -> compose(Node<"vec4">) -> fxaa, DRS with VSync plateau probing & injectable clock) & FixedLoop.
+// Bloom 0.25x, single composable pipeline scene -> bloom -> compose(Node<"vec4">) -> fxaa, configurable toneMapping, generic Camera + ArrayCamera sub-viewports,
+// kr.warm(scene, camera) on real post target, DRS with VSync plateau probing & injectable clock, off by default on external Dawn device) & FixedLoop.
 
 import { Predicate } from "effect";
-import { ACESFilmicToneMapping, Node, RenderPipeline, WebGPURenderer, type PerspectiveCamera, type Scene } from "three/webgpu";
+import {
+  ACESFilmicToneMapping,
+  ArrayCamera,
+  Node,
+  PerspectiveCamera,
+  RenderPipeline,
+  Vector4,
+  WebGPURenderer,
+  type Camera,
+  type Scene,
+  type ToneMapping,
+} from "three/webgpu";
 import { pass, renderOutput, rtt } from "three/tsl";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
 import { fxaa } from "three/addons/tsl/display/FXAANode.js";
@@ -11,7 +23,6 @@ import {
   createDrsDriver,
   createFixedLoop,
   type DrsController,
-  type DrsDriver,
   type DrsOptions,
   type FixedLoop,
   type FixedLoopOptions,
@@ -21,10 +32,8 @@ import {
 
 export {
   createDrsController,
-  createDrsDriver,
   createFixedLoop,
   type DrsController,
-  type DrsDriver,
   type DrsOptions,
   type FixedLoop,
   type FixedLoopOptions,
@@ -51,6 +60,7 @@ export interface KairosRendererOptions {
   readonly fxaa?: boolean;
   readonly maxPixelRatio?: number;
   readonly shadows?: boolean;
+  readonly toneMapping?: ToneMapping;
   readonly exposure?: number;
   readonly bloom?: boolean | BloomOptions;
   readonly compose?: (frame: Node<"vec4">) => Node;
@@ -65,8 +75,10 @@ export interface KairosRenderer {
   readonly backend: RendererBackend;
   readonly canvas: HTMLCanvasElement;
   readonly drsScale: number;
-  render(scene: Scene, camera: PerspectiveCamera): void;
-  resize(width: number, height: number, camera?: PerspectiveCamera): void;
+  render(scene: Scene, camera: Camera): void;
+  /** Pre-compiles scene shaders against the real active post-process pass target (prevents first-frame hitches!). */
+  warm(scene: Scene, camera: Camera): Promise<void>;
+  resize(width: number, height: number, camera?: Camera): void;
   dispose(): Promise<void>;
 }
 
@@ -96,6 +108,7 @@ function resolveBloomConfig(bloomOpt: boolean | BloomOptions | undefined): Resol
 
 interface PipelineHandle {
   readonly pipeline: RenderPipeline;
+  compileAsync(): Promise<void>;
   dispose(): void;
 }
 
@@ -105,14 +118,13 @@ interface PostPipelineSpec {
   readonly useFxaa: boolean;
 }
 
-function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: PerspectiveCamera, spec: PostPipelineSpec): PipelineHandle {
+function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: Camera, spec: PostPipelineSpec): PipelineHandle {
   const scenePass = pass(scene, camera);
   const sceneColor = scenePass.getTextureNode("output");
   const bloomPass = spec.bloomCfg === undefined ? undefined : bloom(sceneColor, spec.bloomCfg.strength, spec.bloomCfg.radius, spec.bloomCfg.threshold);
   if (bloomPass !== undefined && spec.bloomCfg !== undefined) bloomPass.setResolutionScale(spec.bloomCfg.resolutionScale);
   const withBloom = bloomPass === undefined ? sceneColor : bloomPass.add(sceneColor);
   const withCompose = spec.compose === undefined ? withBloom : spec.compose(withBloom);
-  // FXAA requires tone-mapped sRGB input: run renderOutput -> rtt -> fxaa, set outputColorTransform = false, and dispose RTT cleanly!
   const rendered: unknown = spec.useFxaa ? renderOutput(withCompose) : undefined;
   const fxaaRtt = rendered instanceof Node ? rtt(rendered) : undefined;
   const finalOut = fxaaRtt instanceof Node ? fxaa(fxaaRtt) : withCompose;
@@ -120,6 +132,14 @@ function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: Persp
   pipeline.outputColorTransform = !spec.useFxaa;
   return {
     pipeline,
+    async compileAsync(): Promise<void> {
+      const sp: unknown = scenePass;
+      if (Predicate.isObject(sp) && typeof sp.compileAsync === "function") {
+        await sp.compileAsync(renderer);
+        return;
+      }
+      if (typeof renderer.compileAsync === "function") await renderer.compileAsync(scene, camera);
+    },
     dispose(): void {
       pipeline.dispose();
       fxaaRtt?.dispose();
@@ -154,6 +174,34 @@ function mountCanvas3d(container: HTMLElement | undefined, canvas: HTMLCanvasEle
   container.append(canvas);
 }
 
+interface NormViewport { readonly x: number; readonly y: number; readonly w: number; readonly h: number }
+
+const isNormViewport = (v: unknown): v is NormViewport =>
+  Predicate.isObject(v) && typeof v.x === "number" && typeof v.y === "number" && typeof v.w === "number" && typeof v.h === "number";
+
+/** Synchronizes ArrayCamera sub-viewports from `sub.userData.normViewport` (physical pixels inside post pipeline, logical pixels on direct canvas). */
+export function syncArrayCameraViewports(camera: Camera, width: number, height: number, dpr: number, inPostPipeline: boolean): void {
+  if (!(camera instanceof ArrayCamera)) return;
+  const mult = inPostPipeline ? dpr : 1;
+  const pw = width * mult;
+  const ph = height * mult;
+  for (const sub of camera.cameras) {
+    const nv: unknown = sub.userData.normViewport;
+    if (!isNormViewport(nv)) continue;
+    sub.viewport ??= new Vector4();
+    sub.viewport.set(Math.floor(nv.x * pw), Math.floor(nv.y * ph), Math.max(1, Math.floor(nv.w * pw)), Math.max(1, Math.floor(nv.h * ph)));
+    if (sub instanceof PerspectiveCamera) {
+      sub.aspect = (nv.w * width) / Math.max(1, nv.h * height);
+      sub.updateProjectionMatrix();
+    }
+  }
+}
+
+function resolve3dDrs(drsOpt: boolean | DrsOptions | undefined, externalDevice: boolean): DrsController | undefined {
+  const enabled = drsOpt === undefined ? !externalDevice : drsOpt !== false;
+  return enabled ? createDrsController(Predicate.isObject(drsOpt) ? drsOpt : {}) : undefined;
+}
+
 export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
   if (options.container === undefined && options.canvas === undefined) {
     throw new RangeError("createKairosRenderer requires options.container or options.canvas");
@@ -171,10 +219,11 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   });
   renderer.setPixelRatio(baseDpr);
   renderer.shadowMap.enabled = options.shadows !== false;
-  renderer.toneMapping = ACESFilmicToneMapping;
+  renderer.toneMapping = options.toneMapping ?? ACESFilmicToneMapping;
   renderer.toneMappingExposure = options.exposure ?? 1.0;
 
   const { w: initW, h: initH } = resolveInitialSize(options);
+  const sizeRef = { w: initW, h: initH };
   renderer.setSize(initW, initH, false);
   await renderer.init();
 
@@ -185,10 +234,9 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   const bloomCfg = resolveBloomConfig(options.bloom);
   const postSpec: PostPipelineSpec = { bloomCfg, compose: options.compose, useFxaa };
   const needsPipeline = bloomCfg !== undefined || options.compose !== undefined || useFxaa;
-  const drs = options.drs === false ? undefined : createDrsController(Predicate.isObject(options.drs) ? options.drs : {});
-  const drsDriver = createDrsDriver(drs, options.now, (scale) => { renderer.setPixelRatio(baseDpr * scale); });
+  const drsDriver = createDrsDriver(resolve3dDrs(options.drs, options.device !== undefined), options.now, (scale) => { renderer.setPixelRatio(baseDpr * scale); });
 
-  const pipelineState: { handle: PipelineHandle | undefined; scene: Scene | undefined; camera: PerspectiveCamera | undefined } = {
+  const pipelineState: { handle: PipelineHandle | undefined; scene: Scene | undefined; camera: Camera | undefined } = {
     handle: undefined,
     scene: undefined,
     camera: undefined,
@@ -201,16 +249,16 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     pipelineState.camera = undefined;
   }
 
-  function getOrBuildPipeline(scene: Scene, camera: PerspectiveCamera): RenderPipeline {
+  function getOrBuildPipeline(scene: Scene, camera: Camera): PipelineHandle {
     if (pipelineState.handle !== undefined && pipelineState.scene === scene && pipelineState.camera === camera) {
-      return pipelineState.handle.pipeline;
+      return pipelineState.handle;
     }
     disposePipeline();
     const handle = buildPostPipeline(renderer, scene, camera, postSpec);
     pipelineState.handle = handle;
     pipelineState.scene = scene;
     pipelineState.camera = camera;
-    return handle.pipeline;
+    return handle;
   }
 
   return {
@@ -218,22 +266,35 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     backend: detectBackend(renderer),
     canvas,
     get drsScale(): number { return drsDriver.scale; },
-    render(scene: Scene, camera: PerspectiveCamera): void {
+    render(scene: Scene, camera: Camera): void {
       drsDriver.tick();
+      // Sync ArrayCamera sub-viewports AFTER drsDriver.tick() so DRS pixelRatio changes take effect immediately!
+      syncArrayCameraViewports(camera, sizeRef.w, sizeRef.h, baseDpr * drsDriver.scale, needsPipeline);
       if (needsPipeline) {
-        getOrBuildPipeline(scene, camera).render();
+        getOrBuildPipeline(scene, camera).pipeline.render();
         return;
       }
       renderer.render(scene, camera);
     },
-    resize(width: number, height: number, camera?: PerspectiveCamera): void {
+    async warm(scene: Scene, camera: Camera): Promise<void> {
+      syncArrayCameraViewports(camera, sizeRef.w, sizeRef.h, baseDpr * drsDriver.scale, needsPipeline);
+      if (needsPipeline) {
+        await getOrBuildPipeline(scene, camera).compileAsync();
+        return;
+      }
+      if (typeof renderer.compileAsync === "function") await renderer.compileAsync(scene, camera);
+    },
+    resize(width: number, height: number, camera?: Camera): void {
       if (!Number.isFinite(width) || !Number.isFinite(height)) throw new RangeError(`Invalid renderer size: ${String(width)}x${String(height)}`);
-      const w = Math.max(1, Math.floor(width));
-      const h = Math.max(1, Math.floor(height));
-      renderer.setSize(w, h, false);
+      sizeRef.w = Math.max(1, Math.floor(width));
+      sizeRef.h = Math.max(1, Math.floor(height));
+      renderer.setSize(sizeRef.w, sizeRef.h, false);
       if (camera !== undefined) {
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
+        syncArrayCameraViewports(camera, sizeRef.w, sizeRef.h, baseDpr * drsDriver.scale, needsPipeline);
+        if (camera instanceof PerspectiveCamera) {
+          camera.aspect = sizeRef.w / sizeRef.h;
+          camera.updateProjectionMatrix();
+        }
       }
     },
     async dispose(): Promise<void> {

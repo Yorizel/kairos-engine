@@ -11,7 +11,6 @@ import { abs, dot, float, normalView, positionViewDirection, pow, uniform } from
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { CueQueue } from "../sim/_cues.ts";
 import { Attached, Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
 import type { AnimGraph, AnimGraphInstance, AnimParams } from "./_anim_graph.ts";
@@ -28,15 +27,28 @@ import {
   type VolumeOverlay,
   type VolumeOverlaySpec,
 } from "./_volume_overlay.ts";
-import type { CameraStack, SpringSpec } from "./camera.ts";
+import {
+  defineEventCue,
+  makeCuePresenter,
+  type CuePresenter,
+  type CuePresenterTargets as GenericCuePresenterTargets,
+  type CueVisualAction as GenericCueVisualAction,
+  type EventCueRule,
+} from "./cues.ts";
 import type { FxClock } from "./fx-clock.ts";
-import type { SoundBank } from "./sound.ts";
-import type { VfxOp, VfxSystem } from "./vfx.ts";
+import type { VfxOp } from "./vfx.ts";
+
+export type CueVisualAction = GenericCueVisualAction<VfxOp>;
+export type CuePresenterTargets = GenericCuePresenterTargets<VfxOp>;
 
 export {
+  defineEventCue,
   instanceStatic,
+  makeCuePresenter,
   makeInstancePool,
   makeVolumeOverlay,
+  type CuePresenter,
+  type EventCueRule,
   type FlashSpec,
   type InstancePool,
   type InstancePoolOptions,
@@ -48,7 +60,6 @@ export {
   type VolumeOverlaySpec,
 };
 export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
-export interface VisualPose { readonly x: number; readonly y: number; readonly z: number; readonly yaw: number }
 export interface LoadedModel { readonly scene: Object3D; readonly animations: ReadonlyArray<AnimationClip> }
 
 export type ClipSourceSpec = string | { readonly url: string; readonly clip: string };
@@ -343,12 +354,9 @@ function normalizeHeight(model: Object3D, height: number): void {
 
 const lerpYaw = (a: number, b: number, t: number): number => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * t;
 
-function tryReadAttached(world: World): { readonly parent: ReturnType<World["read"]>; readonly socket: ReturnType<World["read"]> } | undefined {
-  try {
-    return { parent: world.read(Attached.fields.parent), socket: world.read(Attached.fields.socket) };
-  } catch {
-    return undefined;
-  }
+function readAttachedIfRegistered(world: World): { readonly parent: ReturnType<World["read"]>; readonly socket: ReturnType<World["read"]> } | undefined {
+  if (!world.isRegistered(Attached)) return undefined;
+  return { parent: world.read(Attached.fields.parent), socket: world.read(Attached.fields.socket) };
 }
 
 function validateStageOptions(options: StageOptions): void {
@@ -598,7 +606,7 @@ export function makeStage(options: StageOptions): Stage {
       const ctx: ProjectContext = {
         world: w, asset: w.read(Visual.fields.asset),
         x: w.read(Transform.fields.x), y: w.read(Transform.fields.y), z: w.read(Transform.fields.z), yaw: w.read(Transform.fields.yaw),
-        attached: tryReadAttached(w), alpha, dtOf,
+        attached: readAttachedIfRegistered(w), alpha, dtOf,
       };
       lightCandidates.length = 0;
       const active = new Set<EntityId>();
@@ -657,124 +665,6 @@ export function makeStage(options: StageOptions): Stage {
       for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
       entries.clear();
       lightPool.dispose();
-    },
-  };
-}
-
-export type CueVisualAction =
-  | { readonly kind: "paramSpring"; readonly on: "source" | "target"; readonly param: VisualParam; readonly peak: number; readonly decay?: number }
-  | { readonly kind: "recoil"; readonly on: "source" | "target"; readonly dx?: number; readonly dy?: number; readonly dz?: number; readonly pitch?: number; readonly decay?: number }
-  | { readonly kind: "flash"; readonly on: "source" | "target"; readonly color: number; readonly intensity?: number; readonly decay?: number; readonly mode?: "rim" | "fill" }
-  | { readonly kind: "sound"; readonly id: string; readonly gain?: number; readonly positional?: boolean }
-  | { readonly kind: "timeScale"; readonly on: "global" | "source" | "target"; readonly scale: number; readonly durationSec: number }
-  | { readonly kind: "cameraWave"; readonly amplitude: number; readonly frequencyHz: number; readonly decay: number; readonly onlyFocus?: boolean }
-  | { readonly kind: "cameraSpring"; readonly spec: SpringSpec; readonly onlyFocus?: boolean }
-  | { readonly kind: "vfx"; readonly ops: ReadonlyArray<VfxOp>; readonly tint?: number }
-  | { readonly kind: "call"; readonly run: (cues: CueQueue, index: number) => void };
-
-export interface CuePresenterTargets {
-  readonly stage?: Stage;
-  readonly fxClock?: FxClock;
-  readonly camera?: CameraStack;
-  readonly vfx?: VfxSystem;
-  readonly sound?: SoundBank;
-  /** Optional floating origin (defaults to `stage.origin`) subtracted from cue world coordinates before spawning VFX. */
-  readonly origin?: Vec3;
-  readonly focusEntity?: () => EntityId | 0;
-}
-
-export interface CuePresenter {
-  present(cues: CueQueue): number;
-}
-
-function matchesFocus(source: EntityId, target: EntityId | 0, onlyFocus: boolean | undefined, focusEntity: (() => EntityId | 0) | undefined): boolean {
-  if (onlyFocus !== true || focusEntity === undefined) return true;
-  const focused = focusEntity();
-  return focused !== 0 && (source === focused || target === focused);
-}
-
-function runCameraCueAction(
-  action: Extract<CueVisualAction, { readonly kind: "cameraWave" | "cameraSpring" }>,
-  source: EntityId, target: EntityId | 0, targets: CuePresenterTargets,
-): boolean {
-  if (targets.camera === undefined || !matchesFocus(source, target, action.onlyFocus, targets.focusEntity)) return false;
-  if (action.kind === "cameraWave") targets.camera.addWave(action);
-  else targets.camera.addSpringOffset(action.spec);
-  return true;
-}
-
-function runEntityCueAction(
-  action: Extract<CueVisualAction, { readonly kind: "paramSpring" | "recoil" | "flash" | "timeScale" }>,
-  entity: EntityId,
-  targets: CuePresenterTargets,
-): boolean {
-  if (action.kind === "timeScale") {
-    if (targets.fxClock === undefined) return false;
-    targets.fxClock.setEntityScale(entity, action.scale, action.durationSec);
-    return true;
-  }
-  if (targets.stage === undefined) return false;
-  if (action.kind === "paramSpring") targets.stage.setParamSpring(entity, action.param, action.peak, action.decay);
-  else if (action.kind === "recoil") targets.stage.triggerRecoil(entity, action);
-  else targets.stage.triggerFlash(entity, action);
-  return true;
-}
-
-function runVfxCue(action: Extract<CueVisualAction, { readonly kind: "vfx" }>, cues: CueQueue, index: number, targets: CuePresenterTargets): boolean {
-  if (targets.vfx === undefined) return false;
-  const srcRoot = targets.stage?.root(cues.sourceAt(index));
-  const orig = targets.origin ?? targets.stage?.origin;
-  targets.vfx.play(action.ops, {
-    x: cues.pointXAt(index) - (orig?.x ?? 0),
-    y: cues.pointYAt(index) - (orig?.y ?? 0),
-    z: cues.pointZAt(index) - (orig?.z ?? 0),
-    normal: { x: cues.normalXAt(index), y: cues.normalYAt(index), z: cues.normalZAt(index) },
-    ...(srcRoot === undefined ? {} : { yaw: srcRoot.rotation.y }),
-    ...(action.tint === undefined ? {} : { tint: action.tint }),
-  });
-  return true;
-}
-
-function runSoundCue(action: Extract<CueVisualAction, { readonly kind: "sound" }>, cues: CueQueue, index: number, targets: CuePresenterTargets): boolean {
-  if (targets.sound === undefined) return false;
-  const orig = targets.origin ?? targets.stage?.origin;
-  targets.sound.play(action.id, {
-    ...(action.gain === undefined ? {} : { gain: action.gain }),
-    ...(action.positional === true
-      ? { x: cues.pointXAt(index) - (orig?.x ?? 0), y: cues.pointYAt(index) - (orig?.y ?? 0), z: cues.pointZAt(index) - (orig?.z ?? 0) }
-      : {}),
-  });
-  return true;
-}
-
-function runCueVisualAction(action: CueVisualAction, cues: CueQueue, index: number, targets: CuePresenterTargets): boolean {
-  if (action.kind === "call") { action.run(cues, index); return true; }
-  if (action.kind === "vfx") return runVfxCue(action, cues, index, targets);
-  if (action.kind === "sound") return runSoundCue(action, cues, index, targets);
-  const source = cues.sourceAt(index);
-  const target = cues.targetAt(index);
-  if (action.kind === "cameraWave" || action.kind === "cameraSpring") return runCameraCueAction(action, source, target, targets);
-  if (action.kind === "timeScale" && action.on === "global") {
-    targets.fxClock?.setGlobalScale(action.scale, action.durationSec);
-    return targets.fxClock !== undefined;
-  }
-  const entity = action.on === "source" ? source : target;
-  return entity !== 0 && runEntityCueAction(action, entity, targets);
-}
-
-export function makeCuePresenter(table: Readonly<Record<string, ReadonlyArray<CueVisualAction>>>, targets: CuePresenterTargets): CuePresenter {
-  const actionsByCue = new Map(Object.entries(table));
-  return {
-    present(cues: CueQueue): number {
-      const applied = { count: 0 };
-      for (let i = 0; i < cues.count; i += 1) {
-        const actions = actionsByCue.get(cues.cueIdAt(i));
-        if (actions === undefined) continue;
-        for (const action of actions) {
-          if (runCueVisualAction(action, cues, i, targets)) applied.count += 1;
-        }
-      }
-      return applied.count;
     },
   };
 }

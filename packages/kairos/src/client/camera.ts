@@ -1,8 +1,15 @@
 // kairos/client/camera — Composable genre-agnostic CameraStack with decoupled InputBasis, independent 7-DOF peak springs (x/y/z/pitch/yaw/roll/fov), exposed offset, and waves.
 
-import type { PerspectiveCamera } from "three/webgpu";
 import type { Vec3 } from "../protocol/volume.ts";
 import type { InputBasis } from "./input.ts";
+
+export interface SyncableThreeCamera {
+  readonly position: { set(x: number, y: number, z: number): unknown };
+  readonly up: { set(x: number, y: number, z: number): unknown };
+  lookAt(x: number, y: number, z: number): void;
+  fov?: number;
+  updateProjectionMatrix?(): void;
+}
 
 export type { InputBasis };
 
@@ -50,7 +57,6 @@ export interface WaveSpec {
 
 export interface CameraStack {
   addLayer(layer: CameraLayer): void;
-  removeLayer(id: string): void;
   addSpringOffset(spec: SpringSpec): void;
   addWave(spec: WaveSpec): void;
   readonly inputBasis: InputBasis;
@@ -166,13 +172,10 @@ export function makeCameraStack(initialPose: CameraPose): CameraStack {
 
   return {
     addLayer(layer: CameraLayer): void {
-      this.removeLayer(layer.id);
+      const idx = layers.findIndex((l) => l.id === layer.id);
+      if (idx >= 0) layers.splice(idx, 1);
       layers.push(layer);
       layers.sort((a, b) => (a.priority === b.priority ? (a.id < b.id ? -1 : 1) : a.priority - b.priority));
-    },
-    removeLayer(id: string): void {
-      const idx = layers.findIndex((l) => l.id === id);
-      if (idx >= 0) layers.splice(idx, 1);
     },
     addSpringOffset(spec: SpringSpec): void {
       validateSpringSpec(spec);
@@ -243,12 +246,12 @@ export function makeCameraStack(initialPose: CameraPose): CameraStack {
   };
 }
 
-export function syncThreeCamera(pose: CameraPose, camera: PerspectiveCamera): void {
+export function syncThreeCamera(pose: CameraPose, camera: SyncableThreeCamera): void {
   camera.position.set(pose.position.x, pose.position.y, pose.position.z);
   camera.up.set(pose.up.x, pose.up.y, pose.up.z);
   camera.lookAt(pose.target.x, pose.target.y, pose.target.z);
-  if (camera.fov !== pose.fovDeg) {
+  if (typeof camera.fov === "number" && camera.fov !== pose.fovDeg) {
     camera.fov = pose.fovDeg;
-    camera.updateProjectionMatrix();
+    camera.updateProjectionMatrix?.();
   }
 }

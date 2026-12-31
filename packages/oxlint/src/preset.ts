@@ -108,6 +108,18 @@ export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}
         },
       },
       {
+        files: ["**/src/data/**/*.ts", "**/src/content/**/*.ts"],
+        rules: {
+          "kairos/data-is-declarative": "error",
+        },
+      },
+      {
+        files: ["**/src/client/**/*.ts", "**/src/client-2d/**/*.ts"],
+        rules: {
+          "typescript/no-unsafe-class-instance-assignment": "off",
+        },
+      },
+      {
         files: ["**/*.test.ts"],
         rules: {
           "max-lines": "off",

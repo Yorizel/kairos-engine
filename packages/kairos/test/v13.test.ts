@@ -18,7 +18,8 @@ import {
 import { defineAnimGraph, defineClip, defineRig } from "kairos/client/anim";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { buildStudioEnvTexture, makeLightRig } from "kairos/client/light";
-import { createDrsController, createDrsDriver, createKairosRenderer, type KairosRendererOptions } from "kairos/client/renderer";
+import { createDrsController, createKairosRenderer, type KairosRendererOptions } from "kairos/client/renderer";
+import { createDrsDriver } from "../src/client/_frame.ts";
 import { makeCuePresenter, makeInstancePool, makeStage } from "kairos/client/scene";
 import { makeSoundBank, mixSoundTrackPcm } from "kairos/client/sound";
 import { makeVfx } from "kairos/client/vfx";
@@ -31,7 +32,6 @@ import { computeBenchStats } from "../src/cli/bench.ts";
 import { cueBinding } from "kairos/protocol/cue";
 import { Transform, Visual } from "kairos/sim/columns";
 import { Plugin } from "kairos/sim/plugin";
-import { makeGrid2d } from "kairos/sim/spatial";
 import { makeWorld } from "kairos/sim/world";
 
 const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/gu;
@@ -582,26 +582,15 @@ describe("v0.13.0: PixiJS v8 2D Backend, Zero-Leak Isolation, T480 VSync DRS Fix
     expect(framed.target.x).toBeCloseTo(300, 2);
     expect(framed.zoom).toBeCloseTo(1, 2);
 
-    // 5. Grid2d occupancy (put, take, canFit, placeRect, clearRect, neighbors4, deterministic hashState)
-    const g2d = makeGrid2d(8, 8);
-    expect(g2d.placeRect(1, 1, 2, 2, 42)).toBe(true);
-    expect(g2d.canFit(2, 2, 2, 2)).toBe(false);
-    expect(g2d.put(3, 1, 99)).toBe(true);
-    const nb = new Uint32Array(4);
-    expect(g2d.neighbors4(2, 1, nb)).toBeGreaterThanOrEqual(2);
-    g2d.clearRect(1, 1, 2, 2);
-    expect(g2d.get(1, 1)).toBe(0);
-    expect(g2d.take(3, 1)).toBe(99);
-
-    // 6. mixSoundTrackPcm mixes timed cues with rate scaling + createKairosRenderer gives clear Dawn error without device!
+    // 5. mixSoundTrackPcm mixes timed cues into stereo PCM with rate scaling + createKairosRenderer gives clear Dawn error without device!
     const track = mixSoundTrackPcm(
       { ding: { layers: [{ osc: { wave: "sine", freqFrom: 440 }, duration: 0.1 }] } },
       [{ id: "ding", atSec: 0, rate: 1 }, { id: "ding", atSec: 0.15, rate: 1.5, gain: 0.7 }],
       0.4,
-      22050,
+      { sampleRate: 22050 },
     );
-    expect(track.length).toBe(Math.ceil(0.4 * 22050));
-    expect(track.some((v) => Math.abs(v) > 0.1)).toBe(true);
+    expect(track.left.length).toBe(Math.ceil(0.4 * 22050));
+    expect(track.left.some((v) => Math.abs(v) > 0.1)).toBe(true);
 
     const fakeCanvas: unknown = { width: 64, height: 64, style: {}, getContext: () => null };
     if (isHtmlCanvas(fakeCanvas)) {

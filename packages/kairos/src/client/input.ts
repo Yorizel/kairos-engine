@@ -2,7 +2,7 @@
 // pointerLock + relative lookX/lookY + wheel, canvas-scoped pointerdown/wheel isolation, IME/editable guard.
 
 import { Predicate } from "effect";
-import { seqNo, type ControllerId, type SeqNo, type SimTick } from "../protocol/ids.ts";
+import { seqNo, type ControllerId, type EntityId, type SeqNo, type SimTick } from "../protocol/ids.ts";
 import type { Intent, IntentEnvelope } from "../protocol/intent.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 
@@ -41,14 +41,49 @@ export interface Axis2DBinding {
 
 export type AxisBinding = Axis1DBinding | Axis2DBinding;
 
+export interface GamepadButtonBinding {
+  readonly button: number;
+  readonly actions: ReadonlyArray<string>;
+  readonly bufferTicks?: number;
+}
+
+export interface GamepadStickBinding {
+  readonly axisId: string;
+  readonly xAxis?: number;
+  readonly yAxis?: number;
+  readonly invertY?: boolean;
+  readonly deadzone?: number;
+  readonly space?: AxisSpace;
+}
+
+export interface GamepadBinding {
+  readonly index: number;
+  readonly stick?: GamepadStickBinding;
+  readonly buttons?: ReadonlyArray<GamepadButtonBinding>;
+}
+
+export interface GamepadLike {
+  readonly axes: ReadonlyArray<number>;
+  readonly buttons: ReadonlyArray<{ readonly pressed: boolean }>;
+}
+
+export interface TriggerOptions {
+  readonly bufferTicks?: number;
+  readonly value?: number;
+  readonly target?: EntityId;
+}
+
 export interface InputBindings {
   readonly discrete?: ReadonlyArray<DiscreteBinding>;
   readonly axes?: ReadonlyArray<AxisBinding>;
+  readonly gamepad?: GamepadBinding;
 }
 
 export interface InputRouterOptions extends InputBindings {
   readonly controller: ControllerId;
   readonly pointerLock?: boolean;
+  /** Suppresses browser scroll/contextmenu on game keys (`Arrow*`, `Space`, `Slash` by default, or custom key codes; `false` disables). */
+  readonly preventDefault?: boolean | ReadonlyArray<string>;
 }
 
 export interface InputWindowTarget {
@@ -79,8 +114,9 @@ export interface InputRouter {
   setKey(code: string, pressed: boolean, tick: SimTick): void;
   isHeld(code: string): boolean;
   push(intent: Intent, tick: SimTick, bufferTicks?: number): void;
-  trigger(actions: string | ReadonlyArray<string>, tick: SimTick, bufferTicks?: number): void;
+  trigger(actions: string | ReadonlyArray<string>, tick: SimTick, opts?: number | TriggerOptions): void;
   setBindings(bindings: InputBindings): void;
+  pollGamepad(tick: SimTick, pad?: GamepadLike | null): void;
   setPointerNdc(ndcX: number, ndcY: number): void;
   setWorldPoint(point: Vec3 | undefined): void;
   addLookDelta(dx: number, dy: number): void;
@@ -153,6 +189,14 @@ function isEditableTarget(target: unknown): boolean {
 
 const isTyping = (ev: Event): boolean => isEditableTarget(ev.target) || isEditableTarget(ev.composedPath()[0]);
 
+function isInteractiveControl(target: unknown): boolean {
+  if (!Predicate.isObject(target) || typeof target.tagName !== "string") return false;
+  const tag = target.tagName.toUpperCase();
+  return tag === "BUTTON" || tag === "A" || tag === "SUMMARY";
+}
+
+const isInteractive = (ev: Event): boolean => isInteractiveControl(ev.target) || isInteractiveControl(ev.composedPath()[0]);
+
 function updatePointerFromEvent(
   router: InputRouter,
   target: InputWindowTarget,
@@ -183,17 +227,20 @@ function resolveDocTarget(target: InputWindowTarget): InputWindowTarget["documen
   return undefined;
 }
 
+const DEFAULT_PREVENT_CODES: ReadonlyArray<string> = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Slash"];
+
 interface AttachContext {
   readonly router: InputRouter;
   readonly windowKeys: Set<string>;
   readonly pointerLock: boolean;
+  readonly preventCodes: ReadonlySet<string> | undefined;
   readonly target: InputWindowTarget;
   readonly getTick: () => SimTick;
   readonly surface: InputSurfaceTarget | undefined;
 }
 
 function attachInputListeners(ctx: AttachContext): () => void {
-  const { router, windowKeys, pointerLock, target, getTick, surface } = ctx;
+  const { router, windowKeys, pointerLock, preventCodes, target, getTick, surface } = ctx;
   if (pointerLock && surface === undefined) {
     throw new RangeError("InputRouter with pointerLock: true requires a surface element in attachWindow()");
   }
@@ -220,9 +267,18 @@ function attachInputListeners(ctx: AttachContext): () => void {
 
   const onKeyDown = (ev: Event): void => {
     if (!Predicate.isObject(ev) || typeof ev.code !== "string") return;
-    if (ev.repeat === true || ev.isComposing === true || isTyping(ev)) return;
+    if (isTyping(ev)) return;
+    // Call preventDefault BEFORE `ev.repeat` early return so held Arrow/Space keys never scroll,
+    // while leaving Space free on focused HUD <button>/<a> controls for keyboard activation!
+    const skipActivate = ev.code === "Space" && isInteractive(ev);
+    if (!skipActivate && preventCodes?.has(ev.code) === true && typeof ev.preventDefault === "function") ev.preventDefault();
+    if (ev.repeat === true || ev.isComposing === true) return;
     windowKeys.add(ev.code);
     router.setKey(ev.code, true, getTick());
+  };
+
+  const onContextMenu = (ev: Event): void => {
+    if (preventCodes !== undefined && typeof ev.preventDefault === "function") ev.preventDefault();
   };
 
   const onKeyUp = (ev: Event): void => {
@@ -274,6 +330,7 @@ function attachInputListeners(ctx: AttachContext): () => void {
   target.addEventListener("keyup", onKeyUp);
   downHost.addEventListener?.("pointerdown", onPointerDown);
   downHost.addEventListener?.("wheel", onWheel);
+  if (preventCodes !== undefined) downHost.addEventListener?.("contextmenu", onContextMenu);
   target.addEventListener("pointerup", onPointerUpOrLost);
   target.addEventListener("pointermove", onPointerMove);
   target.addEventListener("lostpointercapture", onPointerUpOrLost);
@@ -289,6 +346,7 @@ function attachInputListeners(ctx: AttachContext): () => void {
     target.removeEventListener("keyup", onKeyUp);
     downHost.removeEventListener?.("pointerdown", onPointerDown);
     downHost.removeEventListener?.("wheel", onWheel);
+    if (preventCodes !== undefined) downHost.removeEventListener?.("contextmenu", onContextMenu);
     target.removeEventListener("pointerup", onPointerUpOrLost);
     target.removeEventListener("pointermove", onPointerMove);
     target.removeEventListener("lostpointercapture", onPointerUpOrLost);
@@ -307,10 +365,33 @@ function buildDiscreteMap(bindings: ReadonlyArray<DiscreteBinding> | undefined):
   return next;
 }
 
+function isGamepadLike(v: unknown): v is GamepadLike {
+  return Predicate.isObject(v) && Array.isArray(v.axes) && Array.isArray(v.buttons);
+}
+
+function readBrowserGamepad(index: number): GamepadLike | undefined {
+  const nav: unknown = globalThis.navigator;
+  if (!Predicate.isObject(nav) || typeof nav.getGamepads !== "function") return undefined;
+  const pads: unknown = nav.getGamepads();
+  if (!Array.isArray(pads)) return undefined;
+  const pad: unknown = pads[index];
+  return isGamepadLike(pad) ? pad : undefined;
+}
+
+function resolvePreventCodes(opt: boolean | ReadonlyArray<string> | undefined): ReadonlySet<string> | undefined {
+  if (opt === false) return undefined;
+  if (Array.isArray(opt)) return new Set(opt);
+  return new Set(DEFAULT_PREVENT_CODES);
+}
+
 export function makeInputRouter(options: InputRouterOptions): InputRouter {
   const discreteByCode = buildDiscreteMap(options.discrete);
   const axesList: AxisBinding[] = [...(options.axes ?? [])];
+  const gamepadRef: { cfg: GamepadBinding | undefined } = { cfg: options.gamepad };
+  const gamepadHeld = new Set<number>();
+  const gamepadStick = { x: 0, y: 0, active: false };
   const pointerLock = options.pointerLock === true;
+  const preventCodes = resolvePreventCodes(options.preventDefault);
 
   const held = new Set<string>();
   const windowKeys = new Set<string>();
@@ -357,6 +438,54 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     });
   }
 
+  function sampleGamepadStick(pad: GamepadLike, cfg: GamepadStickBinding): void {
+    const dz = cfg.deadzone ?? 0.18;
+    const rx = pad.axes[cfg.xAxis ?? 0] ?? 0;
+    const rawY = pad.axes[cfg.yAxis ?? 1] ?? 0;
+    const ry = cfg.invertY === false ? rawY : -rawY;
+    const len = Math.hypot(rx, ry);
+    if (len > dz) {
+      const scaled = Math.min(1, (len - dz) / Math.max(1e-4, 1 - dz));
+      gamepadStick.x = (rx / len) * scaled;
+      gamepadStick.y = (ry / len) * scaled;
+      gamepadStick.active = true;
+      return;
+    }
+    gamepadStick.x = 0; gamepadStick.y = 0; gamepadStick.active = false;
+  }
+
+  const axisPair = (pos: KeyCodeList, neg: KeyCodeList): number => (anyHeld(held, pos) ? 1 : 0) - (anyHeld(held, neg) ? 1 : 0);
+
+  function sampleOneAxis(axis: AxisBinding, tick: SimTick, basis: InputBasis | undefined, pt: Vec3 | undefined): boolean {
+    if ("negative" in axis) {
+      const v = axisPair(axis.positive, axis.negative);
+      const projected = axis.space === "basis" ? projectAxisToBasis(v, 0, basis, false) : { x: v, y: 0, mag: Math.abs(v) };
+      enqueue({ kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
+      return false;
+    }
+    const kx = axisPair(axis.posX, axis.negX);
+    const ky = axisPair(axis.posY, axis.negY);
+    const matchStick = gamepadRef.cfg?.stick?.axisId === axis.axisId;
+    const useStick = matchStick && gamepadStick.active && kx === 0 && ky === 0;
+    const projected = projectAxisToBasis(useStick ? gamepadStick.x : kx, useStick ? gamepadStick.y : ky, axis.space === "raw" ? undefined : basis, !useStick && axis.normalize !== false);
+    enqueue({ kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
+    return matchStick;
+  }
+
+  function releaseGamepadButtons(tick: SimTick | undefined): void {
+    const cfg = gamepadRef.cfg;
+    if (tick !== undefined && cfg !== undefined && gamepadHeld.size > 0) {
+      const pt = copyPoint();
+      for (const b of cfg.buttons ?? []) {
+        if (gamepadHeld.has(b.button)) {
+          enqueue({ kind: "discrete", actions: b.actions, pressed: false, ...(pt === undefined ? {} : { point: pt }) }, tick);
+        }
+      }
+    }
+    gamepadHeld.clear();
+    gamepadStick.x = 0; gamepadStick.y = 0; gamepadStick.active = false;
+  }
+
   function enqueueDiscrete(binding: DiscreteBinding, pressed: boolean, tick: SimTick): void {
     const pt = copyPoint();
     enqueue(
@@ -382,13 +511,21 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     },
     isHeld: (code) => held.has(code),
     push(intent, tick, bufferTicks): void { enqueue(intent, tick, bufferTicks); },
-    trigger(actions, tick, bufferTicks): void {
+    trigger(actions, tick, opts): void {
       const list = typeof actions === "string" ? [actions] : actions;
       const pt = copyPoint();
+      const parsed: TriggerOptions = typeof opts === "number" ? { bufferTicks: opts } : (opts ?? {});
       enqueue(
-        pt === undefined ? { kind: "discrete", actions: list, pressed: true } : { kind: "discrete", actions: list, pressed: true, point: pt },
+        {
+          kind: "discrete",
+          actions: list,
+          pressed: true,
+          ...(pt === undefined ? {} : { point: pt }),
+          ...(parsed.value === undefined ? {} : { value: parsed.value }),
+          ...(parsed.target === undefined ? {} : { target: parsed.target }),
+        },
         tick,
-        bufferTicks,
+        parsed.bufferTicks,
       );
     },
     setBindings(bindings): void {
@@ -398,6 +535,24 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
         for (const [k, v] of next) discreteByCode.set(k, v);
       }
       if (bindings.axes !== undefined) axesList.splice(0, axesList.length, ...bindings.axes);
+      if (bindings.gamepad !== undefined) gamepadRef.cfg = bindings.gamepad;
+    },
+    pollGamepad(tick, injectedPad): void {
+      const cfg = gamepadRef.cfg;
+      if (cfg === undefined) return;
+      const pad = injectedPad === undefined ? readBrowserGamepad(cfg.index) : (injectedPad ?? undefined);
+      if (pad === undefined) {
+        releaseGamepadButtons(tick);
+        return;
+      }
+      if (cfg.stick !== undefined) sampleGamepadStick(pad, cfg.stick);
+      for (const b of cfg.buttons ?? []) {
+        const down = pad.buttons[b.button]?.pressed === true;
+        if (down === gamepadHeld.has(b.button)) continue;
+        if (down) gamepadHeld.add(b.button); else gamepadHeld.delete(b.button);
+        const pt = copyPoint();
+        enqueue({ kind: "discrete", actions: b.actions, pressed: down, ...(pt === undefined ? {} : { point: pt }) }, tick, down ? b.bufferTicks : undefined);
+      }
     },
     setPointerNdc(ndcX: number, ndcY: number): void {
       if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) return;
@@ -444,22 +599,14 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     get pointerLocked(): boolean { return state.pointerLocked; },
     sampleAxes(tick: SimTick, basis?: InputBasis): void {
       const pt = copyPoint();
+      const stickCfg = gamepadRef.cfg?.stick;
+      const stickConsumed = { done: false };
       for (const axis of axesList) {
-        if ("negative" in axis) {
-          const v = (anyHeld(held, axis.positive) ? 1 : 0) - (anyHeld(held, axis.negative) ? 1 : 0);
-          // 1D axes default to "raw" (never rotated by camera basis unless space: "basis" is explicitly requested!)
-          const projected = axis.space === "basis" ? projectAxisToBasis(v, 0, basis, false) : { x: v, y: 0, mag: Math.abs(v) };
-          enqueue({ kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
-          continue;
-        }
-        const rx = (anyHeld(held, axis.posX) ? 1 : 0) - (anyHeld(held, axis.negX) ? 1 : 0);
-        const ry = (anyHeld(held, axis.posY) ? 1 : 0) - (anyHeld(held, axis.negY) ? 1 : 0);
-        const effectiveBasis = axis.space === "raw" ? undefined : basis;
-        const projected = projectAxisToBasis(rx, ry, effectiveBasis, axis.normalize !== false);
-        enqueue(
-          { kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) },
-          tick,
-        );
+        if (sampleOneAxis(axis, tick, basis, pt)) stickConsumed.done = true;
+      }
+      if (stickCfg !== undefined && !stickConsumed.done) {
+        const projected = projectAxisToBasis(gamepadStick.x, gamepadStick.y, stickCfg.space === "raw" ? undefined : basis, false);
+        enqueue({ kind: "analog", axisId: stickCfg.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
       }
     },
     drain(visit: (envelope: IntentEnvelope) => void): number {
@@ -478,9 +625,10 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       }
       held.clear();
       windowKeys.clear();
+      releaseGamepadButtons(tick);
     },
     attachWindow(target: InputWindowTarget, getTick: () => SimTick, surface?: InputSurfaceTarget): () => void {
-      return attachInputListeners({ router: this, windowKeys, pointerLock, target, getTick, surface });
+      return attachInputListeners({ router: this, windowKeys, pointerLock, preventCodes, target, getTick, surface });
     },
   };
 }

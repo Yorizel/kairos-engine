@@ -11,7 +11,8 @@ import { Visual } from "kairos/sim/columns";
 import { Plugin } from "kairos/sim/plugin";
 import { makeWorld } from "kairos/sim/world";
 import { auditScene } from "kairos/testing/scene";
-import { decodeImageToDataTexture, encodePng, stripRowPaddingRgb, unpackUnfilteredPng } from "../src/cli/_dawn.ts";
+import { encodePng, stripRowPaddingRgb, unpackUnfilteredPng } from "../src/cli/_dawn.ts";
+import { decodeImageToDataTexture } from "../src/cli/_glb.ts";
 import { runDoctor } from "../src/cli/doctor.ts";
 import { startFfmpegMuxer } from "../src/cli/shot.ts";
 

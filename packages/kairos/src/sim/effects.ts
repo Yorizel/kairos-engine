@@ -1,6 +1,6 @@
 // kairos/sim/effects — 5 closed data-driven EffectOp primitives (add | max | tag | spawn | cue) + LinearValue + when TagQuery.
 
-import type { EntityId, SocketId } from "../protocol/ids.ts";
+import type { EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixStrings, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import type { FieldHandle } from "./columns.ts";
@@ -56,7 +56,6 @@ export type EffectOp =
       readonly op: "cue";
       readonly cueId: string;
       readonly key?: string;
-      readonly socket?: SocketId;
       readonly when?: TagQuery;
     };
 
@@ -169,6 +168,6 @@ export function hashEffectOp(h: number, effect: EffectOp, sc: DataView): number 
       return off === undefined ? fnvMixU32(base, 0) : fnvMixF64(fnvMixF64(fnvMixF64(fnvMixU32(base, 1), off.x, sc), off.y, sc), off.z, sc);
     }
     case "cue":
-      return fnvMixString(fnvMixString(fnvMixString(acc, effect.cueId), effect.key ?? ""), effect.socket ?? "");
+      return fnvMixString(fnvMixString(acc, effect.cueId), effect.key ?? "");
   }
 }

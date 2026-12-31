@@ -1,95 +1,67 @@
-// kairos/cli/doctor — Fast (<2s) GPU-free single command auditing GLBs (`inspectGlb`) & scenes (`auditScene` + T480 budget).
+// kairos/cli/doctor — Three-free GPU-free dispatcher auditing 3D scenes/models/GLBs AND 2D PixiJS v8 scenes (`view2d()` / `createScene2d()`) against configurable budgets.
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { Box3, PerspectiveCamera, Scene, Vector3, type Object3D } from "three/webgpu";
-import { makeLightRig } from "../client/light.ts";
-import { auditScene, type SceneAuditIssue, type SceneAuditMetrics } from "../testing/scene.ts";
-import { formatGlbInspection, inspectGlb } from "./inspect.ts";
-import { installPeerDedupe, loadGlbHeadless } from "./_dawn.ts";
+import { installPeerDedupe } from "./_dedupe.ts";
+
+export interface DoctorBudget {
+  readonly maxDraws?: number;
+  readonly maxLights?: number;
+  readonly maxTextureSize?: number;
+}
+
+export interface DoctorIssue {
+  readonly code: string;
+  readonly object: string;
+  readonly message: string;
+}
 
 export interface DoctorReport {
   readonly ok: boolean;
   readonly summary: string;
-  readonly issues: ReadonlyArray<SceneAuditIssue>;
-  readonly metrics?: SceneAuditMetrics;
+  readonly issues: ReadonlyArray<DoctorIssue>;
+  readonly metrics?: { readonly drawCalls: number; readonly pointLights?: number; readonly maxTextureDim: number };
 }
 
-const T480_BUDGET = { maxDraws: 150, maxLights: 4, maxTextureSize: 1024 } as const;
+const DEFAULT_BUDGET: { readonly maxDraws: number; readonly maxLights: number; readonly maxTextureSize: number } = {
+  maxDraws: 150,
+  maxLights: 4,
+  maxTextureSize: 1024,
+};
 
-function isObject3DLike(v: unknown): v is Object3D {
-  return Predicate.isObject(v) && "isObject3D" in v && v.isObject3D === true;
-}
-
-function isSceneLike(v: unknown): v is Scene {
-  return isObject3DLike(v) && "isScene" in v && v.isScene === true;
-}
-
-function isCameraLike(v: unknown): v is PerspectiveCamera {
-  return isObject3DLike(v) && "isPerspectiveCamera" in v && v.isPerspectiveCamera === true;
-}
-
-async function doctorGlb(abs: string): Promise<DoctorReport> {
-  const info = inspectGlb(abs);
-  const glb = await loadGlbHeadless(abs);
-  const modelRep = doctorModel(glb.scene);
-  const issues: SceneAuditIssue[] = [...modelRep.issues];
-  if (info.triangles === 0 && info.clips.length === 0 && !issues.some((i) => i.code === "empty_geometry")) {
-    issues.push({ code: "empty_geometry", object: abs, message: "GLB contains 0 triangles" });
-  }
+async function doctorView2d(factory: () => unknown, budget: { readonly maxDraws: number; readonly maxTextureSize: number }): Promise<DoctorReport> {
+  const { Container } = await import("pixi.js");
+  const { auditScene2d } = await import("../testing/scene-2d.ts");
+  const built: unknown = await factory();
+  const root = built instanceof Container ? built : Predicate.isObject(built) && built.root instanceof Container ? built.root : undefined;
+  if (root === undefined) throw new RangeError("view2d() / createScene2d() must return a PixiJS Container or { root }");
+  const rep = auditScene2d(root, budget);
+  const summary = `[kairos doctor 2d] nodes=${String(rep.metrics.nodes)} draws=${String(rep.metrics.drawEstimate)}/${String(budget.maxDraws)} maxTex=${String(rep.metrics.maxTextureDim)}/${String(budget.maxTextureSize)}px issues=${String(rep.issues.length)}`;
   return {
-    ok: issues.length === 0,
-    summary: `${formatGlbInspection(info)}\n${modelRep.summary}`,
-    issues,
-    ...(modelRep.metrics === undefined ? {} : { metrics: modelRep.metrics }),
+    ok: rep.ok,
+    summary,
+    issues: rep.issues,
+    metrics: { drawCalls: rep.metrics.drawEstimate, maxTextureDim: rep.metrics.maxTextureDim },
   };
 }
 
-function formatSummary(metrics: SceneAuditMetrics, issueCount: number): string {
-  return `[kairos doctor] draws=${String(metrics.drawCalls)}/${String(T480_BUDGET.maxDraws)} pointLights=${String(metrics.pointLights)}/${String(T480_BUDGET.maxLights)} maxTex=${String(metrics.maxTextureDim)}px issues=${String(issueCount)}`;
-}
-
-function doctorModel(obj: Object3D): DoctorReport {
-  const scene = new Scene();
-  const rig = makeLightRig(scene);
-  scene.add(obj);
-  obj.updateMatrixWorld(true);
-  const box = new Box3().setFromObject(obj);
-  const center = box.getCenter(new Vector3());
-  const radius = Math.max(0.5, box.getSize(new Vector3()).length() * 0.5);
-  const camera = new PerspectiveCamera(45, 16 / 9, 0.05, 200);
-  camera.position.set(center.x + radius * 2, center.y + radius, center.z + radius * 2);
-  camera.lookAt(center);
-  const report = auditScene(scene, camera, { focus: { x: center.x, y: center.y, z: center.z }, ignoreOccluders: [obj], budget: T480_BUDGET });
-  rig.dispose();
-  return { ok: report.ok, summary: formatSummary(report.metrics, report.issues.length), issues: report.issues, metrics: report.metrics };
-}
-
-async function doctorSceneFn(createScene: () => unknown): Promise<DoctorReport> {
-  const built: unknown = await createScene();
-  if (!Predicate.isObject(built) || !isSceneLike(built.scene) || !isCameraLike(built.camera)) {
-    throw new RangeError("createScene() must return { scene, camera, focus? }");
-  }
-  const f = built.focus;
-  const focus = Predicate.isObject(f) && typeof f.x === "number" && typeof f.y === "number" && typeof f.z === "number" ? { x: f.x, y: f.y, z: f.z } : undefined;
-  const report = auditScene(built.scene, built.camera, { budget: T480_BUDGET, ...(focus === undefined ? {} : { focus }) });
-  return { ok: report.ok, summary: formatSummary(report.metrics, report.issues.length), issues: report.issues, metrics: report.metrics };
-}
-
-export async function runDoctor(filePath: string): Promise<DoctorReport> {
+export async function runDoctor(filePath: string, budgetOpt: DoctorBudget = {}): Promise<DoctorReport> {
   installPeerDedupe(filePath);
+  const budget = {
+    maxDraws: budgetOpt.maxDraws ?? DEFAULT_BUDGET.maxDraws,
+    maxLights: budgetOpt.maxLights ?? DEFAULT_BUDGET.maxLights,
+    maxTextureSize: budgetOpt.maxTextureSize ?? DEFAULT_BUDGET.maxTextureSize,
+  };
   const abs = resolve(filePath);
-  if (abs.toLowerCase().endsWith(".glb")) return doctorGlb(abs);
-  const mod: unknown = await import(pathToFileURL(abs).href);
-  if (!Predicate.isObject(mod)) throw new RangeError(`Doctor entry "${filePath}" must export createScene() or model()`);
-  if (typeof mod.createScene === "function") {
-    const createScene = mod.createScene;
-    return doctorSceneFn(() => createScene());
+  if (abs.toLowerCase().endsWith(".glb")) {
+    const { doctorGlb3d } = await import("./_doctor_3d.ts");
+    return doctorGlb3d(abs, budget);
   }
-  const modelFn = typeof mod.model === "function" ? mod.model : typeof mod.default === "function" ? mod.default : undefined;
-  if (modelFn === undefined) throw new RangeError(`Doctor entry "${filePath}" must export createScene() or model()`);
-  const obj: unknown = modelFn();
-  if (!isObject3DLike(obj)) throw new RangeError("model() must return a Three.js Object3D");
-  return doctorModel(obj);
+  const mod: unknown = await import(pathToFileURL(abs).href);
+  if (!Predicate.isObject(mod)) throw new RangeError(`Doctor entry "${filePath}" must export createScene(), model(), or view2d()`);
+  const fn2d = typeof mod.createScene2d === "function" ? mod.createScene2d : typeof mod.view2d === "function" ? mod.view2d : undefined;
+  if (fn2d !== undefined) return doctorView2d(() => fn2d(), budget);
+  const { doctorModule3d } = await import("./_doctor_3d.ts");
+  return doctorModule3d({ ...mod }, filePath, budget);
 }

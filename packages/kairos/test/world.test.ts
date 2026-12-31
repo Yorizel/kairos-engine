@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { cueBinding } from "kairos/protocol/cue";
-import { controllerId, lit, seqNo, simTick, socketId } from "kairos/protocol/ids";
+import { controllerId, lit, seqNo, simTick } from "kairos/protocol/ids";
 import { detCos, detSin } from "kairos/protocol/math";
 import { compileProfile, defineAction, definePatch } from "kairos/sim/actions";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
-import { makeIntentScheduler } from "kairos/sim/intents";
+import { makeIntentScheduler } from "../src/sim/intents.ts";
 import { Plugin } from "kairos/sim/plugin";
 import { definePrefab, makeCommandQueue, part } from "kairos/sim/prefab";
 import { System } from "kairos/sim/system";
@@ -262,7 +262,7 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
               ...a.effects,
               { op: "tag", target: "source", tag: "locked", ticks: 4, when: { all: ["ready"] } },
               { op: "spawn", prefabId: "spark", count: 2, offset: { x: 1, y: 0, z: 2 }, when: { none: ["muted"] } },
-              { op: "cue", cueId: "vfx.x", key: "k", socket: socketId("tip"), when: { any: ["ready"] } },
+              { op: "cue", cueId: "vfx.x", key: "k", when: { any: ["ready"] } },
               { op: "add", target: "target", field: StatsComp.fields.hpVal, value: 5, when: { all: ["ready"] } },
             ],
           }),
@@ -322,8 +322,8 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
                 checks["intents.possession.possess"] = "possess" in v.intents.possession;
                 checks["intents.possession.release"] = "release" in v.intents.possession;
 
-                checks["spatial.worldPosition"] = "worldPosition" in v.spatial;
                 checks["spatial.phaseOf"] = "phaseOf" in v.spatial;
+                checks["spatial.worldPosition"] = "worldPosition" in v.spatial;
                 checks["spatial.setPhase"] = "setPhase" in v.spatial;
                 checks["spatial.remove"] = "remove" in v.spatial;
                 checks["spatial.resetContacts"] = "resetContacts" in v.spatial;
@@ -359,15 +359,6 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
                 checks["cues.targetAt"] = "targetAt" in v.cues;
                 checks["cues.read"] = "read" in v.cues;
                 checks["cues.clear"] = "clear" in v.cues;
-
-                // Spatial position read without declared Transform reads still throws
-                const threwPos = { value: false };
-                try {
-                  v.spatial.worldPosition(v.entityAt(denseSlot(0)), new Float64Array(3));
-                } catch {
-                  threwPos.value = true;
-                }
-                checks["spatial.worldPosition.guarded"] = threwPos.value;
               },
             }),
           ],
@@ -390,9 +381,8 @@ describe("kairos/sim/world v0.5.0 contracts & regressions", () => {
     expect(checks["intents.possession"]).toBe(true);
     expect(checks["intents.possession.entityOf"]).toBe(true);
     expect(checks["intents.possession.controllerOf"]).toBe(true);
-    expect(checks["spatial.worldPosition"]).toBe(true);
+    expect(checks["spatial.worldPosition"]).toBe(false);
     expect(checks["spatial.phaseOf"]).toBe(true);
-    expect(checks["spatial.worldPosition.guarded"]).toBe(true);
     expect(checks["actions.profileOf"]).toBe(true);
     expect(checks["actions.compiledAction"]).toBe(true);
     expect(checks["actions.start"]).toBe(true);

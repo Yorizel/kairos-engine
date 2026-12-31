@@ -4,12 +4,8 @@
 export interface DrsOptions {
   readonly steps?: ReadonlyArray<number>;
   readonly windowFrames?: number;
-  readonly downThresholdMs?: number;
-  readonly upThresholdMs?: number;
   readonly minStepIntervalSec?: number;
-  readonly upStableSec?: number;
   readonly cpuGuardMinGain?: number;
-  readonly cpuLockSec?: number;
 }
 
 export interface DrsController {
@@ -124,12 +120,12 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
   const cfg: DrsCfg = {
     steps,
     windowFrames: Math.max(5, Math.floor(options.windowFrames ?? 45)),
-    downMs: options.downThresholdMs ?? 18.5,
-    upMs: options.upThresholdMs ?? 17.2,
+    downMs: 18.5,
+    upMs: 17.2,
     minInterval: options.minStepIntervalSec ?? 1.0,
-    baseUpWait: options.upStableSec ?? 10.0,
+    baseUpWait: 10.0,
     cpuGain: options.cpuGuardMinGain ?? 0.08,
-    cpuLock: options.cpuLockSec ?? 30.0,
+    cpuLock: 30.0,
   };
   const samples: number[] = [];
   const st: DrsState = {

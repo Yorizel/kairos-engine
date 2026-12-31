@@ -1,7 +1,46 @@
 // kairos/client-2d/stage — PixiJS v8 2D Stage (`isRenderGroup: true` world + parallax layers, sprite/sheet projection,
 // pooled overlay flash, pooled BitmapText floaters, Culler) and pure 2D Camera (deadzone, look-ahead, zoom, room bounds, directional shake).
 
-import { BitmapText, Container, Culler, Sprite, type Rectangle, type Texture } from "pixi.js";
+import { BitmapText, BufferImageSource, Container, Culler, Sprite, Texture, type Rectangle } from "pixi.js";
+
+/** Creates a PixiJS v8 Texture from raw straight-alpha RGBA8 bytes (CPU-premultiplied by default so WebGPU Dawn & WebGL match 1:1!). */
+export function makeRgbaTexture2d(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  opts?: { readonly scaleMode?: "nearest" | "linear"; readonly premultiply?: boolean },
+): Texture {
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    throw new RangeError(`Invalid 2D texture dimensions: ${String(width)}x${String(height)}`);
+  }
+  const expected = width * height * 4;
+  if (rgba.byteLength !== expected) {
+    throw new RangeError(`RGBA buffer byteLength (${String(rgba.byteLength)}) must equal width*height*4 (${String(expected)})`);
+  }
+  const premul = opts?.premultiply !== false;
+  const resource = premul ? (() => {
+    const out = new Uint8Array(expected);
+    for (let i = 0; i < expected; i += 4) {
+      const a = rgba[i + 3] ?? 0;
+      const f = a / 255;
+      out[i] = Math.round((rgba[i] ?? 0) * f);
+      out[i + 1] = Math.round((rgba[i + 1] ?? 0) * f);
+      out[i + 2] = Math.round((rgba[i + 2] ?? 0) * f);
+      out[i + 3] = a;
+    }
+    return out;
+  })() : rgba;
+  const source = new BufferImageSource({
+    resource,
+    width,
+    height,
+    format: "rgba8unorm",
+    alphaMode: premul ? "premultiplied-alpha" : "no-premultiply-alpha",
+    scaleMode: opts?.scaleMode ?? "linear",
+    autoGenerateMipmaps: false,
+  });
+  return new Texture({ source });
+}
 import { entityId, type EntityId } from "../protocol/ids.ts";
 import { Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";

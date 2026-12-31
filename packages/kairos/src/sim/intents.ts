@@ -4,6 +4,7 @@ import {
   controllerId,
   entityId,
   isControllerId,
+  isEntityId,
   type ControllerId,
   type EntityId,
   type SimTick,
@@ -102,7 +103,9 @@ function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number
     case "discrete": {
       const base = fnvMixU32(fnvMixU32(head, 1), intent.pressed ? 1 : 0);
       const withIds = intent.actions.reduce((acc, id) => fnvMixString(acc, id), fnvMixU32(base, intent.actions.length));
-      return hashOptPoint(withIds, intent.point, scratch);
+      const withVal = intent.value === undefined ? fnvMixU32(withIds, 0) : fnvMixF64(fnvMixU32(withIds, 1), intent.value, scratch);
+      const withTgt = intent.target === undefined ? fnvMixU32(withVal, 0) : fnvMixU32(fnvMixU32(withVal, 1), intent.target);
+      return hashOptPoint(withTgt, intent.point, scratch);
     }
     case "analog":
       return hashOptPoint(
@@ -111,6 +114,26 @@ function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number
         scratch,
       );
   }
+}
+
+export function validatePoint(pt: { readonly x: number; readonly y: number; readonly z: number } | undefined): void {
+  if (pt !== undefined && (!Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !Number.isFinite(pt.z))) {
+    throw new RangeError("Intent 3D point coordinates must be finite");
+  }
+}
+
+function validateIntentEnvelope(envelope: IntentEnvelope): void {
+  if (envelope.bufferTicks !== undefined && (!Number.isInteger(envelope.bufferTicks) || envelope.bufferTicks < 0)) {
+    throw new RangeError(`Invalid IntentEnvelope bufferTicks: ${String(envelope.bufferTicks)}`);
+  }
+  validatePoint(envelope.intent.point);
+  if (envelope.intent.kind === "discrete") {
+    if (envelope.intent.value !== undefined && !Number.isFinite(envelope.intent.value)) throw new RangeError("Discrete intent value must be finite");
+    if (envelope.intent.target !== undefined && !isEntityId(envelope.intent.target)) throw new RangeError(`Invalid discrete intent target EntityId: ${String(envelope.intent.target)}`);
+    return;
+  }
+  const { x, y, magnitude } = envelope.intent;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(magnitude)) throw new RangeError("Analog intent x, y, and magnitude must be finite");
 }
 
 export function makeIntentScheduler(
@@ -143,19 +166,7 @@ export function makeIntentScheduler(
     possession,
     push(envelope: IntentEnvelope): void {
       if (items.length >= capacity) throw new RangeError(`IntentScheduler capacity exceeded: ${String(capacity)}`);
-      if (envelope.bufferTicks !== undefined && (!Number.isInteger(envelope.bufferTicks) || envelope.bufferTicks < 0)) {
-        throw new RangeError(`Invalid IntentEnvelope bufferTicks: ${String(envelope.bufferTicks)}`);
-      }
-      const pt = envelope.intent.point;
-      if (pt !== undefined && (!Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !Number.isFinite(pt.z))) {
-        throw new RangeError("Intent 3D point coordinates must be finite");
-      }
-      if (envelope.intent.kind === "analog") {
-        const { x, y, magnitude } = envelope.intent;
-        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(magnitude)) {
-          throw new RangeError("Analog intent x, y, and magnitude must be finite");
-        }
-      }
+      validateIntentEnvelope(envelope);
       items.push(envelope);
     },
     buffer(envelope, expiresAtTick): void {
@@ -164,6 +175,7 @@ export function makeIntentScheduler(
     },
     clearBuffer: clearCtrlBuffer,
     drainBuffered(tick, tryStart): void {
+      if (buffered.length === 0) return;
       const batch = buffered.splice(0).toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope));
       for (const entry of batch) {
         if (entry.expiresAtTick < tick || tryStart(entry.envelope)) continue;

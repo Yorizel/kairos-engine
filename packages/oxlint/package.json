@@ -1,15 +1,29 @@
 {
   "name": "@kairos/oxlint",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.14.0",
+  "private": false,
   "license": "MIT",
   "type": "module",
+  "files": [
+    "dist",
+    "src"
+  ],
   "exports": {
-    "./plugin": "./src/plugin.ts",
-    "./preset": "./src/preset.ts"
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./preset": {
+      "types": "./dist/preset.d.ts",
+      "default": "./dist/preset.js"
+    }
+  },
+  "scripts": {
+    "build": "effect-tsgo tsrs -p tsconfig.build.json",
+    "prepare": "bun run build"
   },
   "devDependencies": {
-    "@types/bun": "catalog:",
-    "oxlint": "catalog:"
+    "@types/bun": "1.5.0",
+    "oxlint": "1.100.0"
   }
 }

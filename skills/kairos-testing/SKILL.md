@@ -11,9 +11,10 @@ description: Write 100% headless tests, bots, schedule-invariance proofs, proper
 - `kairos/testing/scenario`: `runScenario` — pure synchronous deterministic runner returning `stateHash`, `entityCount`, and `ctx`
 - `kairos/testing/shuffle`: `applyScheduleShuffle`, `proveScheduleInvariance` — proves same-phase system order never affects `stateHash`
 - `kairos/testing/invariant`: `assertFiniteColumns`, `checkWorldProperty` — `effect` `Arbitrary.checkEffect` property runner (checks finiteness, predicate, AND replay determinism)
-- `kairos/testing/bot`: `makeBot` — ergonomic headless playtest bot (`press`, `release`, `tap`, `hold`, `axis`, `step`, `until`, `get`, `set`, `cues`)
-- `kairos/testing/scene`: `auditScene` — GPU-free Three.js scene health check (matrices, geometry, lighting, emissive ceiling, camera focus & occlusion)
-- `kairos/testing/motion`: `measureFootSlip`, `measureCameraJerk`, `measurePoseJump` — headless animation & camera smoothness metrics
+- `kairos/testing/bot`: `makeBot`, `stepBots` — ergonomic headless single/multi-bot playtest driver (`press`, `release`, `tap`, `hold`, `axis`, `step`, `until`, `get`, `set`, `cues`)
+- `kairos/testing/scene`: `auditScene` — GPU-free Three.js scene health check (matrices, geometry, lighting, emissive ceiling, camera focus & occlusion, layer filtering)
+- `kairos/testing/scene-2d`: `auditScene2d` — GPU-free PixiJS v8 2D scene health check (transforms, draw estimate, texture budget)
+- `kairos/testing/motion`: `measureCameraJerk`, `measurePoseJump` — headless animation & camera smoothness metrics
 - `effect/ui/html/testing` + `effect/ui/testing`: `HtmlScene`, `HtmlPlay`, `HtmlLocator`, `TestHost.layer()` — headless `effect/ui` HUD & menu verification (`typeof document === "undefined"`)
 
 ## Scenario, Schedule Invariance & Property Testing

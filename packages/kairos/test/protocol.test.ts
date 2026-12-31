@@ -5,19 +5,18 @@ import {
   entityId,
   isControllerId,
   isEntityId,
-  isSocketId,
   lit,
   nextTick,
   seqNo,
   simTick,
-  socketId,
   stateHash,
 } from "kairos/protocol/ids";
 import { compareIntentEnvelope, type IntentEnvelope } from "kairos/protocol/intent";
 import { detAtan2, detCos, detHypot2, detSin } from "kairos/protocol/math";
 import { PHASE_ALL, phaseMask, phaseMaskIntersects } from "kairos/protocol/phase";
 import { hashSnapshotColumns, readonlyNumericView } from "kairos/protocol/snapshot";
-import { isValidVolumeShape, shapeContainsPoint, type VolumeShape } from "kairos/protocol/volume";
+import { isValidVolumeShape, type VolumeShape } from "kairos/protocol/volume";
+import { shapeContainsPoint } from "./_volume_oracle.ts";
 
 describe("kairos/protocol/ids", () => {
   test("creates and strictly validates branded IDs (EntityId & ControllerId >= 1, never 0)", () => {
@@ -26,7 +25,6 @@ describe("kairos/protocol/ids", () => {
     const t1 = nextTick(t0);
     const c = controllerId(7);
     const s = seqNo(0);
-    const sock = socketId("hand_r");
     const h = stateHash(0xffff_ffff);
 
     expect(e).toBe(entityId(42));
@@ -34,7 +32,6 @@ describe("kairos/protocol/ids", () => {
     expect(t1).toBe(simTick(1));
     expect(c).toBe(controllerId(7));
     expect(s).toBe(seqNo(0));
-    expect(sock).toBe(socketId("hand_r"));
     expect(h).toBe(stateHash(0xffff_ffff));
 
     expect(isEntityId(0)).toBe(false);
@@ -46,15 +43,10 @@ describe("kairos/protocol/ids", () => {
     expect(isEntityId(1.5)).toBe(false);
     expect(() => simTick(Number.NaN)).toThrow(RangeError);
     expect(() => seqNo(0x1_0000_0000)).toThrow(RangeError);
-    expect(isSocketId("   ")).toBe(false);
-    expect(isSocketId(" hand_r ")).toBe(false);
-    expect(isSocketId("hand_r")).toBe(true);
 
     expect(() => entityId(-1)).toThrow(RangeError);
     expect(() => simTick(-5)).toThrow(RangeError);
     expect(() => nextTick(t1, -1)).toThrow(RangeError);
-    expect(() => socketId("")).toThrow(RangeError);
-    expect(() => socketId(" padded")).toThrow(RangeError);
     expect(() => controllerId(1.2)).toThrow(RangeError);
     expect(() => seqNo(-1)).toThrow(RangeError);
     expect(() => stateHash(-1)).toThrow(RangeError);
@@ -144,12 +136,10 @@ describe("kairos/protocol/intent and cue", () => {
   });
 
   test("constructs CueBindings and declarative CueEmission payloads directly", () => {
-    const noSocket = cueBinding("on_window", "swing_active", "vfx.arc");
-    expect(noSocket).toEqual({ trigger: "on_window", key: "swing_active", cueId: "vfx.arc" });
-    expect("socket" in noSocket).toBe(false);
+    const binding = cueBinding("on_window", "swing_active", "vfx.arc");
+    expect(binding).toEqual({ trigger: "on_window", key: "swing_active", cueId: "vfx.arc" });
 
-    const withSocket = cueBinding("on_event", "contact", "sfx.impact", socketId("tip"));
-    expect(withSocket.socket).toBe(socketId("tip"));
+    const onEvent = cueBinding("on_event", "contact", "sfx.impact");
     expect(() => cueBinding("on_event", "  ", "sfx.impact")).toThrow(RangeError);
     expect(() => cueBinding("on_event", "contact", "")).toThrow(RangeError);
 
@@ -162,9 +152,8 @@ describe("kairos/protocol/intent and cue", () => {
       tick: simTick(9),
     };
     const emission: CueEmission = {
-      cueId: withSocket.cueId,
-      trigger: withSocket.trigger,
-      ...(withSocket.socket === undefined ? {} : { socket: withSocket.socket }),
+      cueId: onEvent.cueId,
+      trigger: onEvent.trigger,
       payload: contact,
     };
     expect(emission.payload.target).toBe(entityId(2));

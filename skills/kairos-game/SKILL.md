@@ -9,7 +9,7 @@ Kairos is a data-oriented SoA ECS + `effect@4.2.1` engine with **zero barrel `in
 
 ## Subpath Map (use exact imports)
 - `kairos/protocol/*`: `ids`, `math`, `phase`, `volume`, `intent`, `cue`, `snapshot` (0 runtime deps)
-- `kairos/sim/*`: `columns`, `clock`, `spatial`, `tags`, `stats`, `effects`, `prefab`, `actions`, `intents`, `events`, `fsm`, `system`, `plugin`, `world`
+- `kairos/sim/*`: `columns`, `clock`, `spatial`, `tags`, `stats`, `effects`, `prefab`, `actions`, `events`, `fsm`, `system`, `plugin`, `world`
 - `kairos/cli/app`: `defineApp` for `kairos.config.ts` (`kairos dev`, `kairos build --target web`)
 
 ## Invariants & Mechanical Gates

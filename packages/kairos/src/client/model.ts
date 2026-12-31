@@ -32,6 +32,7 @@ import {
 } from "three/webgpu";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { makeClientRng } from "./_rng.ts";
 
 export type Vec2Tuple = readonly [x: number, y: number];
 export type Vec3Tuple = readonly [x: number, y: number, z: number];
@@ -95,13 +96,9 @@ const assertVec3Finite = (v: Vec3Tuple, label: string): void => {
 
 function makeGrainTexture(amount: number, seed: number): DataTexture {
   const data = new Uint8Array(TEX_SIZE * TEX_SIZE * 4);
-  const st = { s: (seed || 1) >>> 0 };
-  const next = (): number => {
-    st.s = (Math.imul(st.s, 1664525) + 1013904223) >>> 0;
-    return st.s / 0xffff_ffff;
-  };
+  const rng = makeClientRng(seed);
   const grid = new Float32Array(TEX_SIZE * TEX_SIZE);
-  for (let i = 0; i < grid.length; i += 1) grid[i] = next();
+  for (let i = 0; i < grid.length; i += 1) grid[i] = rng.next();
   const clamped = Math.max(0, Math.min(1, amount));
   for (let y = 0; y < TEX_SIZE; y += 1) {
     for (let x = 0; x < TEX_SIZE; x += 1) {

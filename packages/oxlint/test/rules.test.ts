@@ -3,9 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+import { createKairosOxlintConfig } from "../src/preset.ts";
+
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const OXLINT_BIN = join(REPO_ROOT, "node_modules/.bin/oxlint");
-const OXLINT_CONFIG = join(REPO_ROOT, ".oxlintrc.json");
+const PLUGIN_ABS = join(REPO_ROOT, "packages/oxlint/src/plugin.ts");
 
 interface CaseSpec {
   readonly name: string;
@@ -60,7 +62,20 @@ function runBatch(cases: ReadonlyArray<CaseSpec>): void {
       files.push(abs);
       fileMap.set(abs, c);
     }
-    const proc = Bun.spawnSync([OXLINT_BIN, "-c", OXLINT_CONFIG, "--no-ignore", "-f", "json", ...files], {
+    const baseCfg = createKairosOxlintConfig({ pluginSpecifier: PLUGIN_ABS });
+    const cfgPath = join(dir, ".oxlintrc.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ...baseCfg,
+        overrides: [
+          ...baseCfg.overrides,
+          { files: ["**/packages/kairos/src/**/*.ts"], rules: { "kairos/no-domain-jargon": "error" } },
+        ],
+      }),
+      "utf8",
+    );
+    const proc = Bun.spawnSync([OXLINT_BIN, "-c", cfgPath, "--no-ignore", "-f", "json", ...files], {
       cwd: REPO_ROOT,
       stdout: "pipe",
       stderr: "pipe",

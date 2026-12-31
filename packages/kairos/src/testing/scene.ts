@@ -6,11 +6,11 @@ import {
   Raycaster,
   Vector3,
   type BufferGeometry,
+  type Camera,
   type InstancedMesh,
   type Material,
   type Mesh,
   type Object3D,
-  type PerspectiveCamera,
   type Scene,
 } from "three/webgpu";
 import type { Vec3 } from "../protocol/volume.ts";
@@ -43,7 +43,6 @@ export interface SceneAuditIssue {
 export interface SceneAuditOptions {
   readonly focus?: Vec3;
   readonly maxEmissive?: number;
-  readonly minCameraDist?: number;
   readonly ignoreOccluders?: ReadonlyArray<Object3D>;
   readonly budget?: SceneBudgetOptions;
 }
@@ -186,17 +185,21 @@ function isDescendantOfAny(obj: Object3D, roots: ReadonlyArray<Object3D>): boole
 
 interface FocusAuditCtx {
   readonly scene: Scene;
-  readonly camera: PerspectiveCamera;
+  readonly camera: Camera;
   readonly camWorldPos: Vector3;
   readonly focus: Vec3;
   readonly ignoreOccluders: ReadonlyArray<Object3D>;
 }
 
+const isNdcInBounds = (ndc: Vector3): boolean =>
+  Number.isFinite(ndc.x) && Number.isFinite(ndc.y) && Number.isFinite(ndc.z) &&
+  Math.abs(ndc.x) <= 1 && Math.abs(ndc.y) <= 1 && ndc.z >= -1 && ndc.z <= 1;
+
 function checkFocusVisibility(ctx: FocusAuditCtx, issues: SceneAuditIssue[]): void {
   const { scene, camera, camWorldPos, focus, ignoreOccluders } = ctx;
   const focusVec = new Vector3(focus.x, focus.y, focus.z);
   const ndc = focusVec.clone().project(camera);
-  if (!Number.isFinite(ndc.x) || !Number.isFinite(ndc.y) || !Number.isFinite(ndc.z) || Math.abs(ndc.x) > 1 || Math.abs(ndc.y) > 1 || ndc.z < -1 || ndc.z > 1) {
+  if (!isNdcInBounds(ndc)) {
     issues.push({ code: "focus_offscreen", object: "Camera", message: `Focus point projected offscreen at NDC (${ndc.x.toFixed(2)}, ${ndc.y.toFixed(2)}, ${ndc.z.toFixed(2)})` });
     return;
   }
@@ -209,7 +212,7 @@ function checkFocusVisibility(ctx: FocusAuditCtx, issues: SceneAuditIssue[]): vo
   const intersections = raycaster.intersectObjects(scene.children, true);
   for (const ray of intersections) {
     const obj = ray.object;
-    if (!isVisibleInTree(obj) || isDescendantOfAny(obj, ignoreOccluders) || !isMeshLike(obj)) continue;
+    if (!isVisibleInTree(obj) || !obj.layers.test(camera.layers) || isDescendantOfAny(obj, ignoreOccluders) || !isMeshLike(obj)) continue;
     const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
     if (!mats.some((m) => m.visible && !m.transparent)) continue;
     issues.push({ code: "focus_occluded", object: labelOf(obj), message: `Opaque mesh blocks camera->focus ray at distance ${ray.distance.toFixed(2)}m (focus at ${totalDist.toFixed(2)}m)` });
@@ -231,26 +234,26 @@ function maxTextureDimension(mat: Material): number {
   return best.dim;
 }
 
-export function auditScene(scene: Scene, camera: PerspectiveCamera, opts: SceneAuditOptions = {}): SceneAuditReport {
+export function auditScene(scene: Scene, camera: Camera, opts: SceneAuditOptions = {}): SceneAuditReport {
   const issues: SceneAuditIssue[] = [];
   const maxEmissive = opts.maxEmissive ?? 8.0;
-  const minCameraDist = opts.minCameraDist ?? 0.35;
+  const minCameraDist = 0.35;
 
   scene.updateMatrixWorld(true);
   camera.updateMatrixWorld(true);
-  camera.updateProjectionMatrix();
+  if ("updateProjectionMatrix" in camera && typeof camera.updateProjectionMatrix === "function") camera.updateProjectionMatrix();
   const camWorldPos = camera.getWorldPosition(new Vector3());
 
   const lightState = { active: scene.environment !== null, pointLights: 0 };
   scene.traverse((obj) => {
-    if (!isLightLike(obj) || !isVisibleInTree(obj)) return;
+    if (!isLightLike(obj) || !isVisibleInTree(obj) || !obj.layers.test(camera.layers)) return;
     if (obj.intensity > 0) lightState.active = true;
     if ("isPointLight" in obj && obj.isPointLight === true && obj.intensity > 0) lightState.pointLights += 1;
   });
 
   const stats = { draws: 0, maxTex: 0 };
   scene.traverse((obj) => {
-    if (!isVisibleInTree(obj)) return;
+    if (!isVisibleInTree(obj) || !obj.layers.test(camera.layers)) return;
     const label = labelOf(obj);
     if (hasNonFiniteElements(obj.matrixWorld.elements)) {
       issues.push({ code: "non_finite_matrix", object: label, message: "Object has NaN or Infinity in matrixWorld" });

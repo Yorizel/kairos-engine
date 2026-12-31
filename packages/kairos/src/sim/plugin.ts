@@ -1,6 +1,5 @@
 // kairos/sim/plugin — Declarative PluginDef (tags, stats, actions, prefabs, cues, tables, inputs, events, fsms, components, systems).
 
-import type { SocketId } from "../protocol/ids.ts";
 import type { ActionDef } from "./actions.ts";
 import type { AnyComponentDef, FieldHandle, TableKey } from "./columns.ts";
 import type { AnyEventDef } from "./events.ts";
@@ -39,7 +38,6 @@ export interface PluginCueRule {
   readonly on: "on_window" | "on_tag_enter" | "on_contact";
   readonly key: string;
   readonly cueId: string;
-  readonly socket?: SocketId;
 }
 
 export interface HoldInputRule {

@@ -1,7 +1,7 @@
 // Internal SoA CueQueue with emitContactAt and zero-alloc SoA accessors (strictly <= 5 params per function).
 
 import type { CueBinding, CueEmission, CueTrigger } from "../protocol/cue.ts";
-import { entityId, simTick, type EntityId, type SocketId } from "../protocol/ids.ts";
+import { entityId, simTick, type EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import { growF64, growU32 } from "./_storage.ts";
 import type { ContactView } from "./spatial.ts";
@@ -45,7 +45,6 @@ interface CueStorage {
   count: number;
   readonly cueIds: string[];
   readonly triggers: CueTrigger[];
-  readonly sockets: Array<SocketId | undefined>;
   readonly keys: string[];
   sources: Uint32Array<ArrayBuffer>;
   targets: Uint32Array<ArrayBuffer>;
@@ -77,7 +76,6 @@ function growCueStorage(s: CueStorage): void {
   for (let i = prev; i < next; i += 1) {
     s.cueIds.push("");
     s.triggers.push("on_event");
-    s.sockets.push(undefined);
     s.keys.push("");
   }
   s.sources = growU32(s.sources, next);
@@ -102,7 +100,6 @@ function allocCueSlot(s: CueStorage): number {
 function writeCueMeta(s: CueStorage, idx: number, binding: CueBinding, key: string, tick: number): void {
   s.cueIds[idx] = binding.cueId;
   s.triggers[idx] = binding.trigger;
-  s.sockets[idx] = binding.socket;
   s.keys[idx] = key;
   s.ticks[idx] = tick;
 }
@@ -129,9 +126,7 @@ function materializeCue(s: CueStorage, index: number): CueEmission {
     key: s.keys[i] ?? "",
     tick: simTick(s.ticks[i] ?? 0),
   };
-  const socket = s.sockets[i];
-  const base = { cueId: s.cueIds[i] ?? "", trigger: s.triggers[i] ?? "on_event", payload };
-  return socket === undefined ? base : { ...base, socket };
+  return { cueId: s.cueIds[i] ?? "", trigger: s.triggers[i] ?? "on_event", payload };
 }
 
 function makeEmptyCueStorage(cap: number): CueStorage {
@@ -140,7 +135,6 @@ function makeEmptyCueStorage(cap: number): CueStorage {
     count: 0,
     cueIds: new Array<string>(cap).fill(""),
     triggers: new Array<CueTrigger>(cap).fill("on_event"),
-    sockets: new Array<SocketId | undefined>(cap).fill(undefined),
     keys: new Array<string>(cap).fill(""),
     sources: new Uint32Array(cap),
     targets: new Uint32Array(cap),

@@ -2,6 +2,7 @@
 // compact-in-place stepping, 2D motion ribbons (Mesh/MeshGeometry), and pre-warm buffer sizing.
 
 import { Mesh, MeshGeometry, Particle, ParticleContainer, Texture, type BLEND_MODES, type Container, type Renderer } from "pixi.js";
+import { makeClientRng } from "../client/_rng.ts";
 
 export type Vfx2dCurve = readonly [from: number, to: number];
 
@@ -181,11 +182,8 @@ export function makeVfx2d(options: Vfx2dOptions): Vfx2d {
   const cap = Math.max(1, Math.floor(options.capacityPerBatch ?? 512));
   const batches = new Map<string, Batch2d>();
   const ribbons = new Set<Vfx2dRibbon>();
-  const rng = { s: (options.seed ?? 1) >>> 0 };
-  const rnd = (): number => {
-    rng.s = (Math.imul(rng.s, 1664525) + 1013904223) >>> 0;
-    return rng.s / 0xffff_ffff;
-  };
+  const rng = makeClientRng(options.seed ?? 1);
+  const rnd = (): number => rng.next();
 
   function batchFor(texKey: string, blend: "add" | "normal"): Batch2d {
     const texture = options.textures[texKey];

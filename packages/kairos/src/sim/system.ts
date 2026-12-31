@@ -91,7 +91,6 @@ export interface SystemIntentsView {
 }
 
 export interface SystemSpatialView {
-  worldPosition(entity: EntityId, out: Float64Array): void;
   phaseOf(entity: EntityId): PhaseMask;
 }
 

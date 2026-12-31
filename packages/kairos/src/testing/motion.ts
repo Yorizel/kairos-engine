@@ -1,4 +1,4 @@
-// kairos/testing/motion — Pure headless motion quality metrics (foot slip, camera jerk + aim whip, pose jumps) with strict finite validation.
+// kairos/testing/motion — Pure headless motion quality metrics (camera jerk + aim whip, pose jumps) with strict finite validation.
 
 import type { Vec3 } from "../protocol/volume.ts";
 
@@ -16,20 +16,6 @@ export interface MotionPoseSample {
   readonly yaw: number;
 }
 
-export interface FootSlipSample {
-  readonly x: number;
-  readonly z: number;
-  readonly grounded: boolean;
-  readonly animSpeed: number;
-  readonly dtSec: number;
-}
-
-export interface FootSlipReport {
-  readonly maxSlipSpeed: number;
-  readonly avgSlipSpeed: number;
-  readonly slipDistance: number;
-}
-
 function assertFiniteNum(v: number, label: string): void {
   if (!Number.isFinite(v)) throw new RangeError(`Non-finite motion metric value "${label}": ${String(v)}`);
 }
@@ -38,29 +24,6 @@ function assertFiniteVec3(v: Vec3, label: string): void {
   assertFiniteNum(v.x, `${label}.x`);
   assertFiniteNum(v.y, `${label}.y`);
   assertFiniteNum(v.z, `${label}.z`);
-}
-
-export function measureFootSlip(samples: ReadonlyArray<FootSlipSample>): FootSlipReport {
-  for (const s of samples) {
-    assertFiniteNum(s.x, "x");
-    assertFiniteNum(s.z, "z");
-    assertFiniteNum(s.animSpeed, "animSpeed");
-    assertFiniteNum(s.dtSec, "dtSec");
-  }
-  if (samples.length < 2) return { maxSlipSpeed: 0, avgSlipSpeed: 0, slipDistance: 0 };
-  const acc = { max: 0, sum: 0, dist: 0, count: 0 };
-  for (let i = 1; i < samples.length; i += 1) {
-    const prev = samples[i - 1];
-    const cur = samples[i];
-    if (prev === undefined || cur === undefined || !cur.grounded || cur.dtSec <= 0) continue;
-    const moveSpeed = Math.hypot(cur.x - prev.x, cur.z - prev.z) / cur.dtSec;
-    const slipSpeed = Math.abs(moveSpeed - Math.abs(cur.animSpeed));
-    if (slipSpeed > acc.max) acc.max = slipSpeed;
-    acc.sum += slipSpeed;
-    acc.dist += slipSpeed * cur.dtSec;
-    acc.count += 1;
-  }
-  return { maxSlipSpeed: acc.max, avgSlipSpeed: acc.count > 0 ? acc.sum / acc.count : 0, slipDistance: acc.dist };
 }
 
 export interface CameraJerkReport {

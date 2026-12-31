@@ -350,7 +350,7 @@ export function compileCueIndex(rules: ReadonlyArray<PluginCueRule>): CompiledCu
   const onContact = makeMutableCueBucket();
   for (const rule of rules) {
     const target = rule.on === "on_window" ? onWindow : rule.on === "on_tag_enter" ? onTagEnter : onContact;
-    const binding = cueBinding(rule.on, rule.key, rule.cueId, rule.socket);
+    const binding = cueBinding(rule.on, rule.key, rule.cueId);
     if (rule.key === "*") {
       target.wildcard.push(binding);
     } else {

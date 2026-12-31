@@ -32,10 +32,10 @@ import { Plugin } from "kairos/sim/plugin";
 import { System } from "kairos/sim/system";
 import { makeWorld } from "kairos/sim/world";
 import { makeBot } from "kairos/testing/bot";
-import { measureCameraJerk, measureFootSlip, measurePoseJump } from "kairos/testing/motion";
+import { measureCameraJerk, measurePoseJump } from "kairos/testing/motion";
 import { auditScene } from "kairos/testing/scene";
 import { formatGlbInspection, inspectGlbBytes } from "../src/cli/inspect.ts";
-import { encodePng } from "../src/cli/shot.ts";
+import { encodePng } from "../src/cli/_dawn.ts";
 import { createKairosOxlintConfig } from "../../oxlint/src/preset.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
@@ -287,12 +287,6 @@ describe("v0.11.0 Headless Agent Eye (inspect, auditScene, encodePng), strict ma
     expect(() => bot.until(() => false, { maxTicks: 3, label: "impossible" })).toThrow(/Bot\.until\("impossible"\) timed out after 3 ticks/u);
 
     // Motion quality metrics
-    const slip = measureFootSlip([
-      { x: 0, z: 0, grounded: true, animSpeed: 5, dtSec: 0.1 },
-      { x: 0.5, z: 0, grounded: true, animSpeed: 5, dtSec: 0.1 },
-      { x: 1.5, z: 0, grounded: true, animSpeed: 5, dtSec: 0.1 }, // moved at 10 m/s while animSpeed=5 -> slip=5 m/s!
-    ]);
-    expect(slip.maxSlipSpeed).toBeCloseTo(5, 5);
     const jerk = measureCameraJerk(
       [
         { position: { x: 0, y: 0, z: 0 }, target: { x: 0, y: 0, z: -1 }, up: { x: 0, y: 1, z: 0 }, fovDeg: 50 },
@@ -318,7 +312,6 @@ describe("v0.11.0 Headless Agent Eye (inspect, auditScene, encodePng), strict ma
     expect(until(() => bot.cues.some((c) => c.cueId === "dash.go"), { maxTicks: 5 })).toBe(0);
     // Motion rejects NaN and detects 180-degree target whip!
     expect(() => measurePoseJump([{ x: Number.NaN, y: 0, z: 0, yaw: 0 }], 0.1)).toThrow(RangeError);
-    expect(() => measureFootSlip([{ x: Number.NaN, z: 0, grounded: true, animSpeed: 1, dtSec: 0.1 }])).toThrow(RangeError);
     const whip = measureCameraJerk(
       [
         { position: { x: 0, y: 0, z: 0 }, target: { x: 0, y: 0, z: -1 }, fovDeg: 50 },

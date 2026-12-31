@@ -8,7 +8,6 @@ import {
   createDrsDriver,
   createFixedLoop,
   type DrsController,
-  type DrsDriver,
   type DrsOptions,
   type FixedLoop,
   type FixedLoopOptions,
@@ -18,10 +17,8 @@ import {
 
 export {
   createDrsController,
-  createDrsDriver,
   createFixedLoop,
   type DrsController,
-  type DrsDriver,
   type DrsOptions,
   type FixedLoop,
   type FixedLoopOptions,
@@ -80,8 +77,8 @@ function installHeadlessAdapter(canvas: HTMLCanvasElement): void {
   });
 }
 
-function resolve2dDrs(drsOpt: boolean | DrsOptions | undefined, pixelArt: boolean): DrsController | undefined {
-  const enabled = drsOpt === undefined ? !pixelArt : drsOpt !== false;
+function resolve2dDrs(drsOpt: boolean | DrsOptions | undefined, pixelArt: boolean, externalGpu: boolean): DrsController | undefined {
+  const enabled = drsOpt === undefined ? (!pixelArt && !externalGpu) : drsOpt !== false;
   return enabled ? createDrsController(Predicate.isObject(drsOpt) ? drsOpt : {}) : undefined;
 }
 
@@ -124,7 +121,7 @@ export async function createKairos2dRenderer(options: Kairos2dRendererOptions): 
   mountCanvas2d(options.container, canvas);
 
   const sizeRef = { w, h };
-  const drsDriver = createDrsDriver(resolve2dDrs(options.drs, pixelArt), options.now, (scale) => {
+  const drsDriver = createDrsDriver(resolve2dDrs(options.drs, pixelArt, options.gpu !== undefined), options.now, (scale) => {
     renderer.resize(sizeRef.w, sizeRef.h, baseDpr * scale);
   });
 

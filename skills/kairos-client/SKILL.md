@@ -10,8 +10,9 @@ All client modules live under `kairos/client/*` and import `three/webgpu` (`peer
 ## Subpath Map
 - `kairos/client/renderer`: `createKairosRenderer`, `createFixedLoop`
 - `kairos/client/light`: `makeLightRig`
-- `kairos/client/sound`: `makeSoundBank`, `renderSoundPcm`, `encodeWav`
-- `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `makeVolumeOverlay`, `instanceStatic`, `makeInstancePool`
+- `kairos/client/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `mixSoundTrackPcm`, `renderSoundPcm`, `encodeWav`
+- `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `defineEventCue`, `makeVolumeOverlay`, `instanceStatic`, `makeInstancePool`
+- `kairos/client/cues`: `makeCuePresenter`, `defineEventCue` — Three-free cue & event presenter
 - `kairos/client/model`: `buildModel`, `buildPartGeometries`, `buildSurfaceMaterial`
 - `kairos/client/anim`: `defineRig`, `defineClip`, `defineAnimGraph`
 - `kairos/client/vfx`: `makeVfx`

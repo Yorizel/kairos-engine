@@ -64,6 +64,7 @@ export interface World {
   attach(entity: EntityId, component: AnyComponentDef): void;
   detach(entity: EntityId, component: AnyComponentDef): void;
   has(entity: EntityId, component: AnyComponentDef): boolean;
+  isRegistered(component: AnyComponentDef): boolean;
   query(spec: EntityQuerySpec): EntityQueryView;
   read<K extends string>(field: FieldHandle<K>): ReadonlyNumericColumn;
   write<K extends string>(field: FieldHandle<K>): WriteNumericColumn;
@@ -354,7 +355,7 @@ function applySpawnEffect(w: WorldInternals, source: EntityId, effect: Extract<E
 function applyCueEffect(w: WorldInternals, source: EntityId, target: EntityId, effect: Extract<EffectOp, { readonly op: "cue" }>): void {
   readEntityPointOrZero(w, target);
   w.cues.emit({
-    binding: cueBinding("on_event", effect.key ?? effect.cueId, effect.cueId, effect.socket),
+    binding: cueBinding("on_event", effect.key ?? effect.cueId, effect.cueId),
     source,
     target,
     point: w.cuePoint,
@@ -650,8 +651,11 @@ function despawnFromWorld(w: WorldInternals, entity: EntityId): void {
 }
 
 function runPhasedSystems(w: WorldInternals): void {
-  for (const [i, sys] of w.systems.entries()) {
-    const newPhase = i === 0 || sys.phase !== w.systems[i - 1]?.phase;
+  const systems = w.systems;
+  for (let i = 0; i < systems.length; i += 1) {
+    const sys = systems[i];
+    if (sys === undefined) continue;
+    const newPhase = i === 0 || sys.phase !== systems[i - 1]?.phase;
     if (i > 0 && newPhase) flushCommands(w);
     if (newPhase) w.events.clearPhase(sys.phase);
     const runtime = w.runtimes.get(sys.id);
@@ -686,6 +690,7 @@ function assembleWorld(w: WorldInternals): World {
     attach(entity, comp): void { attachEcsComponent(w.store, entity, comp); },
     detach(entity, comp): void { detachEcsComponent(w.store, entity, comp); },
     has: (entity, comp) => hasEcsComponent(w.store, entity, comp),
+    isRegistered: (comp) => w.store.compDefByName.get(comp.name) === comp,
     query: (spec) => runEcsQuery(w.store, spec),
     read: (field) => requireColumnEntry(w.store, field).readView,
     write: (field) => requireColumnEntry(w.store, field).writeView,
