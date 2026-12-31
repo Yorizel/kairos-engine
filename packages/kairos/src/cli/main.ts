@@ -72,25 +72,34 @@ const previewFile = Argument.String("file").pipe(Argument.withDescription("Path 
 const previewOut = Flag.String("out").pipe(Flag.withDescription("Output PNG path"), Flag.withDefault("preview.png"));
 const previewClip = Flag.String("clip").pipe(Flag.withDescription("Clip name to render animation strip"), Flag.optional);
 const previewCue = Flag.String("cue").pipe(Flag.withDescription("Cue ID to render VFX strip"), Flag.optional);
+const previewSound = Flag.String("sound").pipe(Flag.withDescription("Sound ID (or '*' / audio file) to render Waveform + Spectrogram PNG & metrics"), Flag.optional);
 const previewFrames = Flag.Int("frames").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 12 }))), Flag.withDefault(6));
 
 const preview = Command.make(
   "preview",
-  { file: previewFile, out: previewOut, clip: previewClip, cue: previewCue, frames: previewFrames },
+  { file: previewFile, out: previewOut, clip: previewClip, cue: previewCue, sound: previewSound, frames: previewFrames },
   Effect.fnUntraced(function*(args) {
     const clip = Option.getOrUndefined(args.clip);
     const cue = Option.getOrUndefined(args.cue);
+    const sound = Option.getOrUndefined(args.sound);
     const msg = yield* Effect.tryPromise({
       try: async () => {
         installPeerDedupe(args.file);
         const { runPreview } = await import("./preview.ts");
-        return runPreview({ file: args.file, out: args.out, frames: args.frames, ...(clip === undefined ? {} : { clip }), ...(cue === undefined ? {} : { cue }) });
+        return runPreview({
+          file: args.file,
+          out: args.out,
+          frames: args.frames,
+          ...(clip === undefined ? {} : { clip }),
+          ...(cue === undefined ? {} : { cue }),
+          ...(sound === undefined ? {} : { sound }),
+        });
       },
       catch: userError("kairos preview failed: "),
     });
     yield* Console.log(msg);
   }),
-).pipe(Command.withDescription("Render Dawn contact sheet for a 3D model/clip/VFX or 2D view2d() (0 Chrome)"));
+).pipe(Command.withDescription("Render Dawn contact sheet (3D/2D) or audio Waveform+Spectrogram PNG (0 Chrome)"));
 
 const shotEntry = Flag.String("entry").pipe(Flag.withDescription("Shot script default-exporting async ({ canvas, adapter, device, width, height, saveFrame }) => void"));
 const shotOut = Flag.String("out").pipe(Flag.withDescription("Output directory for PNGs or .mp4 file path for film mode"), Flag.withDefault("shots"));
@@ -116,13 +125,14 @@ const doctorFile = Argument.String("file").pipe(Argument.withDescription("Path t
 const docMaxDraws = Flag.Int("max-draws").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10_000 }))), Flag.withDefault(150));
 const docMaxLights = Flag.Int("max-lights").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 128 }))), Flag.withDefault(4));
 const docMaxTex = Flag.Int("max-tex").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 64, maximum: 16_384 }))), Flag.withDefault(1024));
+const docAudio = Flag.Boolean("audio").pipe(Flag.withDescription("Audit SoundDef exports or audio file (RMS/Peak/Crest/DC/bands/issues)"), Flag.withDefault(false));
 
-const doctor = Command.make("doctor", { file: doctorFile, maxDraws: docMaxDraws, maxLights: docMaxLights, maxTex: docMaxTex }, Effect.fnUntraced(function*(args) {
+const doctor = Command.make("doctor", { file: doctorFile, maxDraws: docMaxDraws, maxLights: docMaxLights, maxTex: docMaxTex, audio: docAudio }, Effect.fnUntraced(function*(args) {
   const report = yield* Effect.tryPromise({
     try: async () => {
       installPeerDedupe(args.file);
       const { runDoctor } = await import("./doctor.ts");
-      return runDoctor(args.file, { maxDraws: args.maxDraws, maxLights: args.maxLights, maxTextureSize: args.maxTex });
+      return runDoctor(args.file, { maxDraws: args.maxDraws, maxLights: args.maxLights, maxTextureSize: args.maxTex, audio: args.audio });
     },
     catch: userError("kairos doctor failed: "),
   });

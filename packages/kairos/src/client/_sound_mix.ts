@@ -247,17 +247,55 @@ function accumulateOneBus(outL: Float32Array, outR: Float32Array, b: BusBuffers,
   }
 }
 
-// C1-continuous soft-knee limiter (zero step discontinuity at knee 0.85, strictly bounded within (-1, 1))!
-function softLimitSample(v: number): number {
-  const a = Math.abs(v);
-  if (a <= 0.85) return v;
-  return Math.sign(v) * (0.85 + 0.15 * Math.tanh((a - 0.85) / 0.15));
+const LIMITER_CEILING = Math.pow(10, -1 / 20); // -1.0 dBFS (~0.89125): leaves headroom for AAC encoding!
+
+// Sample-rate-invariant 5 Hz DC blocker (< 0.05 dB loss at 48 Hz across 8..96 kHz, zero sub-punch loss!).
+function applyDcBlockerInPlace(buf: Float32Array, sr: number): void {
+  const r = Math.exp((-2 * Math.PI * 5) / sr);
+  const st = { x1: 0, y1: 0 };
+  for (let i = 0; i < buf.length; i += 1) {
+    const x = buf[i] ?? 0;
+    const y = x - st.x1 + r * st.y1;
+    st.x1 = x;
+    st.y1 = y;
+    buf[i] = y;
+  }
 }
 
-function limitStereoMaster(outL: Float32Array, outR: Float32Array, masterGain: number): StereoPcm {
-  for (let i = 0; i < outL.length; i += 1) {
-    outL[i] = softLimitSample((outL[i] ?? 0) * masterGain);
-    outR[i] = softLimitSample((outR[i] ?? 0) * masterGain);
+function smoothLimiterGain(gain: Float32Array, sr: number): void {
+  const n = gain.length;
+  const laSamples = Math.max(1, Math.round(0.003 * sr));
+  const attStep = 1 / laSamples;
+  for (let i = n - 2; i >= 0; i -= 1) {
+    const prev = (gain[i + 1] ?? 1) + attStep;
+    if (prev < (gain[i] ?? 1)) gain[i] = prev;
+  }
+  const relCoeff = Math.exp(-1 / Math.max(1, 0.060 * sr));
+  for (let i = 1; i < n; i += 1) {
+    const rel = 1 - (1 - (gain[i - 1] ?? 1)) * relCoeff;
+    if (rel < (gain[i] ?? 1)) gain[i] = rel;
+  }
+}
+
+// Studio O(N) zero-latency-shift stereo-linked Lookahead Sample-Peak Limiter (-1.0 dBFS ceiling, 3 ms lookahead attack, 60 ms release, zero hard clipping!).
+function limitStereoMaster(outL: Float32Array, outR: Float32Array, masterGain: number, sr: number): StereoPcm {
+  applyDcBlockerInPlace(outL, sr);
+  applyDcBlockerInPlace(outR, sr);
+  const n = outL.length;
+  const gain = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const l = (outL[i] ?? 0) * masterGain;
+    const r = (outR[i] ?? 0) * masterGain;
+    outL[i] = l;
+    outR[i] = r;
+    const pk = Math.max(Math.abs(l), Math.abs(r));
+    gain[i] = pk > LIMITER_CEILING ? LIMITER_CEILING / pk : 1;
+  }
+  smoothLimiterGain(gain, sr);
+  for (let i = 0; i < n; i += 1) {
+    const g = gain[i] ?? 1;
+    outL[i] = (outL[i] ?? 0) * g;
+    outR[i] = (outR[i] ?? 0) * g;
   }
   return { left: outL, right: outR };
 }
@@ -291,7 +329,7 @@ function finalizeMixBuses(
     if (b !== undefined) accumulateOneBus(outL, outR, b, options.buses?.[bId], sr);
   }
   mixWetReverbInto({ left: outL, right: outR }, { left: revInL, right: revInR }, options.reverbTimeSec ?? 0.65, sr);
-  return limitStereoMaster(outL, outR, options.buses?.master?.gain ?? options.masterGain ?? DEFAULT_MASTER_GAIN);
+  return limitStereoMaster(outL, outR, options.buses?.master?.gain ?? options.masterGain ?? DEFAULT_MASTER_GAIN, sr);
 }
 
 function createBusBuffers(totalSamples: number): Map<Exclude<SoundBusId, "master">, BusBuffers> {
@@ -323,7 +361,7 @@ function mixAllLoops(ctx: MixContext, loops: ReadonlyArray<SoundTrackLoop> | und
   }
 }
 
-/** Mixes timed SoundBank cues & continuous loops into stereo PCM with per-bus HPF, sidechain ducking, FDN reverb send & C1 soft-knee limiter. */
+/** Mixes timed SoundBank cues & continuous loops into stereo PCM with per-bus HPF, sidechain ducking, FDN reverb send, 5 Hz DC blocker & lookahead sample-peak limiter. */
 export function mixSoundTrackPcm(
   defs: Readonly<Record<string, SoundDef>>,
   events: ReadonlyArray<SoundTrackEvent>,

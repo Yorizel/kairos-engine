@@ -14,6 +14,8 @@ export interface OscSourceSpec {
   readonly wave: OscWave;
   readonly freqFrom: number;
   readonly freqTo?: number;
+  /** Optional pitch-envelope duration in seconds (drops freqFrom -> freqTo quickly then sustains at freqTo for cinema sub-punch!). */
+  readonly pitchDecaySec?: number;
   readonly fmRatio?: number;
   readonly fmDepth?: number;
 }
@@ -27,6 +29,12 @@ export interface ModalModeSpec {
 export interface ModalSourceSpec {
   readonly modes: ReadonlyArray<ModalModeSpec>;
   readonly exciteNoise?: number;
+  /** Lowpass cutoff in Hz for the impact exciter (default 2400 Hz — replaces harsh raw white-noise buzz!). */
+  readonly exciteCutoffHz?: number;
+  /** Initial mechanical tension pitch-drop ratio (e.g. 0.15 starts modes at 1.15x freq and relaxes to 1.0x). */
+  readonly pitchDrop?: number;
+  /** Duration in seconds of the initial mechanical pitch drop (default 0.025 s). */
+  readonly pitchDropSec?: number;
 }
 
 export interface KarplusSourceSpec {
@@ -112,6 +120,32 @@ export type SoundDef = LayeredSoundDef | UrlSoundDef | RandomSoundDef | SwitchSo
 export interface StereoPcm {
   readonly left: Float32Array;
   readonly right: Float32Array;
+}
+
+export type AudioIssueCode = "clipping" | "crushed_dynamics" | "dc_offset" | "harsh_highs" | "non_finite" | "silent";
+
+export interface AudioBandEnergy {
+  /** 20–80 Hz spectral energy share (0..1). */
+  readonly sub: number;
+  /** 80–300 Hz spectral energy share (0..1). */
+  readonly low: number;
+  /** 300–2500 Hz spectral energy share (0..1). */
+  readonly mid: number;
+  /** 2500 Hz–Nyquist spectral energy share (0..1). */
+  readonly high: number;
+}
+
+export interface AudioInspection {
+  readonly sampleRate: number;
+  readonly durationSec: number;
+  readonly rmsDb: number;
+  readonly peakDb: number;
+  readonly crestDb: number;
+  readonly dcOffset: number;
+  readonly zcrHz: number;
+  readonly bands: AudioBandEnergy;
+  readonly issues: ReadonlyArray<AudioIssueCode>;
+  readonly summary: string;
 }
 
 export interface BusConfig {

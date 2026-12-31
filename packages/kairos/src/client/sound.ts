@@ -6,9 +6,13 @@
 import type { Vec3 } from "../protocol/volume.ts";
 import { makeClientRng } from "./_rng.ts";
 import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb } from "./_sound_dsp.ts";
+import { inspectAudioPcm } from "./_sound_inspect.ts";
 import { computeSpatialGains, DEFAULT_MASTER_GAIN, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type MixSoundTrackOptions, type SoundRecorder, type SoundTrackMetaOptions } from "./_sound_mix.ts";
 import { makeSoundStage } from "./_sound_stage.ts";
 import type {
+  AudioBandEnergy,
+  AudioInspection,
+  AudioIssueCode,
   BusConfig,
   DuckSpec,
   KarplusSourceSpec,
@@ -49,6 +53,7 @@ import type {
 export {
   computeSpatialGains,
   encodeWav,
+  inspectAudioPcm,
   makeSoundRecorder,
   makeSoundStage,
   mixSoundTrackPcm,
@@ -56,6 +61,9 @@ export {
   renderFdnImpulseResponse,
   renderSoundPcm,
   runFdnReverb,
+  type AudioBandEnergy,
+  type AudioInspection,
+  type AudioIssueCode,
   type BusConfig,
   type DuckSpec,
   type KarplusSourceSpec,

@@ -14,7 +14,19 @@ import type {
 } from "./_sound_types.ts";
 
 const TWO_PI = Math.PI * 2;
-const FDN_PRIMES_MS = [19, 23, 29, 37, 43, 53, 61, 71];
+const FDN_PRIMES_MS = [31, 37, 47, 59, 71, 83, 97, 113];
+const ER_TAPS_L: ReadonlyArray<readonly [ms: number, gain: number]> = [[7, 0.28], [13, -0.20], [21, 0.14]];
+const ER_TAPS_R: ReadonlyArray<readonly [ms: number, gain: number]> = [[9, -0.26], [17, 0.19], [27, -0.13]];
+const EXP_K = 5.0;
+const EXP_END = Math.exp(-EXP_K);
+const EXP_NORM = 1 / (1 - EXP_END);
+
+/** Normalized exponential decay curve on [0, 1] hitting exact 1 at u=0 and exact 0 at u=1 (logarithmic ear response, zero end click). */
+function expDecay01(u: number): number {
+  if (u <= 0) return 1;
+  if (u >= 1) return 0;
+  return (Math.exp(-EXP_K * u) - EXP_END) * EXP_NORM;
+}
 
 function polyBlep(t: number, dt: number): number {
   if (dt <= 0) return 0;
@@ -55,9 +67,9 @@ function adsrEnv(t: number, dur: number, e: EnvParams): number {
   const relStart = Math.max(0, dur - e.r);
   const env =
     t < e.a ? (e.a > 0 ? t / e.a : 1)
-    : t < e.a + e.d ? (e.d > 0 ? 1 - ((t - e.a) / e.d) * (1 - e.s) : e.s)
+    : t < e.a + e.d ? (e.d > 0 ? e.s + (1 - e.s) * expDecay01((t - e.a) / e.d) : e.s)
     : e.s;
-  if (e.r > 0 && t > relStart) return env * Math.max(0, 1 - (t - relStart) / e.r);
+  if (e.r > 0 && t > relStart) return env * expDecay01((t - relStart) / e.r);
   return env;
 }
 
@@ -76,11 +88,16 @@ function validateSources(layer: SoundLayer): void {
   if (layer.osc !== undefined) {
     assertOptPos(layer.osc.freqFrom, "osc.freqFrom");
     assertOptPos(layer.osc.freqTo, "osc.freqTo");
+    assertOptPos(layer.osc.pitchDecaySec, "osc.pitchDecaySec");
     assertOptNonNeg(layer.osc.fmRatio, "osc.fmRatio");
     assertOptNonNeg(layer.osc.fmDepth, "osc.fmDepth");
   }
   if (layer.modal !== undefined) {
     if (layer.modal.modes.length === 0) throw new RangeError("ModalSourceSpec requires at least one mode");
+    assertOptNonNeg(layer.modal.exciteNoise, "modal.exciteNoise");
+    assertOptPos(layer.modal.exciteCutoffHz, "modal.exciteCutoffHz");
+    assertOptNonNeg(layer.modal.pitchDrop, "modal.pitchDrop");
+    assertOptPos(layer.modal.pitchDropSec, "modal.pitchDropSec");
     for (const m of layer.modal.modes) {
       assertOptPos(m.freq, "modal.freq"); assertOptNonNeg(m.amp, "modal.amp"); assertOptPos(m.decaySec, "modal.decaySec");
     }
@@ -88,6 +105,7 @@ function validateSources(layer: SoundLayer): void {
   if (layer.karplus !== undefined) {
     assertOptPos(layer.karplus.freq, "karplus.freq");
     assertOptNonNeg(layer.karplus.damping, "karplus.damping");
+    assertOptNonNeg(layer.karplus.brightness, "karplus.brightness");
   }
 }
 
@@ -120,25 +138,49 @@ export function biquadCoeffs(type: SoundFilterKind, cutoff: number, q: number, s
   return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: (-2 * cos) / a0, a2: (1 - alpha) / a0 };
 }
 
+function fillFilteredExciter(
+  buf: Float32Array,
+  params: { readonly len: number; readonly cutoffHz: number; readonly sr: number; readonly normExcite: number },
+  nextRng: () => number,
+): void {
+  if (params.normExcite <= 0 || params.len <= 0) return;
+  const c = biquadCoeffs("lowpass", params.cutoffHz, Math.SQRT1_2, params.sr);
+  const fadeLen = Math.min(params.len >> 2, Math.max(4, Math.floor(params.sr * 0.001)));
+  const fadeStart = params.len - fadeLen;
+  const st = { x1: 0, x2: 0, y1: 0, y2: 0, peak: 0 };
+  for (let i = 0; i < params.len; i += 1) {
+    const x = (nextRng() * 2 - 1) * expDecay01(i / params.len);
+    const rawY = c.b0 * x + c.b1 * st.x1 + c.b2 * st.x2 - c.a1 * st.y1 - c.a2 * st.y2;
+    st.x2 = st.x1; st.x1 = x; st.y2 = st.y1; st.y1 = rawY;
+    // Fade tail over ~1 ms so low exciteCutoffHz never leaves a click step at 8 ms!
+    const y = i >= fadeStart && fadeLen > 0 ? rawY * ((params.len - 1 - i) / fadeLen) : rawY;
+    buf[i] = y;
+    const a = Math.abs(y);
+    if (a > st.peak) st.peak = a;
+  }
+  const scale = st.peak > 1e-6 ? params.normExcite / Math.max(1, st.peak) : 0;
+  for (let i = 0; i < params.len; i += 1) buf[i] = (buf[i] ?? 0) * scale;
+}
+
 function synthModalBlock(spec: ModalSourceSpec, len: number, sr: number, nextRng: () => number): Float32Array {
   const buf = new Float32Array(len);
-  const exciteLen = Math.min(len, Math.max(8, Math.floor(sr * 0.006)));
+  const exciteLen = Math.min(len, Math.max(8, Math.floor(sr * 0.008)));
   const exciteAmt = Math.max(0, spec.exciteNoise ?? 0.35);
   // Keep mode.amp as relative weights (scale-invariant) while bounding |excite| + sum(|mode|) <= 1.0!
   const modeSum = spec.modes.reduce((s, m) => s + m.amp, 0) || 1;
   const normDenom = 1 + exciteAmt;
-  const normExcite = exciteAmt / normDenom;
-  for (let i = 0; i < exciteLen; i += 1) {
-    buf[i] = (nextRng() * 2 - 1) * (1 - i / exciteLen) * normExcite;
-  }
+  fillFilteredExciter(buf, { len: exciteLen, cutoffHz: spec.exciteCutoffHz ?? 2400, sr, normExcite: exciteAmt / normDenom }, nextRng);
+  const drop = spec.pitchDrop ?? 0;
+  const dropDecay = drop > 0 ? Math.exp(-3 / Math.max(1, (spec.pitchDropSec ?? 0.025) * sr)) : 0;
   for (const mode of spec.modes) {
     const w = (TWO_PI * mode.freq) / sr;
     const dec = Math.exp(-1 / Math.max(1, mode.decaySec * sr));
     const gain = mode.amp / (modeSum * normDenom);
-    const st = { amp: gain, ph: nextRng() * 0.5 };
+    const st = { amp: gain, ph: nextRng() * 0.5, dropEnv: drop };
     for (let i = 0; i < len; i += 1) {
       buf[i] = (buf[i] ?? 0) + Math.sin(st.ph) * st.amp;
-      st.ph += w;
+      st.ph += drop > 0 ? w * (1 + st.dropEnv) : w;
+      if (drop > 0) st.dropEnv *= dropDecay;
       st.amp *= dec;
     }
   }
@@ -190,7 +232,8 @@ interface LayerState {
 function sampleOscAndNoise(layer: SoundLayer, u: number, sr: number, nextRng: () => number, st: LayerState): number {
   const osc = layer.osc;
   const rawOsc = osc === undefined ? 0 : (() => {
-    const f = osc.freqTo === undefined ? osc.freqFrom : osc.freqFrom * Math.pow(Math.max(1, osc.freqTo) / osc.freqFrom, u);
+    const pitchU = osc.pitchDecaySec === undefined ? u : Math.min(1, (u * layer.duration) / osc.pitchDecaySec);
+    const f = osc.freqTo === undefined ? osc.freqFrom : osc.freqFrom * Math.pow(Math.max(1, osc.freqTo) / osc.freqFrom, pitchU);
     const fmRatio = osc.fmRatio ?? 0;
     const fmDepth = osc.fmDepth ?? 0;
     st.modPhase += (TWO_PI * f * fmRatio) / sr;
@@ -262,12 +305,37 @@ function sumTapParity(tap: Float64Array, parity: 0 | 1): number {
   return s.v * 0.5;
 }
 
+interface AllPassState { readonly buf: Float32Array; readonly len: number; ptr: number }
+
+function makeAllPass(ms: number, sr: number): AllPassState {
+  const len = Math.max(4, Math.floor((ms / 1000) * sr));
+  return { buf: new Float32Array(len), len, ptr: 0 };
+}
+
+function stepAllPass(ap: AllPassState, x: number): number {
+  const delayed = ap.buf[ap.ptr] ?? 0;
+  const out = delayed - 0.5 * x;
+  ap.buf[ap.ptr] = x + 0.5 * out;
+  ap.ptr = (ap.ptr + 1) % ap.len;
+  return out;
+}
+
+function sampleEarlyTaps(buf: Float32Array, ptr: number, taps: ReadonlyArray<readonly [samples: number, gain: number]>): number {
+  const acc = { s: 0 };
+  const n = buf.length;
+  for (const [d, g] of taps) {
+    acc.s += (buf[(ptr - d + n) % n] ?? 0) * g;
+  }
+  return acc.s;
+}
+
 function stepFdnSample(lines: ReadonlyArray<FdnLine>, tap: Float64Array, xL: number, xR: number): { readonly l: number; readonly r: number } {
   const sum = { v: 0 };
   for (let k = 0; k < lines.length; k += 1) {
     const line = lines[k];
     if (line === undefined) continue;
-    line.lp = line.lp * 0.35 + (line.buf[line.ptr] ?? 0) * 0.65;
+    // Natural high-frequency air damping kills metallic tin-can ring!
+    line.lp = line.lp * 0.45 + (line.buf[line.ptr] ?? 0) * 0.55;
     const t = line.lp * line.fb;
     tap[k] = t;
     sum.v += t;
@@ -282,7 +350,7 @@ function stepFdnSample(lines: ReadonlyArray<FdnLine>, tap: Float64Array, xL: num
   return { l: sumTapParity(tap, 0), r: sumTapParity(tap, 1) };
 }
 
-/** 8-line Hadamard FDN Reverb with all-pass diffusion (pure TS: powers BOTH live ConvolverNode IR and offline stereo reverb send!). */
+/** Studio 8-line Hadamard FDN Reverb with asymmetric stereo Early Reflections & symmetric L/R all-pass diffusion. */
 export function runFdnReverb(inL: Float32Array, inR: Float32Array, rt60Sec: number, sr: number): { readonly left: Float32Array; readonly right: Float32Array } {
   const rt60 = Math.min(2.5, Math.max(0.08, rt60Sec));
   const len = inL.length;
@@ -293,17 +361,25 @@ export function runFdnReverb(inL: Float32Array, inR: Float32Array, rt60Sec: numb
     return { buf: new Float32Array(d), len: d, ptr: 0, fb: Math.min(0.92, Math.pow(0.001, (ms / 1000) / rt60)), lp: 0 };
   });
   const tap = new Float64Array(8);
-  const apLen = Math.max(4, Math.floor(0.007 * sr));
-  const apBuf = new Float32Array(apLen);
-  const ap = { ptr: 0 };
+  const erLen = Math.max(16, Math.ceil(0.032 * sr));
+  const erBufL = new Float32Array(erLen);
+  const erBufR = new Float32Array(erLen);
+  const erTapsL = ER_TAPS_L.map(([ms, g]): readonly [number, number] => [Math.min(erLen - 1, Math.max(1, Math.floor((ms / 1000) * sr))), g]);
+  const erTapsR = ER_TAPS_R.map(([ms, g]): readonly [number, number] => [Math.min(erLen - 1, Math.max(1, Math.floor((ms / 1000) * sr))), g]);
+  const apL = makeAllPass(6.7, sr);
+  const apR = makeAllPass(8.3, sr);
+  const er = { ptr: 0 };
   for (let i = 0; i < len; i += 1) {
-    const s = stepFdnSample(lines, tap, inL[i] ?? 0, inR[i] ?? 0);
-    const apDelayed = apBuf[ap.ptr] ?? 0;
-    const apOut = apDelayed - 0.5 * s.l;
-    apBuf[ap.ptr] = s.l + 0.5 * apOut;
-    ap.ptr = (ap.ptr + 1) % apLen;
-    outL[i] = apOut;
-    outR[i] = s.r;
+    const xL = inL[i] ?? 0;
+    const xR = inR[i] ?? 0;
+    erBufL[er.ptr] = xL;
+    erBufR[er.ptr] = xR;
+    const earlyL = sampleEarlyTaps(erBufL, er.ptr, erTapsL);
+    const earlyR = sampleEarlyTaps(erBufR, er.ptr, erTapsR);
+    er.ptr = (er.ptr + 1) % erLen;
+    const s = stepFdnSample(lines, tap, xL + earlyL * 0.3, xR + earlyR * 0.3);
+    outL[i] = earlyL + stepAllPass(apL, s.l);
+    outR[i] = earlyR + stepAllPass(apR, s.r);
   }
   return { left: outL, right: outR };
 }
@@ -332,6 +408,10 @@ function validateLayeredDef(def: LayeredSoundDef, sampleRate: number): void {
   if (!Number.isFinite(sampleRate) || sampleRate < 8000) throw new RangeError(`Invalid sampleRate: ${String(sampleRate)}`);
   if (def.layers.length === 0) throw new RangeError("SoundDef requires at least one layer");
   if (def.gain !== undefined && (!Number.isFinite(def.gain) || def.gain < 0)) throw new RangeError(`Invalid SoundDef gain: ${String(def.gain)}`);
+  if (def.reverb !== undefined) {
+    assertOptPos(def.reverb.time, "reverb.time");
+    assertOptNonNeg(def.reverb.mix, "reverb.mix");
+  }
   for (const l of def.layers) validateLayer(l);
 }
 

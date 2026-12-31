@@ -12,6 +12,7 @@ export interface PreviewOptions {
   readonly out: string;
   readonly clip?: string;
   readonly cue?: string;
+  readonly sound?: string;
   readonly frames?: number;
 }
 
@@ -45,6 +46,10 @@ export async function runPreview(opts: PreviewOptions): Promise<string> {
   installPeerDedupe(opts.file);
   const abs = resolve(opts.file);
   const outPath = resolve(opts.out);
+  if (opts.sound !== undefined || /\.(?:wav|ogg|opus|mp3|flac|m4a|aac|webm)$/iu.test(abs)) {
+    const { runPreviewSound } = await import("./_preview_sound.ts");
+    return runPreviewSound(opts.file, opts.sound ?? "*", outPath);
+  }
   const frames = Math.max(2, Math.min(12, Math.floor(opts.frames ?? 6)));
   if (abs.toLowerCase().endsWith(".glb")) {
     const { runPreview3d } = await import("./_preview_3d.ts");

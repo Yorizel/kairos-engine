@@ -9,6 +9,7 @@ export interface DoctorBudget {
   readonly maxDraws?: number;
   readonly maxLights?: number;
   readonly maxTextureSize?: number;
+  readonly audio?: boolean;
 }
 
 export interface DoctorIssue {
@@ -48,6 +49,10 @@ async function doctorView2d(factory: () => unknown, budget: { readonly maxDraws:
 
 export async function runDoctor(filePath: string, budgetOpt: DoctorBudget = {}): Promise<DoctorReport> {
   installPeerDedupe(filePath);
+  if (budgetOpt.audio === true) {
+    const { runDoctorAudio } = await import("./_preview_sound.ts");
+    return runDoctorAudio(filePath);
+  }
   const budget = {
     maxDraws: budgetOpt.maxDraws ?? DEFAULT_BUDGET.maxDraws,
     maxLights: budgetOpt.maxLights ?? DEFAULT_BUDGET.maxLights,

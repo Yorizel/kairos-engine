@@ -1,32 +1,32 @@
 ---
 name: kairos-vfx
-description: Craft layered GPU VFX (makeVfx burst/mesh/light/ribbon/shapes/warm), Fresnel rim flashes, and layered procedural Sound Design (makeSoundBank/renderSoundPcm) within the ThinkPad T480 budget, previewed via kairos preview --cue.
+description: Craft layered GPU VFX (makeVfx burst/mesh/light/ribbon/shapes/warm), Fresnel rim flashes, and studio-grade Hybrid Sound Design (CC0 Foley + DSP v2.5 makeSoundBank/renderSoundPcm/inspectAudioPcm) within the ThinkPad T480 budget, previewed via kairos preview --cue and --sound.
 ---
 
 # Kairos VFX & Sound Design (`kairos/client/vfx` + `kairos/client/sound`)
 
-Combine layered GPU particles/ribbons, Fresnel rim flashes, and tactile layered procedural audio — all within the T480 budget (**2 VFX PointLights default**, bounded `addUpdateRange` uploads, zero per-frame allocations).
+Combine layered GPU particles/ribbons, Fresnel rim flashes, and studio-grade hybrid audio — all within the T480 budget (**2 VFX PointLights default**, bounded `addUpdateRange` uploads, zero per-frame allocations).
 
 ## Subpath Map
-- `kairos/client/vfx`: `makeVfx` — built-in default textures (`soft`, `spark`, `puff`), `burst`, `mesh`, `light`, `ribbon` (`cut()`), `stepTrails`, `shiftOrigin`, `warm`
-- `kairos/client/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `mixSoundTrackPcm`, `renderSoundPcm`, `encodeWav`
+- `kairos/client/vfx`: `makeVfx` — built-in default textures (`soft` default for `burst`, `spark`, `puff`, or explicit `tex: "quad"`), `burst`, `mesh`, `light`, `ribbon` (`cut()`), `stepTrails`, `shiftOrigin`, `warm`
+- `kairos/client/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `mixSoundTrackPcm`, `renderSoundPcm`, `inspectAudioPcm`, `encodeWav`
 - `kairos/client/cues`: `makeCuePresenter`, `defineEventCue`
 
 ## Layering Formula
-- **VFX (`makeVfx`):** stack 2–3 contrasting ops per cue (uses `StaticDrawUsage` + built-in `soft`/`spark`/`puff` textures automatically!):
+- **VFX (`makeVfx`):** stack 2–3 contrasting ops per cue (`burst` defaults to `"soft"` radial texture so sparks never look like accidental squares!):
   1. **Directional sparks (`burst`):** `cone`, velocity-aligned `stretch`, relative `floor` bounce, HDR `intensity` (`1.5..4`), real per-instance `opacity: [0.9, 0]`, optional `forces` (`point` attractor/repulsor or `vortex`), and bounded depth-1 `onEnd` sub-emitters.
   2. **Ground/impact shape (`mesh`):** `"disc" | "ring" | "arc" | "tube"` or custom `shapes`, with yaw-composed `tilt`, `hold`, and `align: "normal"` for wall/floor decals.
   3. **Motion ribbon (`vfx.ribbon`):** continuous moving-socket trail (`cut()` breaks strokes cleanly without bridging; hidden when empty).
   4. **Pre-warm:** call `vfx.warm(...)` + `kr.warm(scene, camera)` on startup to compile shaders against the real post target.
-- **Sound Engine v2 (`makeSoundBank` + `makeSoundStage`):**
-  - **Lazy boot + `bank.warm()`:** zero constructor freeze; call `bank.warm()` during load to pre-synthesize procedural cues.
-  - **Clean DSP (zero Atari buzz):** anti-aliased **PolyBLEP** oscillators, **`modal`** resonator banks (metal/bell/ceramic/wood), **`karplus`** plucked strings, **BusGraph** (`sfx`/`ui`/`music`/`ambience`/`master` + optional per-bus HPF e.g. `buses: { sfx: { hpfHz: 80 } }` + master limiter), sidechain **`duck`**, priority + voice stealing + `minGapSec`, shared **8-line FDN Reverb** (`reverbSend`), **`Snapshot`** (`setSnapshot`), and Wwise-style data containers (`kind: "random" | "switch" | "layer"` mixing CC0 Opus/WAV samples with procedural sub/whoosh!).
-  - **Full-ECS parity:** declare continuous loops via `makeSoundStage(sink, { loops, listener })` — the exact same code drives live WebAudio AND offline `makeSoundRecorder` -> stereo `mixSoundTrackPcm` in `kairos shot`!
-- **Preview (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --cue impact --frames 6 --out vfx.png` (dark + daylight split).
+- **Hybrid Studio Sound Engine v2.5 (`makeSoundBank` + `makeSoundStage`):**
+  - **Hybrid CC0 Foley + DSP v2.5:** layer recorded CC0 Foley assets (`~/.cache/kairos-foley-cc0/` via `UrlSoundDef` inside `kind: "layer" | "random" | "switch"`) with procedural DSP v2.5 layers for tactile sub-punch and responsive pitch/gain variation!
+  - **Studio DSP (zero tin-can / plastic buzz):** exponential ADSR decay & release curves, **`pitchDecaySec`** on `osc` for cinema sub-punch (`180 -> 48 Hz` in `0.035 s`), physical **`modal`** resonators with lowpass-filtered impact exciter (`exciteCutoffHz`) + mechanical tension **`pitchDrop`**/`pitchDropSec`, fractional-delay **`karplus`** strings (`< 1 cent`), **Studio FDN Reverb** (asymmetric stereo Early Reflections + symmetric L/R all-pass diffusion + air damping), sidechain **`duck`**, and offline master **5 Hz DC Blocker + Lookahead Sample-Peak Limiter (`-1.0 dBFS`)**.
+  - **Audio Eyes (Hill-Climb loop, ABSOLUTE CHROME BAN):** inspect every sound with **`kairos preview <file.ts> --sound <id> --out sound.png`** (renders Waveform + Log-Frequency Spectrogram PNG + prints RMS/Peak/Crest/DC/ZCR/Sub-Low-Mid-High/issues) and **`kairos doctor <file.ts|.wav|.mp4> --audio`** — `issues=none` verifies `Peak <= -0.3 dBFS`, `Crest >= 3 dB`, `|DC| <= 0.005`, `High <= 55%`, finite & non-silent (aim for studio targets: `Peak <= -1 dBFS`, `Crest > 6 dB`)!
+  - **VFX Preview:** run `kairos preview <file.ts> --cue impact --frames 6 --out vfx.png` (dark + daylight split).
 
 ```ts
 import { PerspectiveCamera, Scene } from "three/webgpu";
-import { makeSoundBank, renderSoundPcm, type LayeredSoundDef } from "kairos/client/sound";
+import { inspectAudioPcm, makeSoundBank, renderSoundPcm, type LayeredSoundDef } from "kairos/client/sound";
 import { makeVfx, type VfxOp } from "kairos/client/vfx";
 
 export const cues: Readonly<Record<string, ReadonlyArray<VfxOp>>> = {
@@ -39,12 +39,22 @@ export const cues: Readonly<Record<string, ReadonlyArray<VfxOp>>> = {
 
 export const IMPACT_SFX: LayeredSoundDef = {
   layers: [
-    { noise: "white", filter: { type: "highpass", cutFrom: 2400 }, duration: 0.03, rise: 0.001, gain: 0.65 },
-    { osc: { wave: "sine", freqFrom: 150, freqTo: 44 }, duration: 0.15, drive: 0.55, gain: 0.85 },
-    { osc: { wave: "triangle", freqFrom: 860, freqTo: 620, fmRatio: 2.71, fmDepth: 3.0 }, duration: 0.22, delaySec: 0.01, gain: 0.35 },
+    { osc: { wave: "sine", freqFrom: 180, freqTo: 48, pitchDecaySec: 0.035 }, duration: 0.2, rise: 0.002, decay: 0.14, sustain: 0.1, release: 0.06, drive: 0.35, gain: 0.75 },
+    {
+      modal: {
+        modes: [{ freq: 340, amp: 1, decaySec: 0.16 }, { freq: 790, amp: 0.55, decaySec: 0.11 }, { freq: 1420, amp: 0.28, decaySec: 0.07 }],
+        exciteNoise: 0.4,
+        exciteCutoffHz: 2200,
+        pitchDrop: 0.15,
+        pitchDropSec: 0.025,
+      },
+      duration: 0.24,
+      delaySec: 0.004,
+      gain: 0.45,
+    },
   ],
-  reverb: { time: 0.2, mix: 0.22 },
-  gain: 0.9,
+  reverb: { time: 0.25, mix: 0.2 },
+  gain: 0.85,
 };
 
 export function verifyVfxAndAudio(): void {
@@ -55,7 +65,10 @@ export function verifyVfxAndAudio(): void {
   vfx.step(0.05, cam);
   if (vfx.live < 15) throw new RangeError("Expected live impact particles");
   const pcm = renderSoundPcm(IMPACT_SFX, 22050, 1);
-  if (pcm.length === 0) throw new RangeError("Empty PCM");
+  const audit = inspectAudioPcm(pcm, 22050);
+  if (audit.issues.includes("silent") || audit.issues.includes("clipping")) {
+    throw new RangeError(`Unexpected audio defect: ${audit.summary}`);
+  }
   const bank = makeSoundBank({ impact: IMPACT_SFX });
   bank.dispose();
   vfx.dispose();
