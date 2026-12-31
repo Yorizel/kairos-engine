@@ -20,6 +20,7 @@ export interface DiscreteBinding {
   readonly code: string;
   readonly actions: ReadonlyArray<string>;
   readonly bufferTicks?: number;
+  readonly value?: number;
 }
 
 export interface Axis1DBinding {
@@ -45,6 +46,7 @@ export interface GamepadButtonBinding {
   readonly button: number;
   readonly actions: ReadonlyArray<string>;
   readonly bufferTicks?: number;
+  readonly value?: number;
 }
 
 export interface GamepadStickBinding {
@@ -478,7 +480,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       const pt = copyPoint();
       for (const b of cfg.buttons ?? []) {
         if (gamepadHeld.has(b.button)) {
-          enqueue({ kind: "discrete", actions: b.actions, pressed: false, ...(pt === undefined ? {} : { point: pt }) }, tick);
+          enqueue({ kind: "discrete", actions: b.actions, pressed: false, ...(pt === undefined ? {} : { point: pt }), ...(b.value === undefined ? {} : { value: b.value }) }, tick);
         }
       }
     }
@@ -494,6 +496,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
         actions: binding.actions,
         pressed,
         ...(pt === undefined ? {} : { point: pt }),
+        ...(binding.value === undefined ? {} : { value: binding.value }),
       },
       tick,
       pressed ? binding.bufferTicks : undefined,
@@ -551,7 +554,11 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
         if (down === gamepadHeld.has(b.button)) continue;
         if (down) gamepadHeld.add(b.button); else gamepadHeld.delete(b.button);
         const pt = copyPoint();
-        enqueue({ kind: "discrete", actions: b.actions, pressed: down, ...(pt === undefined ? {} : { point: pt }) }, tick, down ? b.bufferTicks : undefined);
+        enqueue(
+          { kind: "discrete", actions: b.actions, pressed: down, ...(pt === undefined ? {} : { point: pt }), ...(b.value === undefined ? {} : { value: b.value }) },
+          tick,
+          down ? b.bufferTicks : undefined,
+        );
       }
     },
     setPointerNdc(ndcX: number, ndcY: number): void {

@@ -15,22 +15,27 @@ export interface PreviewOptions {
   readonly frames?: number;
 }
 
-async function runPreview2d(filePath: string, view2d: () => unknown, outPath: string): Promise<string> {
+async function runPreview2d(filePath: string, view2d: (renderer: unknown) => unknown, outPath: string): Promise<string> {
   const width = 1024;
   const height = 576;
   const host = await openDawnHost(filePath, width, height);
   const { createKairos2dRenderer } = await import("../client-2d/renderer.ts");
   const { Container } = await import("pixi.js");
   const kr = await createKairos2dRenderer({ canvas: host.canvas, gpu: { adapter: host.adapter, device: host.device }, width, height, drs: false });
+  const builtRef: { container: InstanceType<typeof Container> | undefined } = { container: undefined };
   try {
-    const built = await Promise.resolve(view2d());
+    const built = await Promise.resolve(view2d(kr.renderer));
     if (!(built instanceof Container)) throw new RangeError("view2d() must return a PixiJS Container");
+    builtRef.container = built;
     kr.render(built);
     const { bytes, bgra, bytesPerRow } = await host.readPixels();
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, encodePng(bytes, width, height, bgra, bytesPerRow));
     return `[kairos preview 2d] ${String(width)}x${String(height)} backend=${kr.backend} out=${outPath}`;
   } finally {
+    if (builtRef.container !== undefined && !builtRef.container.destroyed) {
+      builtRef.container.destroy({ children: true });
+    }
     kr.dispose();
     host.close();
   }
@@ -49,7 +54,7 @@ export async function runPreview(opts: PreviewOptions): Promise<string> {
   if (!Predicate.isObject(mod)) throw new RangeError(`Preview file "${opts.file}" did not export an object`);
   if (typeof mod.view2d === "function" && opts.clip === undefined && opts.cue === undefined) {
     const view2d = mod.view2d;
-    return runPreview2d(opts.file, () => view2d(), outPath);
+    return runPreview2d(opts.file, (renderer) => view2d(renderer), outPath);
   }
   const { runPreview3d } = await import("./_preview_3d.ts");
   return runPreview3d({

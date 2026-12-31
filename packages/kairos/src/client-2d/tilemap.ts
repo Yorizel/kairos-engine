@@ -34,7 +34,7 @@ export interface Tilemap2d {
   set(col: number, row: number, tileId: number, flip?: number): void;
   flush(): boolean;
   /** Binds the active backend shader (WGSL on WebGPU, GLSL on WebGL) lazily so headless/WebGPU never touches `document`. */
-  attach(renderer: Renderer): void;
+  attach(renderer: Pick<Renderer, "name">): void;
   dispose(): void;
 }
 
@@ -203,6 +203,29 @@ export function makeTilemap2d(options: Tilemap2dOptions): Tilemap2d {
   const dirty = { min: Infinity, max: -1 };
   const shaderState: { attached: Shader | undefined } = { attached: undefined };
 
+  function detachShader(): void {
+    const sh = shaderState.attached;
+    if (sh === undefined) return;
+    shaderState.attached = undefined;
+    if (!view.destroyed) view.shader = null;
+    sh.destroy();
+  }
+
+  const onSourceChange = (src: { readonly destroyed?: boolean }): void => {
+    if (src.destroyed === true) detachShader();
+  };
+
+  const onViewDestroyed = (): void => {
+    options.atlas.off("change", onSourceChange);
+    indexSource.off("change", onSourceChange);
+    detachShader();
+  };
+
+  // Register BEFORE attach() so our "change" listener fires BEFORE BindGroup.onResourceChange during TextureSource.destroy() -> unload(), setting bindGroup.resources = null (0 warnings in ANY teardown order!).
+  options.atlas.on("change", onSourceChange);
+  indexSource.on("change", onSourceChange);
+  view.on("destroyed", onViewDestroyed);
+
   return {
     view,
     cols: options.cols,
@@ -230,8 +253,8 @@ export function makeTilemap2d(options: Tilemap2dOptions): Tilemap2d {
       dirty.max = -1;
       return true;
     },
-    attach(renderer: Renderer): void {
-      shaderState.attached?.destroy();
+    attach(renderer: Pick<Renderer, "name">): void {
+      detachShader();
       const resources = {
         tileUniforms: uniforms,
         uIndexTex: indexSource,
@@ -255,10 +278,14 @@ export function makeTilemap2d(options: Tilemap2dOptions): Tilemap2d {
       view.shader = shader;
     },
     dispose(): void {
-      shaderState.attached?.destroy();
-      shaderState.attached = undefined;
-      view.removeFromParent();
-      view.destroy();
+      options.atlas.off("change", onSourceChange);
+      indexSource.off("change", onSourceChange);
+      view.off("destroyed", onViewDestroyed);
+      detachShader();
+      if (!view.destroyed) {
+        view.removeFromParent();
+        view.destroy();
+      }
       geometry.destroy();
       indexSource.destroy();
     },

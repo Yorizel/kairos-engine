@@ -113,7 +113,10 @@ describe("kairos/cli/web", () => {
       expect(html).toContain("<title>Test App</title>");
       expect(html).toContain('<html lang="pt-BR">');
       expect(html).toContain('<link rel="icon" href="data:," />');
-      expect(html).toContain("html,body,#app{");
+      expect(html).toContain(":where(#app){");
+      expect(html).toContain("pointer-events:none");
+      expect(html).toContain("body{isolation:isolate}");
+      expect(html).toContain("z-index:-1");
 
       // Second build is allowed by the marker, drops stale output and keeps copying public/
       writeFileSync(join(outDir, "stale.txt"), "old", "utf8");

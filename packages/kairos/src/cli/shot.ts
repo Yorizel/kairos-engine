@@ -5,7 +5,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { encodeWav, mixSoundTrackPcm, type SoundBusId, type SoundDef, type SoundTrackEvent, type SoundTrackListenerSample, type SoundTrackLoop } from "../client/sound.ts";
+import { encodeWav, mixSoundTrackPcm, type BusConfig, type SoundBusId, type SoundDef, type SoundTrackEvent, type SoundTrackListenerSample, type SoundTrackLoop } from "../client/sound.ts";
 import { decodeLocalAudioViaFfmpeg } from "./_audio.ts";
 import {
   awaitNextFrame,
@@ -133,10 +133,33 @@ export interface ShotAudioSpec {
   readonly listeners?: ReadonlyArray<SoundTrackListenerSample>;
   readonly durationSec?: number;
   readonly sampleRate?: number;
+  readonly buses?: Readonly<Partial<Record<SoundBusId, BusConfig>>>;
+  readonly masterGain?: number;
+  readonly reverbTimeSec?: number;
+  readonly seed?: number;
 }
 
 const isSubBus = (v: unknown): v is Exclude<SoundBusId, "master"> =>
   v === "sfx" || v === "ui" || v === "music" || v === "ambience";
+
+const ALL_BUS_IDS: ReadonlyArray<SoundBusId> = ["sfx", "ui", "music", "ambience", "master"];
+
+function extractBusConfigs(raw: unknown): Partial<Record<SoundBusId, BusConfig>> | undefined {
+  if (!Predicate.isObject(raw)) return undefined;
+  const out: Partial<Record<SoundBusId, BusConfig>> = {};
+  const found = { n: 0 };
+  for (const id of ALL_BUS_IDS) {
+    const entry = raw[id];
+    if (!Predicate.isObject(entry)) continue;
+    const cfg: BusConfig = {
+      ...(typeof entry.gain === "number" ? { gain: entry.gain } : {}),
+      ...(typeof entry.hpfHz === "number" ? { hpfHz: entry.hpfHz } : {}),
+    };
+    out[id] = cfg;
+    found.n += 1;
+  }
+  return found.n > 0 ? out : undefined;
+}
 
 function isSoundDefLike(v: unknown): v is SoundDef {
   return Predicate.isObject(v) && (Array.isArray(v.layers) || typeof v.url === "string" || v.kind === "random" || v.kind === "switch" || v.kind === "layer");
@@ -173,7 +196,23 @@ function extractSoundDefs(raw: Record<string, unknown>): Record<string, SoundDef
   return defs;
 }
 
-function extractShotAudio(result: unknown): ShotAudioSpec | undefined {
+function extractShotAudioMeta(a: Record<string, unknown>): Omit<ShotAudioSpec, "defs" | "events"> {
+  const loops = Array.isArray(a.loops) ? a.loops.filter(isLoopLike) : undefined;
+  const listeners = Array.isArray(a.listeners) ? a.listeners.filter(isListenerSampleLike) : undefined;
+  const buses = extractBusConfigs(a.buses);
+  return {
+    ...(loops !== undefined && loops.length > 0 ? { loops } : {}),
+    ...(listeners !== undefined && listeners.length > 0 ? { listeners } : {}),
+    ...(typeof a.durationSec === "number" ? { durationSec: a.durationSec } : {}),
+    ...(typeof a.sampleRate === "number" ? { sampleRate: a.sampleRate } : {}),
+    ...(buses === undefined ? {} : { buses }),
+    ...(typeof a.masterGain === "number" ? { masterGain: a.masterGain } : {}),
+    ...(typeof a.reverbTimeSec === "number" ? { reverbTimeSec: a.reverbTimeSec } : {}),
+    ...(typeof a.seed === "number" ? { seed: a.seed } : {}),
+  };
+}
+
+export function extractShotAudio(result: unknown): ShotAudioSpec | undefined {
   if (!Predicate.isObject(result) || !Predicate.isObject(result.audio)) return undefined;
   const a = result.audio;
   if (!Predicate.isObject(a.defs) || !Array.isArray(a.events)) return undefined;
@@ -183,16 +222,7 @@ function extractShotAudio(result: unknown): ShotAudioSpec | undefined {
     const parsed = parseShotEvent(item);
     if (parsed !== undefined) events.push(parsed);
   }
-  const loops = Array.isArray(a.loops) ? a.loops.filter(isLoopLike) : undefined;
-  const listeners = Array.isArray(a.listeners) ? a.listeners.filter(isListenerSampleLike) : undefined;
-  return {
-    defs,
-    events,
-    ...(loops !== undefined && loops.length > 0 ? { loops } : {}),
-    ...(listeners !== undefined && listeners.length > 0 ? { listeners } : {}),
-    ...(typeof a.durationSec === "number" ? { durationSec: a.durationSec } : {}),
-    ...(typeof a.sampleRate === "number" ? { sampleRate: a.sampleRate } : {}),
-  };
+  return { defs, events, ...extractShotAudioMeta(a) };
 }
 
 function muxAudioOntoMp4(mp4Path: string, entryPath: string, audio: ShotAudioSpec, frameCount: number, fps: number): void {
@@ -203,6 +233,10 @@ function muxAudioOntoMp4(mp4Path: string, entryPath: string, audio: ShotAudioSpe
     sampleRate: sr,
     ...(audio.loops === undefined ? {} : { loops: audio.loops }),
     ...(audio.listeners === undefined ? {} : { listeners: audio.listeners }),
+    ...(audio.buses === undefined ? {} : { buses: audio.buses }),
+    ...(audio.masterGain === undefined ? {} : { masterGain: audio.masterGain }),
+    ...(audio.reverbTimeSec === undefined ? {} : { reverbTimeSec: audio.reverbTimeSec }),
+    ...(audio.seed === undefined ? {} : { seed: audio.seed }),
     decodeUrl: (url, rate) => decodeLocalAudioViaFfmpeg(url, rate, entryDir),
   });
   const wavBytes = encodeWav(stereo, sr);

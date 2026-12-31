@@ -23,7 +23,7 @@ function escapeHtml(raw: string): string {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function renderAppHtml(config: ResolvedAppConfig): string {
+export function renderAppHtml(config: ResolvedAppConfig): string {
   const safeTitle = escapeHtml(config.title);
   const safeEntry = escapeHtml(config.entry);
   const safeLang = escapeHtml(config.lang);
@@ -35,7 +35,7 @@ function renderAppHtml(config: ResolvedAppConfig): string {
     '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
     '  <link rel="icon" href="data:," />',
     `  <title>${safeTitle}</title>`,
-    "  <style>html,body,#app{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b0d12;}canvas{display:block;width:100%;height:100%;}</style>",
+    "  <style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b0d12;}body{isolation:isolate;}:where(#app){position:fixed;inset:0;margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;pointer-events:none;}:where(#app>*){pointer-events:auto;}:where(canvas){display:block;width:100%;height:100%;}:where(body>canvas){position:fixed;inset:0;z-index:-1;}</style>",
     "</head>",
     "<body>",
     '  <div id="app"></div>',

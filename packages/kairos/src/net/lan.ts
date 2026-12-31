@@ -7,6 +7,8 @@ export interface LanRoomOptions {
   readonly port?: number;
   readonly hostname?: string;
   readonly fixedDtSec?: number;
+  /** Maximum inbound WebSocket frame payload size in bytes (default 1 MB). */
+  readonly maxPayloadLength?: number;
 }
 
 export interface LanRoomServer {
@@ -15,11 +17,18 @@ export interface LanRoomServer {
   stop(): void;
 }
 
-const MAX_LAN_PAYLOAD = 16_384;
+const DEFAULT_MAX_LAN_PAYLOAD = 1_048_576;
 const MAX_CATCHUP_STEPS = 5;
+
+function resolveMaxPayload(raw: number | undefined): number {
+  if (raw === undefined) return DEFAULT_MAX_LAN_PAYLOAD;
+  if (!Number.isFinite(raw) || raw < 1024) throw new RangeError(`Invalid maxPayloadLength: ${String(raw)}`);
+  return Math.floor(raw);
+}
 
 export function serveLanRoom(options: LanRoomOptions): LanRoomServer {
   const fixedDtMs = Math.max(1, (options.fixedDtSec ?? options.host.fixedDt) * 1000);
+  const maxPayloadLength = resolveMaxPayload(options.maxPayloadLength);
   const peers = new WeakMap<object, NetPeer>();
 
   const peerFor = (ws: { send(data: string): unknown; close(code?: number, reason?: string): void }): NetPeer => {
@@ -41,7 +50,7 @@ export function serveLanRoom(options: LanRoomOptions): LanRoomServer {
       return new Response("Kairos LAN WebSocket endpoint", { status: 200 });
     },
     websocket: {
-      maxPayloadLength: MAX_LAN_PAYLOAD,
+      maxPayloadLength,
       closeOnBackpressureLimit: true,
       sendPings: true,
       message(ws, message): void {

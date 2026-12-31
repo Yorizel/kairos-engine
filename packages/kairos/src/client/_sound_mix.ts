@@ -26,6 +26,7 @@ export interface MixSoundTrackOptions {
   readonly sampleRate?: number;
   readonly seed?: number;
   readonly buses?: Readonly<Partial<Record<SoundBusId, BusConfig>>>;
+  readonly masterGain?: number;
   readonly reverbTimeSec?: number;
   readonly listener?: { readonly pos: Vec3; readonly forward: Vec3 };
   readonly listeners?: ReadonlyArray<SoundTrackListenerSample>;
@@ -33,6 +34,7 @@ export interface MixSoundTrackOptions {
   readonly decodeUrl?: (url: string, sampleRate: number) => Float32Array;
 }
 
+export const DEFAULT_MASTER_GAIN = 0.85;
 export const safePosRate = (rate: number | undefined): number => (rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : 1);
 export const safeGain = (gain: number | undefined): number => (gain !== undefined && Number.isFinite(gain) && gain >= 0 ? gain : 1);
 
@@ -199,12 +201,16 @@ function mixEventLeaves(
 ): void {
   for (const { key, leaf } of resolveSoundLeaves(ev.id, def, ev.variant, ctx.nextUnit)) {
     const pcm = ctx.loadLeaf(key, leaf);
-    const leafGain = "url" in leaf ? (leaf.gain ?? 1) : 1;
+    // Deterministic seeded pitchJitter & gainJitter matching live SoundBank defaults & draw order.
+    const pj = leaf.pitchJitter ?? def.pitchJitter ?? 0.04;
+    const gj = leaf.gainJitter ?? def.gainJitter ?? 0.05;
+    const leafRate = Math.max(0.1, params.rate * (1 + (ctx.nextUnit() * 2 - 1) * pj));
+    const leafGain = ("url" in leaf ? (leaf.gain ?? 1) : 1) * Math.max(0, 1 + (ctx.nextUnit() * 2 - 1) * gj);
     const gL = params.evGain * leafGain * params.sp.left;
     const gR = params.evGain * leafGain * params.sp.right;
-    mixMonoResampledStereo(bus.left, bus.right, pcm, { start: params.start, rate: params.rate, gainL: gL, gainR: gR });
+    mixMonoResampledStereo(bus.left, bus.right, pcm, { start: params.start, rate: leafRate, gainL: gL, gainR: gR });
     if (params.revSend > 0) {
-      mixMonoResampledStereo(ctx.revInL, ctx.revInR, pcm, { start: params.start, rate: params.rate, gainL: gL * params.revSend, gainR: gR * params.revSend });
+      mixMonoResampledStereo(ctx.revInL, ctx.revInR, pcm, { start: params.start, rate: leafRate, gainL: gL * params.revSend, gainR: gR * params.revSend });
     }
   }
 }
@@ -256,6 +262,20 @@ function limitStereoMaster(outL: Float32Array, outR: Float32Array, masterGain: n
   return { left: outL, right: outR };
 }
 
+function mixWetReverbInto(
+  out: { readonly left: Float32Array; readonly right: Float32Array },
+  revIn: { readonly left: Float32Array; readonly right: Float32Array },
+  rt60: number,
+  sr: number,
+): void {
+  if (!revIn.left.some((v) => v !== 0) && !revIn.right.some((v) => v !== 0)) return;
+  const wet = runFdnReverb(revIn.left, revIn.right, rt60, sr);
+  for (let i = 0; i < out.left.length; i += 1) {
+    out.left[i] = (out.left[i] ?? 0) + (wet.left[i] ?? 0);
+    out.right[i] = (out.right[i] ?? 0) + (wet.right[i] ?? 0);
+  }
+}
+
 function finalizeMixBuses(
   busMap: Map<Exclude<SoundBusId, "master">, BusBuffers>,
   revInL: Float32Array,
@@ -270,14 +290,8 @@ function finalizeMixBuses(
     const b = busMap.get(bId);
     if (b !== undefined) accumulateOneBus(outL, outR, b, options.buses?.[bId], sr);
   }
-  if (revInL.some((v) => v !== 0) || revInR.some((v) => v !== 0)) {
-    const wet = runFdnReverb(revInL, revInR, options.reverbTimeSec ?? 0.65, sr);
-    for (let i = 0; i < totalSamples; i += 1) {
-      outL[i] = (outL[i] ?? 0) + (wet.left[i] ?? 0);
-      outR[i] = (outR[i] ?? 0) + (wet.right[i] ?? 0);
-    }
-  }
-  return limitStereoMaster(outL, outR, options.buses?.master?.gain ?? 1);
+  mixWetReverbInto({ left: outL, right: outR }, { left: revInL, right: revInR }, options.reverbTimeSec ?? 0.65, sr);
+  return limitStereoMaster(outL, outR, options.buses?.master?.gain ?? options.masterGain ?? DEFAULT_MASTER_GAIN);
 }
 
 function createBusBuffers(totalSamples: number): Map<Exclude<SoundBusId, "master">, BusBuffers> {
@@ -401,16 +415,46 @@ function buildLoopSample(atSec: number, next: SoundLoopOptions, prev?: SoundTrac
   return { atSec, gain: next.gain ?? prev?.gain ?? 1, rate: next.rate ?? prev?.rate ?? 1, ...copyOptPos(next, prev) };
 }
 
+export interface SoundTrackMetaOptions {
+  readonly sampleRate?: number;
+  readonly buses?: Readonly<Partial<Record<SoundBusId, BusConfig>>>;
+  readonly masterGain?: number;
+  readonly reverbTimeSec?: number;
+  readonly seed?: number;
+}
+
 export interface SoundRecorder extends SoundSink {
   advance(dtSec: number): void;
-  toTrack(sampleRate?: number): SoundTrackData;
+  toTrack(sampleRateOrOpts?: number | SoundTrackMetaOptions): SoundTrackData;
+}
+
+function resolveTrackMeta(
+  sampleRateOrOpts: number | SoundTrackMetaOptions,
+  defaults: Omit<SoundTrackMetaOptions, "sampleRate"> | undefined,
+): Omit<SoundTrackData, "defs" | "events" | "loops" | "listeners" | "durationSec"> {
+  const opts: SoundTrackMetaOptions = typeof sampleRateOrOpts === "number" ? { sampleRate: sampleRateOrOpts } : sampleRateOrOpts;
+  const buses = opts.buses ?? defaults?.buses;
+  const masterGain = opts.masterGain ?? defaults?.masterGain;
+  const reverbTimeSec = opts.reverbTimeSec ?? defaults?.reverbTimeSec;
+  const seed = opts.seed ?? defaults?.seed;
+  return {
+    sampleRate: opts.sampleRate ?? 44100,
+    ...(buses === undefined ? {} : { buses }),
+    ...(masterGain === undefined ? {} : { masterGain }),
+    ...(reverbTimeSec === undefined ? {} : { reverbTimeSec }),
+    ...(seed === undefined ? {} : { seed }),
+  };
 }
 
 /** Offline SoundSink recorder for `kairos shot` (exact same `makeSoundStage` / `CuePresenter` code runs live AND offline!). */
-export function makeSoundRecorder(defs: Readonly<Record<string, SoundDef>>): SoundRecorder {
+export function makeSoundRecorder(
+  defs: Readonly<Record<string, SoundDef>>,
+  defaults?: Omit<SoundTrackMetaOptions, "sampleRate">,
+): SoundRecorder {
   const clock = { sec: 0 };
   const events: SoundTrackEvent[] = [];
   const listeners: SoundTrackListenerSample[] = [];
+  const lastPlayed = new Map<string, number>();
   const loops: Array<{
     readonly id: string;
     readonly startSec: number;
@@ -424,6 +468,12 @@ export function makeSoundRecorder(defs: Readonly<Record<string, SoundDef>>): Sou
   return {
     play(id, opts): void {
       if (!Object.hasOwn(defs, id)) throw new RangeError(`Unknown sound id "${id}"`);
+      const minGap = defs[id]?.minGapSec;
+      if (minGap !== undefined && minGap > 0) {
+        const prev = lastPlayed.get(id);
+        if (prev !== undefined && clock.sec - prev < minGap) return;
+        lastPlayed.set(id, clock.sec);
+      }
       events.push(buildTrackEvent(id, clock.sec, opts));
     },
     loop(id, opts): SoundLoopHandle {
@@ -455,7 +505,7 @@ export function makeSoundRecorder(defs: Readonly<Record<string, SoundDef>>): Sou
     advance(dtSec): void {
       if (Number.isFinite(dtSec) && dtSec > 0) clock.sec += dtSec;
     },
-    toTrack(sampleRate = 44100): SoundTrackData {
+    toTrack(sampleRateOrOpts: number | SoundTrackMetaOptions = 44100): SoundTrackData {
       const finalizedLoops: SoundTrackLoop[] = [];
       for (const l of loops) {
         finalizedLoops.push({
@@ -473,7 +523,7 @@ export function makeSoundRecorder(defs: Readonly<Record<string, SoundDef>>): Sou
         loops: finalizedLoops,
         ...(listeners.length === 0 ? {} : { listeners: [...listeners] }),
         durationSec: Math.max(0.1, clock.sec),
-        sampleRate,
+        ...resolveTrackMeta(sampleRateOrOpts, defaults),
       };
     },
   };

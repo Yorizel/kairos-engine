@@ -6,7 +6,7 @@
 import type { Vec3 } from "../protocol/volume.ts";
 import { makeClientRng } from "./_rng.ts";
 import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb } from "./_sound_dsp.ts";
-import { computeSpatialGains, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type MixSoundTrackOptions, type SoundRecorder } from "./_sound_mix.ts";
+import { computeSpatialGains, DEFAULT_MASTER_GAIN, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type MixSoundTrackOptions, type SoundRecorder, type SoundTrackMetaOptions } from "./_sound_mix.ts";
 import { makeSoundStage } from "./_sound_stage.ts";
 import type {
   BusConfig,
@@ -90,6 +90,7 @@ export {
   type SoundTrackListenerSample,
   type SoundTrackLoop,
   type SoundTrackLoopSample,
+  type SoundTrackMetaOptions,
   type StereoPcm,
   type SwitchSoundDef,
   type UrlSoundDef,
@@ -178,7 +179,7 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
     owned: options.context === undefined,
     disposed: false,
     muted: options.muted === true,
-    masterGain: options.buses?.master?.gain ?? options.masterGain ?? 0.85,
+    masterGain: options.buses?.master?.gain ?? options.masterGain ?? DEFAULT_MASTER_GAIN,
     snapshot: null,
     listenerPos: { x: 0, y: 0, z: 0 },
     listenerFwd: { x: 0, y: 0, z: -1 },

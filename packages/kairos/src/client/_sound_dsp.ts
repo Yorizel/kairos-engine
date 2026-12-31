@@ -123,15 +123,18 @@ export function biquadCoeffs(type: SoundFilterKind, cutoff: number, q: number, s
 function synthModalBlock(spec: ModalSourceSpec, len: number, sr: number, nextRng: () => number): Float32Array {
   const buf = new Float32Array(len);
   const exciteLen = Math.min(len, Math.max(8, Math.floor(sr * 0.006)));
-  const exciteAmt = spec.exciteNoise ?? 0.35;
+  const exciteAmt = Math.max(0, spec.exciteNoise ?? 0.35);
+  // Keep mode.amp as relative weights (scale-invariant) while bounding |excite| + sum(|mode|) <= 1.0!
+  const modeSum = spec.modes.reduce((s, m) => s + m.amp, 0) || 1;
+  const normDenom = 1 + exciteAmt;
+  const normExcite = exciteAmt / normDenom;
   for (let i = 0; i < exciteLen; i += 1) {
-    buf[i] = (nextRng() * 2 - 1) * (1 - i / exciteLen) * exciteAmt;
+    buf[i] = (nextRng() * 2 - 1) * (1 - i / exciteLen) * normExcite;
   }
-  const ampSum = spec.modes.reduce((s, m) => s + m.amp, 0) || 1;
   for (const mode of spec.modes) {
     const w = (TWO_PI * mode.freq) / sr;
     const dec = Math.exp(-1 / Math.max(1, mode.decaySec * sr));
-    const gain = mode.amp / ampSum;
+    const gain = mode.amp / (modeSum * normDenom);
     const st = { amp: gain, ph: nextRng() * 0.5 };
     for (let i = 0; i < len; i += 1) {
       buf[i] = (buf[i] ?? 0) + Math.sin(st.ph) * st.amp;
@@ -142,24 +145,38 @@ function synthModalBlock(spec: ModalSourceSpec, len: number, sr: number, nextRng
   return buf;
 }
 
+// Jaffe-Smith Karplus-Strong with 1st-order all-pass fractional delay tuned at fundamental w0 (< 1 cent up to ~2 kHz @ 24 kHz / ~4 kHz @ 44.1 kHz).
 function synthKarplusBlock(spec: KarplusSourceSpec, len: number, sr: number, nextRng: () => number): Float32Array {
-  const period = Math.max(2, Math.round(sr / Math.max(30, spec.freq)));
+  const freq = Math.max(30, Math.min(sr * 0.25, spec.freq));
+  // 2-point averaging lowpass adds exactly 0.5 sample phase delay; keep all-pass frac in [0.5, 1.5) for unconditional stability & unity gain.
+  const remDelay = sr / freq - 0.5;
+  const period = Math.max(2, Math.floor(remDelay - 0.5));
+  const frac = remDelay - period;
+  const w0 = (TWO_PI * freq) / sr;
+  const apDenom = Math.sin((1 + frac) * w0 * 0.5);
+  const apCoeff = apDenom > 1e-8 ? Math.sin((1 - frac) * w0 * 0.5) / apDenom : (1 - frac) / (1 + frac);
+
   const ring = new Float32Array(period);
   const bright = Math.max(0.1, Math.min(1, spec.brightness ?? 0.75));
   const damp = Math.max(0.9, Math.min(0.9995, 0.9985 - (spec.damping ?? 0.25) * 0.02));
-  const filt = { prev: 0 };
+  const init = { prev: 0 };
   for (let i = 0; i < period; i += 1) {
     const raw = nextRng() * 2 - 1;
-    filt.prev = filt.prev * (1 - bright) + raw * bright;
-    ring[i] = filt.prev;
+    init.prev = init.prev * (1 - bright) + raw * bright;
+    ring[i] = init.prev;
   }
   const out = new Float32Array(len);
+  const st = { lpPrev: 0, apX: 0, apY: 0 };
   for (let i = 0; i < len; i += 1) {
     const idx = i % period;
-    const nextIdx = (idx + 1) % period;
-    const cur = ring[idx] ?? 0;
-    out[i] = cur;
-    ring[idx] = 0.5 * (cur + (ring[nextIdx] ?? 0)) * damp;
+    const delayed = ring[idx] ?? 0;
+    out[i] = delayed;
+    const lp = 0.5 * (delayed + st.lpPrev) * damp;
+    st.lpPrev = delayed;
+    const ap = apCoeff * lp + st.apX - apCoeff * st.apY;
+    st.apX = lp;
+    st.apY = ap;
+    ring[idx] = ap;
   }
   return out;
 }
@@ -192,13 +209,23 @@ function sampleOscAndNoise(layer: SoundLayer, u: number, sr: number, nextRng: ()
   return rawOsc + rawNoise;
 }
 
-function filterLayerSample(raw: number, flt: SoundLayer["filter"], u: number, sr: number, st: LayerState): number {
-  if (flt === undefined) return raw;
-  const cut = flt.cutTo === undefined ? flt.cutFrom : flt.cutFrom * Math.pow(Math.max(20, flt.cutTo) / flt.cutFrom, u);
-  const c = biquadCoeffs(flt.type, cut, flt.q ?? 1.0, sr);
+type BiquadCoeffs = ReturnType<typeof biquadCoeffs>;
+
+function applyBiquadSample(raw: number, c: BiquadCoeffs, st: LayerState): number {
   const y = c.b0 * raw + c.b1 * st.x1 + c.b2 * st.x2 - c.a1 * st.y1 - c.a2 * st.y2;
   st.x2 = st.x1; st.x1 = raw; st.y2 = st.y1; st.y1 = y;
   return y;
+}
+
+function makeLayerFilter(flt: SoundLayer["filter"], sr: number): (raw: number, u: number, st: LayerState) => number {
+  if (flt === undefined) return (raw) => raw;
+  const q = flt.q ?? 1.0;
+  if (flt.cutTo === undefined || flt.cutTo === flt.cutFrom) {
+    const fixed = biquadCoeffs(flt.type, flt.cutFrom, q, sr);
+    return (raw, _u, st) => applyBiquadSample(raw, fixed, st);
+  }
+  const ratio = Math.max(20, flt.cutTo) / flt.cutFrom;
+  return (raw, u, st) => applyBiquadSample(raw, biquadCoeffs(flt.type, flt.cutFrom * Math.pow(ratio, u), q, sr), st);
 }
 
 const makeLayerEnv = (l: SoundLayer): EnvParams => ({
@@ -216,11 +243,12 @@ function mixLayerInto(out: Float32Array, layer: SoundLayer, sr: number, nextRng:
   const driveNorm = drive > 0 ? Math.tanh(driveScale) : 1;
   const modalBuf = layer.modal === undefined ? undefined : synthModalBlock(layer.modal, len, sr, nextRng);
   const kpBuf = layer.karplus === undefined ? undefined : synthKarplusBlock(layer.karplus, len, sr, nextRng);
+  const runFilter = makeLayerFilter(layer.filter, sr);
   const st: LayerState = { carPhase: 0, modPhase: 0, pink0: 0, pink1: 0, pink2: 0, x1: 0, x2: 0, y1: 0, y2: 0 };
   const end = Math.min(len, out.length - startIdx);
   for (let i = 0; i < end; i += 1) {
     const raw = sampleOscAndNoise(layer, i / len, sr, nextRng, st) + (modalBuf?.[i] ?? 0) + (kpBuf?.[i] ?? 0);
-    const filtered = filterLayerSample(raw, layer.filter, i / len, sr, st);
+    const filtered = runFilter(raw, i / len, st);
     const shaped = drive > 0 ? Math.tanh(filtered * driveScale) / driveNorm : filtered;
     out[startIdx + i] = (out[startIdx + i] ?? 0) + shaped * adsrEnv(i / sr, layer.duration, env) * gain;
   }

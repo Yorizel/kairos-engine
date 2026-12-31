@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { makeInputRouter } from "kairos/client/input";
+import { makeSoundRecorder, mixSoundTrackPcm, renderSoundPcm, type SoundDef } from "kairos/client/sound";
+import { makeTilemap2d } from "kairos/client-2d/tilemap";
 import { makeNetClient, type NetClient } from "kairos/net/client";
 import { makeNetHost, type NetPeer, type NetSession } from "kairos/net/host";
 import { serveLanRoom } from "kairos/net/lan";
@@ -13,7 +16,33 @@ import { Event as KairosEvent } from "kairos/sim/events";
 import { Plugin } from "kairos/sim/plugin";
 import { System } from "kairos/sim/system";
 import { makeWorld, type World } from "kairos/sim/world";
+import { BufferImageSource } from "pixi.js";
+import { extractShotAudio } from "../src/cli/shot.ts";
+import { renderAppHtml } from "../src/cli/web.ts";
 import { decodeClientMessage, decodeHostMessage, encodeNetMessage } from "../src/net/_codec.ts";
+
+function estimatePitchHz(pcm: Float32Array, sr: number, targetHz: number): number {
+  const start = Math.floor(sr * 0.08);
+  const len = Math.min(Math.floor(sr * 0.35), pcm.length - start);
+  const mag = (f: number): number => {
+    const w = (Math.PI * 2 * f) / sr;
+    const acc = { re: 0, im: 0 };
+    for (let i = 0; i < len; i += 1) {
+      const win = 0.5 - 0.5 * Math.cos((Math.PI * 2 * i) / (len - 1));
+      const x = (pcm[start + i] ?? 0) * win;
+      acc.re += x * Math.cos(w * i);
+      acc.im -= x * Math.sin(w * i);
+    }
+    return Math.hypot(acc.re, acc.im);
+  };
+  const best = { f: targetHz, m: -1 };
+  for (let step = -40; step <= 40; step += 1) {
+    const f = targetHz * Math.pow(2, (step * 0.25) / 1200);
+    const m = mag(f);
+    if (m > best.m) { best.m = m; best.f = f; }
+  }
+  return best.f;
+}
 
 const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/gu;
 const waitMs = (ms: number): Promise<void> => new Promise((ok) => { setTimeout(ok, ms); });
@@ -527,5 +556,193 @@ describe("v0.15.0: world.save/restore, Codec Security, Deterministic NetHost/Net
     expect(wMaskDst.spatial.phaseOf(em1)).toBe((PHASE_ALL & ~phaseMask(3)) >>> 0);
     expect(wMaskDst.spatial.phaseOf(em2)).toBe((phaseMask(31) | phaseMask(1)) >>> 0);
     expect(wMaskDst.snapshot().stateHash).toBe(wMaskSrc.snapshot().stateHash);
+  });
+
+  test("v0.15.1 surgical fixes: #1 web shell #app CSS, #2 karplus <1 cent tuning & modal non-clipping & biquad fast-path, #3 SoundBank<->shot 1:1 parity, #4 DiscreteBinding.value, #5 serveLanRoom >16KB payload, #6 tilemap zero BindGroup warning & preview2d renderer", async () => {
+    // #1: cli/web.ts default HTML shell keeps #app fixed/transparent/pointer-events:none AND isolates body with body>canvas at z-index:-1 so canvas NEVER covers #app HUD!
+    const html = renderAppHtml({ title: "Test", entry: "src/main.ts", outDir: "dist", lang: "en", port: 5173 });
+    expect(html).not.toContain("html,body,#app{");
+    expect(html).toContain("body{isolation:isolate;}");
+    expect(html).toContain(":where(#app){position:fixed;inset:0;");
+    expect(html).toContain("background:transparent;pointer-events:none;");
+    expect(html).toContain(":where(#app>*){pointer-events:auto;}");
+    expect(html).toContain(":where(body>canvas){position:fixed;inset:0;z-index:-1;}");
+
+    // #2a: Karplus-Strong fractional all-pass tuning < 1 cent at BOTH 24 kHz and 44.1 kHz!
+    for (const sr of [24_000, 44_100]) {
+      for (const freq of [220, 440, 659.255, 880]) {
+        const pcm = renderSoundPcm(
+          { layers: [{ karplus: { freq, damping: 0.05, brightness: 0.9 }, duration: 0.5, rise: 0, decay: 0, sustain: 1, release: 0, gain: 1 }] },
+          sr,
+          7,
+        );
+        const measured = estimatePitchHz(pcm, sr, freq);
+        const cents = Math.abs(1200 * Math.log2(measured / freq));
+        expect(cents).toBeLessThan(1.0);
+      }
+    }
+
+    // #2b: Modal exciteNoise stays scale-invariant across mode amp scales & never clips 1.0! + #2c: Biquad constant-cutoff matches cutTo===cutFrom bit-identically!
+    const modalBig = renderSoundPcm(
+      {
+        layers: [{
+          modal: { modes: [{ freq: 440, amp: 1, decaySec: 0.2 }, { freq: 880, amp: 0.8, decaySec: 0.15 }], exciteNoise: 2.5 },
+          duration: 0.15, rise: 0, decay: 0, sustain: 1, release: 0, gain: 1,
+        }],
+      },
+      24_000,
+      3,
+    );
+    const modalScaled = renderSoundPcm(
+      {
+        layers: [{
+          modal: { modes: [{ freq: 440, amp: 0.05, decaySec: 0.2 }, { freq: 880, amp: 0.04, decaySec: 0.15 }], exciteNoise: 2.5 },
+          duration: 0.15, rise: 0, decay: 0, sustain: 1, release: 0, gain: 1,
+        }],
+      },
+      24_000,
+      3,
+    );
+    const modalPeak = modalBig.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    expect(modalPeak).toBeGreaterThan(0.1);
+    expect(modalPeak).toBeLessThanOrEqual(1.0);
+    expect(Array.from(modalBig)).toEqual(Array.from(modalScaled)); // scale-invariant!
+
+    const bqA = renderSoundPcm({ layers: [{ osc: { wave: "sawtooth", freqFrom: 220 }, filter: { type: "lowpass", cutFrom: 900, q: 1.5 }, duration: 0.08 }] }, 22_050, 9);
+    const bqB = renderSoundPcm({ layers: [{ osc: { wave: "sawtooth", freqFrom: 220 }, filter: { type: "lowpass", cutFrom: 900, cutTo: 900, q: 1.5 }, duration: 0.08 }] }, 22_050, 9);
+    expect(Array.from(bqA)).toEqual(Array.from(bqB));
+
+    // #3: 1:1 parity SoundBank <-> kairos shot (buses, masterGain, reverbTimeSec, seed + deterministic pitchJitter/gainJitter in mixSoundTrackPcm)
+    const defs: Readonly<Record<string, SoundDef>> = {
+      pluck: {
+        bus: "sfx",
+        minGapSec: 0.05,
+        pitchJitter: 0.15,
+        gainJitter: 0.25,
+        reverbSend: 0.4,
+        layers: [{ osc: { wave: "sine", freqFrom: 440 }, duration: 0.08, rise: 0, sustain: 1, release: 0, gain: 0.5 }],
+      },
+      pure: {
+        pitchJitter: 0,
+        gainJitter: 0,
+        layers: [{ osc: { wave: "sine", freqFrom: 330 }, duration: 0.08, rise: 0, sustain: 1, release: 0, gain: 0.5 }],
+      },
+    };
+    const rec = makeSoundRecorder(defs, {
+      buses: { sfx: { gain: 0.5, hpfHz: 100 }, master: { gain: 0.8 } },
+      masterGain: 0.75,
+      reverbTimeSec: 0.9,
+      seed: 42,
+    });
+    rec.play("pluck", { gain: 0.9 });
+    rec.play("pluck", { gain: 0.9 }); // dropped by minGapSec (matches live SoundBank!)
+    rec.advance(0.06);
+    rec.play("pluck", { gain: 0.9 }); // allowed after 0.06 >= 0.05!
+    rec.advance(0.09);
+    const track = rec.toTrack(22_050);
+    expect(track.events.length).toBe(2);
+    expect(track.buses?.sfx?.gain).toBe(0.5);
+    expect(track.buses?.sfx?.hpfHz).toBe(100);
+    expect(track.masterGain).toBe(0.75);
+    expect(track.reverbTimeSec).toBe(0.9);
+    expect(track.seed).toBe(42);
+
+    const extracted = extractShotAudio({ audio: track });
+    expect(extracted?.buses?.sfx?.gain).toBe(0.5);
+    expect(extracted?.masterGain).toBe(0.75);
+    expect(extracted?.reverbTimeSec).toBe(0.9);
+    expect(extracted?.seed).toBe(42);
+
+    const mixSeed1A = mixSoundTrackPcm(defs, [{ id: "pluck", atSec: 0 }], 0.12, { sampleRate: 22_050, seed: 11, masterGain: 0.8 });
+    const mixSeed1B = mixSoundTrackPcm(defs, [{ id: "pluck", atSec: 0 }], 0.12, { sampleRate: 22_050, seed: 11, masterGain: 0.8 });
+    const mixSeed2 = mixSoundTrackPcm(defs, [{ id: "pluck", atSec: 0 }], 0.12, { sampleRate: 22_050, seed: 99, masterGain: 0.8 });
+    const mixQuiet = mixSoundTrackPcm(defs, [{ id: "pure", atSec: 0 }], 0.1, { sampleRate: 22_050, seed: 5, masterGain: 0.25 });
+    const mixLoud = mixSoundTrackPcm(defs, [{ id: "pure", atSec: 0 }], 0.1, { sampleRate: 22_050, seed: 5, masterGain: 0.75 });
+    const mixDefault = mixSoundTrackPcm(defs, [{ id: "pure", atSec: 0 }], 0.1, { sampleRate: 22_050, seed: 5 });
+    const mix85 = mixSoundTrackPcm(defs, [{ id: "pure", atSec: 0 }], 0.1, { sampleRate: 22_050, seed: 5, masterGain: 0.85 });
+    expect(Array.from(mixDefault.left)).toEqual(Array.from(mix85.left)); // default masterGain === 0.85 matches live SoundBank!
+    expect(Array.from(mixSeed1A.left)).toEqual(Array.from(mixSeed1B.left)); // deterministic!
+    expect(Array.from(mixSeed1A.left)).not.toEqual(Array.from(mixSeed2.left)); // jitter applied!
+    const peakQ = mixQuiet.left.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    const peakL = mixLoud.left.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    expect(peakL / Math.max(1e-6, peakQ)).toBeCloseTo(3, 1); // masterGain scales cleanly!
+
+    // #4: DiscreteBinding & GamepadButtonBinding carry optional `value` payload without manual keydown handlers!
+    const router = makeInputRouter({
+      controller: controllerId(1),
+      discrete: [{ code: "Digit3", actions: ["pick_card"], value: 2, bufferTicks: 4 }],
+      gamepad: { index: 0, buttons: [{ button: 0, actions: ["pick_card"], value: 7 }] },
+    });
+    router.setKey("Digit3", true, simTick(5));
+    router.setKey("Digit3", false, simTick(6));
+    router.pollGamepad(simTick(7), { axes: [], buttons: [{ pressed: true }] });
+    const drained: Array<{ readonly pressed: boolean; readonly value?: number }> = [];
+    router.drain((env) => {
+      if (env.intent.kind === "discrete") drained.push({ pressed: env.intent.pressed, ...(env.intent.value === undefined ? {} : { value: env.intent.value }) });
+    });
+    expect(drained).toEqual([
+      { pressed: true, value: 2 },
+      { pressed: false, value: 2 },
+      { pressed: true, value: 7 },
+    ]);
+
+    // #5: serveLanRoom default maxPayloadLength (1 MB) handles large (> 24 KB) welcome snapshots cleanly over real localhost WS & rejects NaN/Infinity!
+    const bigHostWorld = createCoopWorld(77);
+    for (let i = 0; i < 450; i += 1) bigHostWorld.spawnPrefab("actor", { x: i + 0.123456, y: 0, z: i * 0.5 + 0.654321 });
+    expect(JSON.stringify(bigHostWorld.save()).length).toBeGreaterThan(24_000);
+    const bigHost = makeNetHost({ world: bigHostWorld, session: testSession, build: "big-1", hashEvery: 4 });
+    expect(() => serveLanRoom({ host: bigHost, port: 0, maxPayloadLength: Number.NaN })).toThrow(RangeError);
+    expect(() => serveLanRoom({ host: bigHost, port: 0, maxPayloadLength: Number.POSITIVE_INFINITY })).toThrow(RangeError);
+    const bigLan = serveLanRoom({ host: bigHost, hostname: "127.0.0.1", port: 0, fixedDtSec: 1 / 120 });
+    const bigClientWorld = createCoopWorld(1);
+    try {
+      const conn = await new Promise<{ readonly client: NetClient; readonly ws: WebSocket }>((ok, fail) => {
+        const ws = new WebSocket(bigLan.url);
+        const client = makeNetClient({ world: bigClientWorld, session: testSession, build: "big-1", send: (d) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); } });
+        ws.addEventListener("open", () => { client.open(); ok({ client, ws }); }, { once: true });
+        ws.addEventListener("message", (ev) => { if (typeof ev.data === "string") client.receive(ev.data); });
+        ws.addEventListener("error", () => { fail(new Error("WebSocket error")); }, { once: true });
+      });
+      await pump(10, () => { conn.client.advance(); });
+      expect(conn.client.status).toBe("ready");
+      bigLan.stop();
+      await waitMs(25);
+      while (conn.client.advance() > 0) { /* drain */ }
+      expect(bigClientWorld.snapshot().stateHash).toBe(bigHostWorld.snapshot().stateHash);
+      conn.ws.close();
+    } finally {
+      bigLan.stop();
+    }
+
+    // #6: tilemap.dispose() & atlas-first / view-first teardown detach shader BindGroup BEFORE TextureSource emits "change" (0 BindGroup warnings!) + preview.ts passes kr.renderer!
+    const fakeGpuRenderer = { name: "webgpu" };
+    // Order A: normal dispose then atlas.destroy
+    const a1 = new BufferImageSource({ resource: new Uint8Array(16 * 16 * 4).fill(255), width: 16, height: 16, format: "rgba8unorm" });
+    const t1 = makeTilemap2d({ cols: 2, rows: 2, tileSize: 16, atlas: a1, tiles: new Uint16Array([1, 1, 1, 1]) });
+    t1.attach(fakeGpuRenderer);
+    expect(a1.listeners("change").length).toBeGreaterThan(0);
+    t1.dispose();
+    expect(a1.listeners("change").length).toBe(0);
+    a1.destroy();
+
+    // Order B: atlas destroyed BEFORE tm.dispose -> "destroy" detaches shader BEFORE "change" fires!
+    const a2 = new BufferImageSource({ resource: new Uint8Array(16 * 16 * 4).fill(255), width: 16, height: 16, format: "rgba8unorm" });
+    const t2 = makeTilemap2d({ cols: 2, rows: 2, tileSize: 16, atlas: a2, tiles: new Uint16Array([1, 1, 1, 1]) });
+    t2.attach(fakeGpuRenderer);
+    a2.destroy();
+    expect(a2.listeners("change").length).toBe(0);
+    t2.dispose();
+
+    // Order C: view destroyed by parent Container BEFORE tm.dispose (the exact order in preview/stage teardown!)
+    const a3 = new BufferImageSource({ resource: new Uint8Array(16 * 16 * 4).fill(255), width: 16, height: 16, format: "rgba8unorm" });
+    const t3 = makeTilemap2d({ cols: 2, rows: 2, tileSize: 16, atlas: a3, tiles: new Uint16Array([1, 1, 1, 1]) });
+    t3.attach(fakeGpuRenderer);
+    t3.view.destroy();
+    expect(a3.listeners("change").length).toBe(0);
+    a3.destroy();
+    t3.dispose();
+
+    const previewSrc = readFileSync(resolve(import.meta.dir, "../src/cli/preview.ts"), "utf8");
+    expect(previewSrc).toContain("view2d(kr.renderer)");
   });
 });

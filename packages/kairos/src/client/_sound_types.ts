@@ -194,6 +194,10 @@ export interface SoundTrackData {
   readonly listeners?: ReadonlyArray<SoundTrackListenerSample>;
   readonly durationSec?: number;
   readonly sampleRate?: number;
+  readonly buses?: Readonly<Partial<Record<SoundBusId, BusConfig>>>;
+  readonly masterGain?: number;
+  readonly reverbTimeSec?: number;
+  readonly seed?: number;
 }
 
 export interface SoundSink {
