@@ -39,12 +39,6 @@ export interface ContactConfirmed {
   readonly tick: SimTick;
 }
 
-function assertFiniteVec3(v: Vec3, label: string): void {
-  if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) {
-    throw new RangeError(`Non-finite ${label} in CuePayload`);
-  }
-}
-
 export function cueBinding(
   trigger: CueTrigger,
   key: string,
@@ -60,22 +54,4 @@ export function cueBinding(
   return socket === undefined
     ? { trigger, key, cueId }
     : { trigger, key, cueId, socket };
-}
-
-export function emitCue(binding: CueBinding, payload: CuePayload): CueEmission {
-  if (binding.cueId.trim().length === 0) {
-    throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
-  }
-  if (payload.key.trim().length === 0) {
-    throw new RangeError(`Invalid CuePayload key: "${payload.key}"`);
-  }
-  if (payload.point !== undefined) {
-    assertFiniteVec3(payload.point, "point");
-  }
-  if (payload.normal !== undefined) {
-    assertFiniteVec3(payload.normal, "normal");
-  }
-  return binding.socket === undefined
-    ? { cueId: binding.cueId, trigger: binding.trigger, payload }
-    : { cueId: binding.cueId, trigger: binding.trigger, socket: binding.socket, payload };
 }

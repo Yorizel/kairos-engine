@@ -54,12 +54,14 @@ describe("@kairos/oxlint", () => {
     expect(good.exitCode).toBe(0);
   });
 
-  test("rejects mutable module-level bindings, static fields, and module containers in sim/", () => {
+  test("rejects mutable bindings, static fields, containers, [] and {} at module top-level in sim/", () => {
     const bad = lintSnippet(
       "packages/kairos/src/sim/state.ts",
       [
         "export let counter = 0;",
         "export const cache = new Map<number, number>();",
+        "export const arr = [];",
+        "export const obj = {};",
         "export class Holder { static count = 0; }",
         "if (counter === 0) { var hoisted = 1; void hoisted; }",
       ].join("\n"),
@@ -69,7 +71,7 @@ describe("@kairos/oxlint", () => {
 
     const good = lintSnippet(
       "packages/kairos/src/sim/pure.ts",
-      "export const LIMIT = 64;\nexport function sum(n: number): number { let acc = 0; for (let i = 0; i < n; i += 1) { acc += i; } return acc; }\n",
+      "export const LIMIT = 64;\nexport const Ns = { add: (a: number, b: number): number => a + b };\n",
     );
     expect(good.exitCode).toBe(0);
   });
@@ -92,15 +94,15 @@ describe("@kairos/oxlint", () => {
     expect(good.exitCode).toBe(0);
   });
 
-  test("rejects Effect.* and Schema.decode* in hot loops including class arrow fields and computed keys", () => {
+  test("rejects Effect.* and Schema.decode* in tick/step/onFrame/run hot loops", () => {
     const bad = lintSnippet(
       "packages/kairos/src/sim/loop.ts",
       [
         "declare const Effect: { gen(fn: () => Generator<never, void>): void; succeed<A>(a: A): A };",
         "declare const Schema: { decodeUnknownSync(v: unknown): unknown };",
+        "export const sys = { run(): void { Effect.succeed(1); } };",
         "export class Engine {",
         "  step = (input: unknown): void => {",
-        "    Effect.succeed(1);",
         "    Schema.decodeUnknownSync(input);",
         "  };",
         '  ["tick"](): void { Effect.gen(function* () {}); }',
@@ -115,13 +117,13 @@ describe("@kairos/oxlint", () => {
       [
         "declare const Effect: { sync<A>(fn: () => A): A };",
         "export function step(x: number): number { return x + 1; }",
-        "export function runRoom(): number { return Effect.sync(() => step(1)); }",
+        "export function makeService(): number { return Effect.sync(() => step(1)); }",
       ].join("\n"),
     );
     expect(good.exitCode).toBe(0);
   });
 
-  test("rejects game-genre jargon in identifiers, strings, templates, and onHit/onCast pairs", () => {
+  test("rejects genre jargon in packages/kairos core ONLY, allowing it in external game repos", () => {
     const bad = lintSnippet(
       "packages/kairos/src/protocol/bad.ts",
       [
@@ -133,6 +135,12 @@ describe("@kairos/oxlint", () => {
     );
     expect(bad.exitCode).not.toBe(0);
     expect(bad.output).toContain("no-domain-jargon");
+
+    const gameCode = lintSnippet(
+      "games/pathless-heaven/src/sim/fighter.ts",
+      'export const maxHp = 100;\nexport const bossPhase = "phase_1";\n',
+    );
+    expect(gameCode.exitCode).toBe(0);
 
     const good = lintSnippet(
       "packages/kairos/src/protocol/good.ts",

@@ -28,13 +28,13 @@ Todas coexistem no único `World` síncrono (`world.ts`), sem criar 7 `Context.S
 
 | # | Primitiva | Arquivo(s) | Escopo Enxuto (POC v0.1) |
 |---|---|---|---|
-| 1 | **World (ECS SoA)** | `columns.ts`, `world.ts`, `plugin.ts`, `room.ts` | Colunas SoA (`Col.f32/f64/i32/u32/u16/u8/entity/vec3/bitset64/tag/sparse`), `Component.define` (getters lazy `jsonSchema`/`arbitrary`), `DenseSlot` + `ChunkView` (`Readonly`/`Write`), `System.define` (`NoInfer<ValidateDisjoint<Owns, Reads>>`), `Plugin.make` + `PluginRegistry`, `TickEvents`, `Outbox`, e `Room` (`Context.Service`). |
-| 2 | **SimClock** | `clock.ts` | `fixedDt` imutável, `timeScale`, `RngStream` determinístico, `WakeHeap`. |
-| 3 | **SpatialFrame** | `spatial.ts` | `SectorCoord` (512 m), `FrameHierarchy` + `SocketId`, queries `SpatialVolume` com `PhaseMask` obrigatório, `RewindLog` opt-in (32 B/entidade). |
-| 4 | **TagSystem** | `tags.ts` | `TagGraph` DAG (via `effect/Graph`) compilado em bitsets, `RefTagSet` (`u16` ref-count + `TagLease`), `TagQuery`, `InteractionRule`. |
-| 5 | **StatGraph** | `stats.ts` | DAG topológico (`effect/Graph.topo`), pipeline determinístico (`Base+Local → Flat → Gain/Convert c/ oversubscription → Sum(Inc) → Prod(More) → Override/Clamp`), SoA quente + `explain(entity, stat, topN)` frio. |
-| 6 | **ActionRuntime** | `actions.ts` | `ActionGraph`, `ActionPatch`, `Timeline` com `ActiveWindow [fromTick, toTick]` (auto-cleanup garantido em cancel/interrupção). |
-| 7 | **IntentScheduler** | `intents.ts` | `IntentBuffer` determinístico, `SequenceGraph`, `LaneScheduler`, `possess(controller, entity)` $O(1)$. |
+| 1 | **World (ECS SoA)** | `columns.ts`, `world.ts`, `plugin.ts`, `room.ts` | Colunas SoA (`Col.f32/f64/i32/u32/u16/u8/entity/vec3/bitset64/tag/sparse`), `Component.define` (schemas limitados + getters lazy `jsonSchema`/`arbitrary`), `DenseSlot` + views dinâmicas, `System.define` (`NoInfer<ValidateDisjoint<Owns, Reads>>`), `Plugin.make` declarativo em `makeWorld({ plugins })`, `WindowEventView`, `CueQueue` e `Room` (`Context.Service` c/ `Layer.sync`). |
+| 2 | **SimClock** | `clock.ts` | `fixedDt` e `seed` imutáveis, `timeScale`, `RngStream` determinístico, `WakeHeap` `u32`. |
+| 3 | **SpatialFrame** | `spatial.ts` | `SectorCoord` (512 m, 0-alloc inline), hierarquia achatada + `SocketId`, `queryContacts`/`queryShapeContacts` com `PhaseMask` obrigatório e scratch interno auto-expansível. |
+| 4 | **TagSystem** | `tags.ts` | `TagGraph` DAG (via `effect/Graph.dfs`) compilado em bitsets, `RefTagSet` (`u16` ref-count + `TagLease` c/ geração), `TagQuery` opcional, `InteractionRule`. |
+| 5 | **StatGraph** | `stats.ts` | DAG topológico (`effect/Graph.topo` + alcançabilidade real), pipeline unificado `Base+Local → Flat → Convert/Gain → Inc → More → Override/Clamp`, SoA indexado $O(V+E+|mods|)$ + `explain` com fontes reais e `convertOut`. |
+| 6 | **ActionRuntime** | `actions.ts` | `ActionTable`, `ActionPatch`, `ActiveWindow [fromTick, toTick]` com `grantTags` auto-revogáveis e `blockedByTags`. |
+| 7 | **IntentScheduler** | `intents.ts` | Fila global determinística `(tick, controller, seq)`, `SequenceGraph` ($O(1)$ `has`/`canFollow`/`nextOf`), `tickIntents` (analog/lineDrag/discrete), `possess(controller, entity)` $O(1)$. |
 
 ---
 

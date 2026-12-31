@@ -1,4 +1,4 @@
-// ReadonlySnapshot — Non-owning SoA read view (never exposes raw `.buffer`) + deterministic FNV-1a StateHash.
+// ReadonlySnapshot — Non-owning SoA read view (never exposes raw `.buffer`) + streaming FNV-1a StateHash.
 
 import { stateHash, type SimTick, type StateHash } from "./ids.ts";
 
@@ -41,24 +41,29 @@ export function readonlyNumericView(source: NumericTypedArray, count = source.le
   };
 }
 
-const FNV_OFFSET_BASIS = 0x811c9dc5;
+export const FNV_OFFSET_BASIS = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
 const U32_MOD = 0x1_0000_0000;
 const QUIET_NAN_LO = 0x0000_0000;
 const QUIET_NAN_HI = 0x7ff8_0000;
 
-function fnvMixByte(hash: number, byte: number): number {
+export function fnvMixByte(hash: number, byte: number): number {
   return Math.imul(hash ^ (byte & 0xff), FNV_PRIME) >>> 0;
 }
 
-function fnvMixU32(hash: number, value: number): number {
+export function fnvMixU32(hash: number, value: number): number {
   let h = fnvMixByte(hash, value & 0xff);
   h = fnvMixByte(h, (value >>> 8) & 0xff);
   h = fnvMixByte(h, (value >>> 16) & 0xff);
   return fnvMixByte(h, (value >>> 24) & 0xff);
 }
 
-function fnvMixString(hash: number, text: string): number {
+export function fnvMixU53(hash: number, value: number): number {
+  const h = fnvMixU32(hash, value % U32_MOD);
+  return fnvMixU32(h, Math.floor(value / U32_MOD));
+}
+
+export function fnvMixString(hash: number, text: string): number {
   let h = fnvMixU32(hash, text.length);
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -68,11 +73,21 @@ function fnvMixString(hash: number, text: string): number {
   return h;
 }
 
+export function fnvMixF64(hash: number, value: number, scratch: DataView): number {
+  if (Number.isNaN(value)) {
+    return fnvMixU32(fnvMixU32(hash, QUIET_NAN_LO), QUIET_NAN_HI);
+  }
+  const normalized = Object.is(value, -0) ? 0 : value;
+  scratch.setFloat64(0, normalized, true);
+  return fnvMixU32(fnvMixU32(hash, scratch.getUint32(0, true)), scratch.getUint32(4, true));
+}
+
 export function hashSnapshotViews(
   tick: SimTick,
   entityCount: number,
   entities: ReadonlyNumericView,
   columns: Readonly<Record<string, ReadonlyNumericView>>,
+  extraHash = FNV_OFFSET_BASIS,
 ): StateHash {
   if (!Number.isInteger(entityCount) || entityCount < 0 || entityCount > entities.length) {
     throw new RangeError(
@@ -81,11 +96,8 @@ export function hashSnapshotViews(
   }
 
   const f64Scratch = new DataView(new ArrayBuffer(8));
-  let h = FNV_OFFSET_BASIS;
-  const tickLo = tick % U32_MOD;
-  const tickHi = Math.floor(tick / U32_MOD);
-  h = fnvMixU32(h, tickLo);
-  h = fnvMixU32(h, tickHi);
+  let h = fnvMixU32(FNV_OFFSET_BASIS, extraHash >>> 0);
+  h = fnvMixU53(h, tick);
   h = fnvMixU32(h, entityCount);
 
   for (let i = 0; i < entityCount; i += 1) {
@@ -101,16 +113,7 @@ export function hashSnapshotViews(
     h = fnvMixString(h, name);
     h = fnvMixU32(h, view.length);
     for (let i = 0; i < view.length; i += 1) {
-      const value = view.get(i);
-      if (Number.isNaN(value)) {
-        h = fnvMixU32(h, QUIET_NAN_LO);
-        h = fnvMixU32(h, QUIET_NAN_HI);
-      } else {
-        const normalized = Object.is(value, -0) ? 0 : value;
-        f64Scratch.setFloat64(0, normalized, true);
-        h = fnvMixU32(h, f64Scratch.getUint32(0, true));
-        h = fnvMixU32(h, f64Scratch.getUint32(4, true));
-      }
+      h = fnvMixF64(h, view.get(i), f64Scratch);
     }
   }
 

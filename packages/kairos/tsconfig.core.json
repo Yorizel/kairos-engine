@@ -6,6 +6,7 @@
   },
   "include": [
     "src/protocol/**/*.ts",
-    "src/sim/**/*.ts"
+    "src/sim/**/*.ts",
+    "src/testing/**/*.ts"
   ]
 }

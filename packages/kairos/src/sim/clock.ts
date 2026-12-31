@@ -1,6 +1,7 @@
-// kairos/sim/clock — SimClock, deterministic RngStream, zero-alloc u32 WakeHeap.
+// kairos/sim/clock — SimClock (immutable fixedDt + seed), deterministic RngStream, zero-alloc u32 WakeHeap.
 
 import { isSimTick, nextTick, simTick, type SimTick } from "../protocol/ids.ts";
+import { fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53 } from "../protocol/snapshot.ts";
 
 export interface RngStream {
   readonly name: string;
@@ -14,16 +15,19 @@ export interface WakeHeap {
   readonly size: number;
   schedule(id: number, tick: SimTick): void;
   drainDue(now: SimTick, outIds: Uint32Array): number;
+  hashState(h: number, scratch: DataView): number;
 }
 
 export interface SimClock {
   readonly fixedDt: number;
+  readonly seed: number;
   timeScale: number;
   readonly effectiveDt: number;
   readonly tick: SimTick;
   stream(name: string): RngStream;
   readonly wakes: WakeHeap;
   advance(): SimTick;
+  hashState(h: number, scratch: DataView): number;
 }
 
 const MAX_U32 = 0xffff_ffff;
@@ -88,19 +92,14 @@ export function makeWakeHeap(capacity: number): WakeHeap {
   function less(i: number, j: number): boolean {
     const ti = ticks[i] ?? 0;
     const tj = ticks[j] ?? 0;
-    if (ti !== tj) {
-      return ti < tj;
-    }
-    return (ids[i] ?? 0) < (ids[j] ?? 0);
+    return ti !== tj ? ti < tj : (ids[i] ?? 0) < (ids[j] ?? 0);
   }
 
   function siftUp(index: number): void {
     let i = index;
     while (i > 0) {
       const parent = (i - 1) >> 1;
-      if (!less(i, parent)) {
-        break;
-      }
+      if (!less(i, parent)) break;
       swap(i, parent);
       i = parent;
     }
@@ -112,15 +111,9 @@ export function makeWakeHeap(capacity: number): WakeHeap {
       const left = i * 2 + 1;
       const right = left + 1;
       let smallest = i;
-      if (left < size && less(left, smallest)) {
-        smallest = left;
-      }
-      if (right < size && less(right, smallest)) {
-        smallest = right;
-      }
-      if (smallest === i) {
-        break;
-      }
+      if (left < size && less(left, smallest)) smallest = left;
+      if (right < size && less(right, smallest)) smallest = right;
+      if (smallest === i) break;
       swap(i, smallest);
       i = smallest;
     }
@@ -162,6 +155,23 @@ export function makeWakeHeap(capacity: number): WakeHeap {
       }
       return written;
     },
+    hashState(h: number, scratch: DataView): number {
+      let acc = fnvMixU32(h, size);
+      if (size === 0) return acc;
+      const order: number[] = [];
+      for (let i = 0; i < size; i += 1) order.push(i);
+      order.sort((a, b) => {
+        const ta = ticks[a] ?? 0;
+        const tb = ticks[b] ?? 0;
+        if (ta !== tb) return ta - tb;
+        return (ids[a] ?? 0) - (ids[b] ?? 0);
+      });
+      for (const idx of order) {
+        acc = fnvMixU32(acc, ids[idx] ?? 0);
+        acc = fnvMixF64(acc, ticks[idx] ?? 0, scratch);
+      }
+      return acc;
+    },
   };
 }
 
@@ -178,6 +188,7 @@ export function makeSimClock(options: SimClockOptions): SimClock {
   if (!Number.isInteger(options.seed)) {
     throw new RangeError(`Invalid SimClock seed: ${String(options.seed)}`);
   }
+  const normalizedSeed = options.seed >>> 0;
   const streams = new Map<string, RngStream>();
   const wakes = makeWakeHeap(options.wakeCapacity ?? 256);
   let tick = simTick(0);
@@ -185,6 +196,7 @@ export function makeSimClock(options: SimClockOptions): SimClock {
 
   return {
     fixedDt: options.fixedDt,
+    seed: normalizedSeed,
     get timeScale(): number {
       return scale;
     },
@@ -202,10 +214,8 @@ export function makeSimClock(options: SimClockOptions): SimClock {
     },
     stream(name: string): RngStream {
       const existing = streams.get(name);
-      if (existing !== undefined) {
-        return existing;
-      }
-      const created = makeRngStream(name, options.seed);
+      if (existing !== undefined) return existing;
+      const created = makeRngStream(name, normalizedSeed);
       streams.set(name, created);
       return created;
     },
@@ -213,6 +223,23 @@ export function makeSimClock(options: SimClockOptions): SimClock {
     advance(): SimTick {
       tick = nextTick(tick);
       return tick;
+    },
+    hashState(h: number, scratch: DataView): number {
+      let acc = fnvMixU53(h, tick);
+      acc = fnvMixU32(acc, normalizedSeed);
+      acc = fnvMixF64(acc, options.fixedDt, scratch);
+      acc = fnvMixF64(acc, scale, scratch);
+      acc = wakes.hashState(acc, scratch);
+      const names = Array.from(streams.keys()).sort();
+      acc = fnvMixU32(acc, names.length);
+      for (const name of names) {
+        const s = streams.get(name);
+        if (s !== undefined) {
+          acc = fnvMixString(acc, name);
+          acc = fnvMixU32(acc, s.state());
+        }
+      }
+      return acc;
     },
   };
 }

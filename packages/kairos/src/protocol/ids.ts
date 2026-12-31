@@ -1,4 +1,5 @@
 // kairos/protocol/ids — Branded IDs (zero `as`, zero `any`, zero `!`) and `lit`.
+// EntityId and ControllerId are strictly >= 1 so sentinel 0 never collides with live IDs.
 
 export const lit = <const T>(value: T): T => value;
 
@@ -26,20 +27,23 @@ function isU32(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= MAX_U32;
 }
 
+function isPositiveU32(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= MAX_U32;
+}
+
 function normalizeZero(value: number): number {
   return Object.is(value, -0) ? 0 : value;
 }
 
 export function isEntityId(value: number): value is EntityId {
-  return isU32(value);
+  return isPositiveU32(value);
 }
 
 export function entityId(value: number): EntityId {
-  const normalized = normalizeZero(value);
-  if (!isEntityId(normalized)) {
+  if (!isEntityId(value)) {
     throw new RangeError(`Invalid EntityId: ${String(value)}`);
   }
-  return normalized;
+  return value;
 }
 
 export function isSimTick(value: number): value is SimTick {
@@ -73,15 +77,14 @@ export function socketId(value: string): SocketId {
 }
 
 export function isControllerId(value: number): value is ControllerId {
-  return isU32(value);
+  return isPositiveU32(value);
 }
 
 export function controllerId(value: number): ControllerId {
-  const normalized = normalizeZero(value);
-  if (!isControllerId(normalized)) {
+  if (!isControllerId(value)) {
     throw new RangeError(`Invalid ControllerId: ${String(value)}`);
   }
-  return normalized;
+  return value;
 }
 
 export function isSeqNo(value: number): value is SeqNo {

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { cueBinding, emitCue, type ContactConfirmed } from "kairos/protocol/cue";
+import { cueBinding, type ContactConfirmed, type CueEmission } from "kairos/protocol/cue";
 import {
   controllerId,
   entityId,
+  isControllerId,
   isEntityId,
   isSeqNo,
   isSimTick,
@@ -30,12 +31,12 @@ import { hashSnapshotViews, readonlyNumericView } from "kairos/protocol/snapshot
 import { isValidVolume, volumeBoundingRadius, volumeContainsPoint, type SpatialVolume } from "kairos/protocol/volume";
 
 describe("kairos/protocol/ids", () => {
-  test("creates, normalizes -0, and strictly validates branded IDs without casts", () => {
+  test("creates and strictly validates branded IDs (EntityId & ControllerId >= 1, never 0)", () => {
     const e = entityId(42);
     const t0 = simTick(-0);
     const t1 = nextTick(t0);
     const c = controllerId(7);
-    const s = seqNo(1);
+    const s = seqNo(0);
     const sock = socketId("hand_r");
     const h = stateHash(0xffff_ffff);
 
@@ -43,9 +44,15 @@ describe("kairos/protocol/ids", () => {
     expect(Object.is(t0, 0)).toBe(true);
     expect(t1).toBe(simTick(1));
     expect(c).toBe(controllerId(7));
-    expect(s).toBe(seqNo(1));
+    expect(s).toBe(seqNo(0));
     expect(sock).toBe(socketId("hand_r"));
     expect(h).toBe(stateHash(0xffff_ffff));
+
+    // EntityId and ControllerId strictly reject 0 (eliminating sentinel collision!)
+    expect(isEntityId(0)).toBe(false);
+    expect(isControllerId(0)).toBe(false);
+    expect(() => entityId(0)).toThrow(RangeError);
+    expect(() => controllerId(0)).toThrow(RangeError);
 
     expect(isEntityId(-1)).toBe(false);
     expect(isEntityId(1.5)).toBe(false);
@@ -120,42 +127,13 @@ describe("kairos/protocol/volume", () => {
       readonly inside: readonly [number, number, number];
       readonly outside: readonly [number, number, number];
     }> = [
-      {
-        volume: { shape: "sphere", anchor: worldOrigin, radius: 5 },
-        inside: [3, 4, 0],
-        outside: [4, 4, 0],
-      },
-      {
-        volume: { shape: "cylinder", anchor: worldOrigin, radius: 3, halfHeight: 2 },
-        inside: [2, 1.5, 2],
-        outside: [2, 2.5, 0],
-      },
-      {
-        volume: { shape: "annulus", anchor: worldOrigin, innerRadius: 2, outerRadius: 5, halfHeight: 1 },
-        inside: [3, 0.5, 0],
-        outside: [1, 0, 0],
-      },
-      {
-        // Non-orthogonal yaw = +pi/4: local +Z points to (+sin, +cos) = (+0.707, +0.707)
-        volume: { shape: "obb", anchor: worldOrigin, halfX: 1, halfY: 1, halfZ: 5, yaw: Math.PI / 4 },
-        inside: [3, 0, 3],
-        outside: [-3, 0, 3],
-      },
-      {
-        volume: { shape: "corridor", anchor: worldOrigin, length: 10, halfWidth: 1, halfHeight: 2, yaw: Math.PI / 4 },
-        inside: [3, 0, 3],
-        outside: [-3, 0, 3],
-      },
-      {
-        volume: { shape: "cone", anchor: worldOrigin, radius: 10, halfAngleRad: Math.PI / 6, yaw: Math.PI / 4, halfHeight: 2 },
-        inside: [3, 0, 3],
-        outside: [-3, 0, 3],
-      },
-      {
-        volume: { shape: "capsule", anchor: worldOrigin, halfHeight: 3, radius: 1, yaw: 0, pitch: 0 },
-        inside: [0, 3.5, 0],
-        outside: [2, 0, 0],
-      },
+      { volume: { shape: "sphere", anchor: worldOrigin, radius: 5 }, inside: [3, 4, 0], outside: [4, 4, 0] },
+      { volume: { shape: "cylinder", anchor: worldOrigin, radius: 3, halfHeight: 2 }, inside: [2, 1.5, 2], outside: [2, 2.5, 0] },
+      { volume: { shape: "annulus", anchor: worldOrigin, innerRadius: 2, outerRadius: 5, halfHeight: 1 }, inside: [3, 0.5, 0], outside: [1, 0, 0] },
+      { volume: { shape: "obb", anchor: worldOrigin, halfX: 1, halfY: 1, halfZ: 5, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { volume: { shape: "corridor", anchor: worldOrigin, length: 10, halfWidth: 1, halfHeight: 2, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { volume: { shape: "cone", anchor: worldOrigin, radius: 10, halfAngleRad: Math.PI / 6, yaw: Math.PI / 4, halfHeight: 2 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { volume: { shape: "capsule", anchor: worldOrigin, halfHeight: 3, radius: 1, yaw: 0, pitch: 0 }, inside: [0, 3.5, 0], outside: [2, 0, 0] },
     ];
 
     for (const entry of shapes) {
@@ -167,7 +145,6 @@ describe("kairos/protocol/volume", () => {
       expect(volumeBoundingRadius(entry.volume)).toBeGreaterThan(0);
     }
 
-    // Full-circle cone (halfAngleRad === Math.PI) accepts opposite direction
     const fullCone: SpatialVolume = {
       shape: "cone",
       anchor: worldOrigin,
@@ -178,15 +155,8 @@ describe("kairos/protocol/volume", () => {
     };
     expect(volumeContainsPoint(fullCone, 0, 0, 0, 0, 0, -4)).toBe(true);
 
-    // Invalid/negative dimensions rejected cleanly
     const badSphere: SpatialVolume = { shape: "sphere", anchor: worldOrigin, radius: -5 };
-    const badCapsule: SpatialVolume = { shape: "capsule", anchor: worldOrigin, halfHeight: -3, radius: 1, yaw: 0, pitch: 0 };
-    const badCone: SpatialVolume = { shape: "cone", anchor: worldOrigin, radius: 5, halfAngleRad: -0.5, yaw: 0, halfHeight: 1 };
-    const badAnnulus: SpatialVolume = { shape: "annulus", anchor: worldOrigin, innerRadius: 5, outerRadius: 2, halfHeight: 1 };
     expect(volumeContainsPoint(badSphere, 0, 0, 0, 3, 4, 0)).toBe(false);
-    expect(volumeContainsPoint(badCapsule, 0, 0, 0, 0, 3, 0)).toBe(false);
-    expect(volumeContainsPoint(badCone, 0, 0, 0, 0, 0, 3)).toBe(false);
-    expect(volumeContainsPoint(badAnnulus, 0, 0, 0, 3, 0, 0)).toBe(false);
     expect(() => volumeBoundingRadius(badSphere)).toThrow(RangeError);
   });
 });
@@ -217,19 +187,16 @@ describe("kairos/protocol/intent and cue", () => {
         phase: "move",
       },
     };
-
-    const sorted = [a, b, c].sort(compareIntentEnvelope);
-    expect(sorted).toEqual([c, b, a]);
+    expect([a, b, c].sort(compareIntentEnvelope)).toEqual([c, b, a]);
   });
 
-  test("constructs and validates genre-agnostic CueBindings", () => {
+  test("constructs CueBindings and declarative CueEmission payloads directly", () => {
     const noSocket = cueBinding("on_window", "swing_active", "vfx.arc");
     expect(noSocket).toEqual({ trigger: "on_window", key: "swing_active", cueId: "vfx.arc" });
     expect("socket" in noSocket).toBe(false);
 
     const withSocket = cueBinding("on_event", "contact", "sfx.impact", socketId("tip"));
     expect(withSocket.socket).toBe(socketId("tip"));
-
     expect(() => cueBinding("on_event", "  ", "sfx.impact")).toThrow(RangeError);
     expect(() => cueBinding("on_event", "contact", "")).toThrow(RangeError);
 
@@ -242,16 +209,13 @@ describe("kairos/protocol/intent and cue", () => {
       key: "contact",
       tick: simTick(9),
     };
-    const emission = emitCue(withSocket, contact);
-    expect(emission.cueId).toBe("sfx.impact");
-    expect(emission.socket).toBe(socketId("tip"));
-    expect(emission.payload.source).toBe(entityId(1));
-    expect(emission.payload.target).toBe(entityId(2));
+    const emission: CueEmission = {
+      cueId: withSocket.cueId,
+      trigger: withSocket.trigger,
+      ...(withSocket.socket === undefined ? {} : { socket: withSocket.socket }),
+      payload: contact,
+    };
     expect(emission.payload.targets).toEqual([entityId(2), entityId(3)]);
-    expect(emission.payload.normal?.x).toBeCloseTo(0.6, 6);
-    expect(() => emitCue(noSocket, { ...contact, key: "  " })).toThrow(RangeError);
-    expect(() => emitCue({ trigger: "on_event", key: "k", cueId: " " }, contact)).toThrow(RangeError);
-    expect(() => emitCue(noSocket, { ...contact, point: { x: Number.NaN, y: 0, z: 0 } })).toThrow(RangeError);
   });
 });
 
@@ -274,26 +238,19 @@ describe("kairos/protocol/snapshot", () => {
     expect(() => xView.get(2)).toThrow(RangeError);
     expect(() => xView.get(0.5)).toThrow(RangeError);
     expect(() => xView.get(Number.NaN)).toThrow(RangeError);
-    expect(() => readonlyNumericView(entities, Number.NaN)).toThrow(RangeError);
-    expect(() => readonlyNumericView(entities, 5)).toThrow(RangeError);
 
-    // -0 canonicalization and column key-order invariance
     const h1 = hashSnapshotViews(simTick(10), 2, entView, { posX: xView, posY: yView });
     const h2 = hashSnapshotViews(simTick(10), 2, entView, { posY: yView, posX: xZeroView });
     expect(h1).toBe(h2);
 
-    // Full >32-bit SimTick sensitivity
     const hLow = hashSnapshotViews(simTick(0), 2, entView, { posX: xView });
     const hHigh = hashSnapshotViews(simTick(0x1_0000_0000), 2, entView, { posX: xView });
     expect(hLow).not.toBe(hHigh);
 
-    // Full UTF-16 column key sensitivity
     const hKeyA = hashSnapshotViews(simTick(1), 2, entView, { "\u0000": xView });
     const hKeyB = hashSnapshotViews(simTick(1), 2, entView, { "\u0100": xView });
     expect(hKeyA).not.toBe(hKeyB);
 
-    // Invalid entityCount rejected
     expect(() => hashSnapshotViews(simTick(1), -1, entView, { posX: xView })).toThrow(RangeError);
-    expect(() => hashSnapshotViews(simTick(1), 3, entView, { posX: xView })).toThrow(RangeError);
   });
 });

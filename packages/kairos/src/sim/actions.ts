@@ -1,27 +1,30 @@
-// kairos/sim/actions — ActionGraph (effect/Graph), ActionPatch, zero-alloc SoA ActionRuntime with re-entrancy-safe ActiveWindow cleanup.
+// kairos/sim/actions — ActionTable, ActionPatch, ActiveWindow (with declarative grantTags), zero-alloc SoA ActionRuntime.
 
-import { Graph } from "effect";
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
+import { fnvMixF64, fnvMixU32 } from "../protocol/snapshot.ts";
+import { growF64, growU32 } from "./_storage.ts";
 
 export const MAX_ACTION_WINDOWS = 32;
 
 export interface ActiveWindow {
   readonly key: string;
-  readonly exitKey: string;
   readonly fromTick: number;
   readonly toTick: number;
+  readonly grantTags: ReadonlyArray<string>;
 }
 
 export interface ActiveWindowSpec {
   readonly key: string;
   readonly fromTick: number;
   readonly toTick: number;
+  readonly grantTags?: ReadonlyArray<string>;
 }
 
 export interface ActionDef {
   readonly id: string;
   readonly duration: number;
   readonly windows: ReadonlyArray<ActiveWindow>;
+  readonly blockedByTags: ReadonlyArray<string>;
 }
 
 export interface ActionPatch {
@@ -30,30 +33,34 @@ export interface ActionPatch {
   readonly durationDelta: number;
 }
 
-export interface ActionGraph {
+export interface ActionTable {
   readonly actions: ReadonlyArray<ActionDef>;
-  readonly order: ReadonlyArray<string>;
   indexOf(id: string): number;
   has(id: string): boolean;
   action(id: string): ActionDef;
 }
 
 export interface WindowHooks {
-  onEnter(entity: EntityId, actionId: string, key: string, tick: SimTick): void;
-  onExit(entity: EntityId, actionId: string, exitKey: string, tick: SimTick): void;
+  onEnter(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
+  onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
 }
 
 export interface ActionRuntime {
-  readonly graph: ActionGraph;
+  readonly table: ActionTable;
   start(entity: EntityId, actionId: string, tick: SimTick): void;
   cancel(entity: EntityId, tick: SimTick): void;
   advance(tick: SimTick): void;
   isActive(entity: EntityId): boolean;
   activeAction(entity: EntityId): string | undefined;
-  enteredWindows(entity: EntityId): ReadonlyArray<string>;
+  hashState(h: number, entities: Uint32Array, entityCount: number, scratch: DataView): number;
 }
 
-export function defineAction(id: string, duration: number, windows: ReadonlyArray<ActiveWindowSpec>): ActionDef {
+export function defineAction(
+  id: string,
+  duration: number,
+  windows: ReadonlyArray<ActiveWindowSpec>,
+  blockedByTags: ReadonlyArray<string> = [],
+): ActionDef {
   if (id.trim().length === 0) {
     throw new RangeError(`Invalid action id: "${id}"`);
   }
@@ -65,9 +72,7 @@ export function defineAction(id: string, duration: number, windows: ReadonlyArra
   }
   const compiled: ActiveWindow[] = [];
   for (const w of windows) {
-    if (w.key.trim().length === 0) {
-      throw new RangeError("Invalid ActiveWindow key");
-    }
+    if (w.key.trim().length === 0) throw new RangeError("Invalid ActiveWindow key");
     if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0) {
       throw new RangeError(`Invalid ActiveWindow bounds on "${w.key}"`);
     }
@@ -76,12 +81,12 @@ export function defineAction(id: string, duration: number, windows: ReadonlyArra
     }
     compiled.push({
       key: w.key,
-      exitKey: `${w.key}:exit`,
       fromTick: w.fromTick,
       toTick: w.toTick,
+      grantTags: w.grantTags ?? [],
     });
   }
-  return { id, duration, windows: compiled };
+  return { id, duration, windows: compiled, blockedByTags };
 }
 
 export function definePatch(id: string, actionId: string, durationDelta: number): ActionPatch {
@@ -97,9 +102,7 @@ export function definePatch(id: string, actionId: string, durationDelta: number)
 export function applyActionPatches(action: ActionDef, patches: ReadonlyArray<ActionPatch>): ActionDef {
   let duration = action.duration;
   for (const patch of patches) {
-    if (patch.actionId === action.id) {
-      duration += patch.durationDelta;
-    }
+    if (patch.actionId === action.id) duration += patch.durationDelta;
   }
   if (duration <= 0) {
     throw new RangeError(`Patched action "${action.id}" duration must remain > 0 (got ${String(duration)})`);
@@ -107,109 +110,63 @@ export function applyActionPatches(action: ActionDef, patches: ReadonlyArray<Act
   const clampedWindows: ActiveWindow[] = [];
   for (const w of action.windows) {
     const toTick = Math.min(w.toTick, duration);
-    const fromTick = Math.min(w.fromTick, toTick);
     clampedWindows.push({
       key: w.key,
-      exitKey: w.exitKey,
-      fromTick,
+      fromTick: Math.min(w.fromTick, toTick),
       toTick,
+      grantTags: w.grantTags,
     });
   }
-  return { id: action.id, duration, windows: clampedWindows };
+  return { id: action.id, duration, windows: clampedWindows, blockedByTags: action.blockedByTags };
 }
 
-export function compileActionGraph(
-  actions: ReadonlyArray<ActionDef>,
-  edges: ReadonlyArray<readonly [string, string]>,
-): ActionGraph {
+export function compileActionTable(actions: ReadonlyArray<ActionDef>): ActionTable {
   const indexById = new Map<string, number>();
   for (let i = 0; i < actions.length; i += 1) {
     const action = actions[i];
-    if (action === undefined) {
-      throw new RangeError("Invalid ActionDef");
-    }
-    if (indexById.has(action.id)) {
-      throw new RangeError(`Duplicate action "${action.id}"`);
-    }
+    if (action === undefined) throw new RangeError("Invalid ActionDef");
+    if (indexById.has(action.id)) throw new RangeError(`Duplicate action "${action.id}"`);
     indexById.set(action.id, i);
-  }
-  const graph = Graph.directed<string, string>((mutable) => {
-    for (const action of actions) {
-      Graph.addNode(mutable, action.id);
-    }
-    for (const edge of edges) {
-      const from = indexById.get(edge[0]);
-      const to = indexById.get(edge[1]);
-      if (from === undefined || to === undefined) {
-        throw new RangeError(`ActionGraph edge references unknown action "${edge[0]}" -> "${edge[1]}"`);
-      }
-      Graph.addEdge(mutable, from, to, "then");
-    }
-    return undefined;
-  });
-  if (!Graph.isAcyclic(graph)) {
-    throw new RangeError("ActionGraph must be a DAG");
-  }
-  const order: string[] = [];
-  for (const index of Graph.indices(Graph.topo(graph))) {
-    const def = actions[index];
-    if (def !== undefined) {
-      order.push(def.id);
-    }
   }
   return {
     actions,
-    order,
     has(id: string): boolean {
       return indexById.has(id);
     },
     indexOf(id: string): number {
-      const index = indexById.get(id);
-      if (index === undefined) {
-        throw new RangeError(`Unknown action "${id}"`);
-      }
-      return index;
+      const idx = indexById.get(id);
+      if (idx === undefined) throw new RangeError(`Unknown action "${id}"`);
+      return idx;
     },
     action(id: string): ActionDef {
-      const index = indexById.get(id);
-      const found = index === undefined ? undefined : actions[index];
-      if (found === undefined) {
-        throw new RangeError(`Unknown action "${id}"`);
-      }
+      const idx = indexById.get(id);
+      const found = idx === undefined ? undefined : actions[idx];
+      if (found === undefined) throw new RangeError(`Unknown action "${id}"`);
       return found;
     },
   };
 }
 
-function growU32(src: Uint32Array<ArrayBuffer>, next: number): Uint32Array<ArrayBuffer> {
-  const out = new Uint32Array(next);
-  out.set(src);
-  return out;
-}
-
-function growF64(src: Float64Array<ArrayBuffer>, next: number): Float64Array<ArrayBuffer> {
-  const out = new Float64Array(next);
-  out.set(src);
-  return out;
-}
-
-export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initialCapacity = 64): ActionRuntime {
+export function makeActionRuntime(
+  table: ActionTable,
+  hooks: WindowHooks,
+  initialCapacity = 64,
+  isAlive?: (entity: EntityId) => boolean,
+): ActionRuntime {
   let capacity = Math.max(16, initialCapacity);
   let count = 0;
   let nextGen = 1;
 
-  // Dense SoA pool of active action instances — zero per-tick allocations!
-  let entityArr = new Uint32Array(capacity);
-  let actionIdxArr = new Uint32Array(capacity);
-  let startTickArr = new Float64Array(capacity);
-  let durationArr = new Uint32Array(capacity);
-  let enteredMaskArr = new Uint32Array(capacity);
-  let exitedMaskArr = new Uint32Array(capacity);
-  let genArr = new Uint32Array(capacity);
+  let entityArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
+  let actionIdxArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
+  let startTickArr: Float64Array<ArrayBuffer> = new Float64Array(capacity);
+  let durationArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
+  let enteredMaskArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
+  let exitedMaskArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
+  let genArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
 
-  // Snapshot scratch for re-entrancy-safe iteration in advance()
-  let iterEntities = new Uint32Array(capacity);
-  let iterGens = new Uint32Array(capacity);
+  let iterEntities: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
+  let iterGens: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
 
   const slotByEntity = new Map<number, number>();
 
@@ -222,8 +179,9 @@ export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initia
     enteredMaskArr = growU32(enteredMaskArr, next);
     exitedMaskArr = growU32(exitedMaskArr, next);
     genArr = growU32(genArr, next);
-    iterEntities = new Uint32Array(next);
-    iterGens = new Uint32Array(next);
+    // Preserve snapshot buffers if grow() happens mid-advance()!
+    iterEntities = growU32(iterEntities, next);
+    iterGens = growU32(iterGens, next);
     capacity = next;
   }
 
@@ -249,49 +207,48 @@ export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initia
 
   function detachAndClose(entity: EntityId, tick: SimTick): void {
     const slot = slotByEntity.get(entity);
-    if (slot === undefined) {
-      return;
-    }
+    if (slot === undefined) return;
     const actionIdx = actionIdxArr[slot] ?? 0;
     const enteredMask = enteredMaskArr[slot] ?? 0;
     const exitedMask = exitedMaskArr[slot] ?? 0;
-    // Remove BEFORE firing hooks so re-entrant cancel() or start() cannot double-close or recurse!
     removeSlot(slot);
 
-    const action = graph.actions[actionIdx];
-    if (action === undefined) {
-      return;
-    }
+    const action = table.actions[actionIdx];
+    if (action === undefined) return;
     let pendingMask = (enteredMask & ~exitedMask) >>> 0;
-    if (pendingMask === 0) {
-      return;
-    }
+    if (pendingMask === 0) return;
     for (let i = 0; i < action.windows.length; i += 1) {
       const bit = (1 << i) >>> 0;
       if ((pendingMask & bit) !== 0) {
         pendingMask = (pendingMask & ~bit) >>> 0;
         const w = action.windows[i];
         if (w !== undefined) {
-          hooks.onExit(entity, action.id, w.exitKey, tick);
+          hooks.onExit(entity, action.id, w, i, tick);
         }
       }
     }
   }
 
   return {
-    graph,
+    table,
     start(entity: EntityId, actionId: string, tick: SimTick): void {
-      if (slotByEntity.has(entity)) {
+      if (isAlive !== undefined && !isAlive(entity)) {
+        throw new RangeError(`Cannot start action "${actionId}" on dead entity ${String(entity)}`);
+      }
+      // Validate actionId BEFORE detaching any live action so unknown actionId never corrupts state!
+      const actionIdx = table.indexOf(actionId);
+      const action = table.actions[actionIdx];
+      if (action === undefined) throw new RangeError(`Unknown action "${actionId}"`);
+
+      let guard = 0;
+      while (slotByEntity.has(entity)) {
+        guard += 1;
+        if (guard > 16) {
+          throw new RangeError(`Re-entrant ActionRuntime.start() loop detected on entity ${String(entity)}`);
+        }
         detachAndClose(entity, tick);
       }
-      const actionIdx = graph.indexOf(actionId);
-      const action = graph.actions[actionIdx];
-      if (action === undefined) {
-        throw new RangeError(`Unknown action "${actionId}"`);
-      }
-      if (count >= capacity) {
-        grow();
-      }
+      if (count >= capacity) grow();
       const slot = count;
       const gen = nextGen;
       nextGen = nextGen === 0xffff_ffff ? 1 : nextGen + 1;
@@ -310,9 +267,7 @@ export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initia
     },
     advance(tick: SimTick): void {
       const iterCount = count;
-      if (iterCount === 0) {
-        return;
-      }
+      if (iterCount === 0) return;
       for (let i = 0; i < iterCount; i += 1) {
         iterEntities[i] = entityArr[i] ?? 0;
         iterGens[i] = genArr[i] ?? 0;
@@ -322,28 +277,21 @@ export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initia
         const rawEntity = iterEntities[idx] ?? 0;
         const expectedGen = iterGens[idx] ?? 0;
         let slot = slotByEntity.get(rawEntity);
-        if (slot === undefined || genArr[slot] !== expectedGen) {
-          continue;
-        }
+        if (slot === undefined || genArr[slot] !== expectedGen) continue;
         const entity = entityId(rawEntity);
-        const actionIdx = actionIdxArr[slot] ?? 0;
-        const action = graph.actions[actionIdx];
-        if (action === undefined) {
-          continue;
-        }
+        const action = table.actions[actionIdxArr[slot] ?? 0];
+        if (action === undefined) continue;
         const local = tick - (startTickArr[slot] ?? 0);
         const duration = durationArr[slot] ?? 0;
 
         let invalidated = false;
         for (let i = 0; i < action.windows.length; i += 1) {
           const w = action.windows[i];
-          if (w === undefined) {
-            continue;
-          }
+          if (w === undefined) continue;
           const bit = (1 << i) >>> 0;
           if (local >= w.fromTick && ((enteredMaskArr[slot] ?? 0) & bit) === 0) {
             enteredMaskArr[slot] = ((enteredMaskArr[slot] ?? 0) | bit) >>> 0;
-            hooks.onEnter(entity, action.id, w.key, tick);
+            hooks.onEnter(entity, action.id, w, i, tick);
             slot = slotByEntity.get(rawEntity);
             if (slot === undefined || genArr[slot] !== expectedGen) {
               invalidated = true;
@@ -355,9 +303,8 @@ export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initia
             ((enteredMaskArr[slot] ?? 0) & bit) !== 0 &&
             ((exitedMaskArr[slot] ?? 0) & bit) === 0
           ) {
-            // Mark exited BEFORE firing onExit so re-entrant cancel() cannot double-fire!
             exitedMaskArr[slot] = ((exitedMaskArr[slot] ?? 0) | bit) >>> 0;
-            hooks.onExit(entity, action.id, w.exitKey, tick);
+            hooks.onExit(entity, action.id, w, i, tick);
             slot = slotByEntity.get(rawEntity);
             if (slot === undefined || genArr[slot] !== expectedGen) {
               invalidated = true;
@@ -379,33 +326,24 @@ export function makeActionRuntime(graph: ActionGraph, hooks: WindowHooks, initia
     },
     activeAction(entity: EntityId): string | undefined {
       const slot = slotByEntity.get(entity);
-      if (slot === undefined) {
-        return undefined;
-      }
-      return graph.actions[actionIdxArr[slot] ?? 0]?.id;
+      return slot === undefined ? undefined : table.actions[actionIdxArr[slot] ?? 0]?.id;
     },
-    enteredWindows(entity: EntityId): ReadonlyArray<string> {
-      const slot = slotByEntity.get(entity);
-      if (slot === undefined) {
-        return [];
-      }
-      const action = graph.actions[actionIdxArr[slot] ?? 0];
-      if (action === undefined) {
-        return [];
-      }
-      const enteredMask = enteredMaskArr[slot] ?? 0;
-      const exitedMask = exitedMaskArr[slot] ?? 0;
-      const out: string[] = [];
-      for (let i = 0; i < action.windows.length; i += 1) {
-        const bit = (1 << i) >>> 0;
-        if ((enteredMask & bit) !== 0 && (exitedMask & bit) === 0) {
-          const w = action.windows[i];
-          if (w !== undefined) {
-            out.push(w.key);
-          }
+    hashState(h: number, worldEntities: Uint32Array, worldEntityCount: number, scratch: DataView): number {
+      let acc = fnvMixU32(h, count);
+      for (let i = 0; i < worldEntityCount; i += 1) {
+        const id = worldEntities[i] ?? 0;
+        const slot = slotByEntity.get(id);
+        if (slot === undefined) {
+          acc = fnvMixU32(acc, 0);
+          continue;
         }
+        acc = fnvMixU32(acc, id);
+        acc = fnvMixU32(acc, (actionIdxArr[slot] ?? 0) + 1);
+        acc = fnvMixF64(acc, startTickArr[slot] ?? 0, scratch);
+        acc = fnvMixU32(acc, enteredMaskArr[slot] ?? 0);
+        acc = fnvMixU32(acc, exitedMaskArr[slot] ?? 0);
       }
-      return out;
+      return acc;
     },
   };
 }

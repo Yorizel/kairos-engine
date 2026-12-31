@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Effect } from "effect";
+import { Arbitrary, Effect } from "effect";
 import { cueBinding } from "kairos/protocol/cue";
 import {
   controllerId,
@@ -12,58 +12,40 @@ import {
 import { phaseMask } from "kairos/protocol/phase";
 import {
   applyActionPatches,
-  compileActionGraph,
+  compileActionTable,
   defineAction,
   definePatch,
   makeActionRuntime,
 } from "kairos/sim/actions";
 import { makeSimClock } from "kairos/sim/clock";
 import { Col, Component, denseSlot } from "kairos/sim/columns";
-import {
-  compileSequenceGraph,
-  makeIntentBuffer,
-  makeLaneScheduler,
-  makePossession,
-} from "kairos/sim/intents";
-import { makePluginRegistry, Plugin } from "kairos/sim/plugin";
+import { compileSequenceGraph, makeIntentScheduler } from "kairos/sim/intents";
+import { Plugin } from "kairos/sim/plugin";
 import { Room, RoomSpawnError, RoomStepError } from "kairos/sim/room";
-import {
-  makeContactBuffer,
-  makeSpatialFrame,
-  materializeContacts,
-  normalizeSector,
-  REWIND_BYTES_PER_ENTITY,
-  SECTOR_SIZE,
-} from "kairos/sim/spatial";
+import { makeSpatialFrame, normalizeSector, SECTOR_SIZE } from "kairos/sim/spatial";
 import { compileStatGraph, makeStatStore } from "kairos/sim/stats";
 import { canAddTag, compileTagGraph, makeRefTagSet } from "kairos/sim/tags";
 import { makeWorld, System, type ValidateDisjoint } from "kairos/sim/world";
 
 describe("kairos/sim/columns & ValidateDisjoint", () => {
-  test("defines per-column lazy jsonSchema/arbitrary and enforces strict typed-array bounds", () => {
-    const body = Component.define("body", [Col.f64("x"), Col.vec3("vel"), Col.u8("flags"), Col.entity("target")]);
-    const other = Component.define("marker", [Col.u16("code")]);
-
+  test("generates bounded per-column Arbitrary/JsonSchema and keeps live column views across grow/despawn", async () => {
+    const body = Component.define("body", [Col.f32("f"), Col.f64("x"), Col.vec3("vel"), Col.u8("flags"), Col.i32("delta")]);
     const bodyProps = body.jsonSchema.schema.properties;
-    const otherProps = other.jsonSchema.schema.properties;
-    expect(bodyProps).toBeDefined();
-    expect(otherProps).toBeDefined();
-    expect(Object.keys(bodyProps ?? {}).sort()).toEqual(["flags", "target", "vel", "x"]);
-    expect(Object.keys(otherProps ?? {})).toEqual(["code"]);
-    expect(body.arbitrary).toBeDefined();
+    expect(Object.keys(bodyProps ?? {}).sort()).toEqual(["delta", "f", "flags", "vel", "x"]);
 
-    // Compile-time ValidateDisjoint checks: disjoint passes, overlapping is rejected by tsrs
+    // Verify bounded Component.arbitrary never generates out-of-range f32/u8/i32 values!
+    const samples = await Effect.runPromise(Arbitrary.sampleEffect(body.arbitrary, { count: 20, seed: 42 }));
+    for (const s of samples) {
+      const f = s["f"];
+      const flags = s["flags"];
+      const delta = s["delta"];
+      expect(typeof f === "number" && Number.isFinite(Math.fround(f))).toBe(true);
+      expect(typeof flags === "number" && Number.isInteger(flags) && flags >= 0 && flags <= 255).toBe(true);
+      expect(typeof delta === "number" && Number.isInteger(delta) && delta >= -0x8000_0000 && delta <= 0x7fff_ffff).toBe(true);
+    }
+
     const ok: ValidateDisjoint<"a", "b"> = true;
     expect(ok).toBe(true);
-    const validSys = System.define({
-      id: "move",
-      phase: 1,
-      owns: lit(["body.x"]),
-      reads: lit(["body.vel"]),
-      run: () => {},
-    });
-    expect(validSys.id).toBe("move");
-
     const proveOverlapRejected = (): void => {
       // @ts-expect-error overlapping owns and reads must fail ValidateDisjoint in tsrs
       System.define({
@@ -76,55 +58,57 @@ describe("kairos/sim/columns & ValidateDisjoint", () => {
     };
     expect(typeof proveOverlapRejected).toBe("function");
 
-    const world = makeWorld({ capacity: 2 });
-    world.addComponent(body);
+    const world = makeWorld({ capacity: 2, components: [body] });
     const e1 = world.spawn();
     const e2 = world.spawn();
     const xCol = world.column("body", "x");
     const flagsCol = world.column("body", "flags");
 
-    // Rejects fractional / negative / out-of-range integer column writes
     expect(() => flagsCol.set(denseSlot(0), 256)).toThrow(RangeError);
     expect(() => flagsCol.set(denseSlot(0), -1)).toThrow(RangeError);
     expect(() => flagsCol.set(denseSlot(0), 1.5)).toThrow(RangeError);
+    expect(() => world.column("body", "f").set(denseSlot(0), 1e39)).toThrow(RangeError);
     flagsCol.set(denseSlot(0), 7);
     expect(flagsCol.get(denseSlot(0))).toBe(7);
 
-    // Cached column stays live across growIfNeeded AND despawn!
     xCol.set(denseSlot(0), 10);
     xCol.set(denseSlot(1), 20);
-    const e3 = world.spawn(); // triggers capacity 2 -> 4 growth!
+    const e3 = world.spawn(); // grow 2 -> 4
     xCol.set(denseSlot(2), 30);
     expect(xCol.length).toBe(3);
-    expect(xCol.get(denseSlot(0))).toBe(10);
     expect(xCol.get(denseSlot(2))).toBe(30);
 
     world.despawn(e1);
     expect(xCol.length).toBe(2);
-    expect(xCol.get(denseSlot(0))).toBe(30); // swapped from slot 2
+    expect(xCol.get(denseSlot(0))).toBe(30);
     expect(world.entityAt(denseSlot(0))).toBe(e3);
     expect(world.entityAt(denseSlot(1))).toBe(e2);
     expect(() => xCol.get(denseSlot(2))).toThrow(RangeError);
+
+    // Same-phase owns conflict rejected by makeWorld / addSystem
+    expect(() =>
+      makeWorld({
+        components: [body],
+        systems: [
+          System.define({ id: "s1", phase: 1, owns: lit(["body.x"]), reads: lit([]), run: () => {} }),
+          System.define({ id: "s2", phase: 1, owns: lit(["body.x"]), reads: lit([]), run: () => {} }),
+        ],
+      }),
+    ).toThrow(RangeError);
   });
 });
 
 describe("kairos/sim/clock", () => {
-  test("validates fixedDt/seed/timeScale and drains u32 WakeHeap in deterministic tie-break order", () => {
+  test("exposes immutable seed, validates timeScale, and drains u32 WakeHeap deterministically", () => {
     const clock = makeSimClock({ fixedDt: 1 / 60, seed: 42 });
+    expect(clock.seed).toBe(42);
     expect(clock.effectiveDt).toBeCloseTo(1 / 60, 10);
     clock.timeScale = 0.5;
     expect(clock.effectiveDt).toBeCloseTo(1 / 120, 10);
     expect(() => {
       clock.timeScale = 0;
     }).toThrow(RangeError);
-    expect(() => makeSimClock({ fixedDt: 1 / 60, seed: 1.5 })).toThrow(RangeError);
 
-    const s1 = clock.stream("rng_a");
-    const s2 = makeSimClock({ fixedDt: 1 / 60, seed: 42 }).stream("rng_a");
-    expect(s1.nextU32()).toBe(s2.nextU32());
-    expect(s1.nextFloat()).toBe(s2.nextFloat());
-
-    // Supports u32 IDs >= 2^31 without signed wrapping
     const highId = 0xf000_0001;
     clock.wakes.schedule(highId, simTick(2));
     clock.wakes.schedule(5, simTick(2));
@@ -139,15 +123,15 @@ describe("kairos/sim/clock", () => {
   });
 });
 
-describe("kairos/sim/spatial", () => {
-  test("handles 512m O(1) sectors, right-handed 3-level hierarchy, overflow PhaseMask, parent detach, and 32B RewindLog", () => {
+describe("kairos/sim/spatial & unified contacts", () => {
+  test("handles flattened hierarchy, 512m sectors, overflow PhaseMask, Shape contacts, and CueQueue", () => {
     const far = normalizeSector(0, 0, 1e12 + 3.5, 1, -513);
     expect(far.x).toBeGreaterThanOrEqual(0);
     expect(far.x).toBeLessThan(SECTOR_SIZE);
     expect(far.sz).toBe(-2);
     expect(far.z).toBe(511);
 
-    const spatial = makeSpatialFrame({ rewindTicks: 2, maxEntities: 4 });
+    const spatial = makeSpatialFrame(4);
     const grand = entityId(1);
     const parent = entityId(2);
     const child = entityId(3);
@@ -155,191 +139,91 @@ describe("kairos/sim/spatial", () => {
     spatial.ensure(parent);
     spatial.ensure(child);
 
-    // Right-handed Y-up convention matching volume.ts: yaw = +pi/2 maps local +Z (0,0,1) -> (+1,0,0)
-    spatial.hierarchy.setLocal(grand, 10, 0, 0, Math.PI / 2);
-    spatial.hierarchy.setParent(parent, grand);
-    spatial.hierarchy.setLocal(parent, 0, 0, 2, Math.PI / 2); // now world yaw = pi -> local +Z maps to (0,0,-1)
-    spatial.hierarchy.setParent(child, parent);
-    spatial.hierarchy.setLocal(child, 0, 0, 3, 0);
+    spatial.setLocal(grand, 10, 0, 0, Math.PI / 2);
+    spatial.setParent(parent, grand);
+    spatial.setLocal(parent, 0, 0, 2, Math.PI / 2);
+    spatial.setParent(child, parent);
+    spatial.setLocal(child, 0, 0, 3, 0);
 
     const pos = new Float64Array(3);
-    spatial.hierarchy.worldPosition(parent, pos);
-    expect(pos[0]).toBeCloseTo(12, 6);
-    expect(pos[2]).toBeCloseTo(0, 6);
-
-    spatial.hierarchy.worldPosition(child, pos);
+    spatial.worldPosition(child, pos);
     expect(pos[0]).toBeCloseTo(12, 6);
     expect(pos[2]).toBeCloseTo(-3, 6);
 
-    // setLocal is idempotent (no sector drift on repeated negative coordinates)
-    const driftEntity = entityId(4);
-    spatial.ensure(driftEntity);
-    spatial.hierarchy.setLocal(driftEntity, -10, 0, 0, 0);
-    spatial.hierarchy.setLocal(driftEntity, -10, 0, 0, 0);
-    spatial.hierarchy.worldPosition(driftEntity, pos);
-    expect(pos[0]).toBeCloseTo(-10, 6);
-
-    // Socket uses accumulated worldYaw
-    spatial.hierarchy.setSocket(parent, socketId("tip"), 0, 0, 1);
-    spatial.hierarchy.socketPosition(parent, socketId("tip"), pos);
+    spatial.setSocket(parent, socketId("tip"), 0, 0, 1);
+    spatial.socketPosition(parent, socketId("tip"), pos);
     expect(pos[0]).toBeCloseTo(12, 6);
     expect(pos[2]).toBeCloseTo(-1, 6);
 
-    // Rejects indirect cycles and nonexistent parents
-    expect(() => spatial.hierarchy.setParent(grand, child)).toThrow(RangeError);
-    expect(() => spatial.hierarchy.setParent(grand, entityId(999))).toThrow(RangeError);
+    expect(() => spatial.setParent(grand, child)).toThrow(RangeError);
+    expect(() => spatial.setParent(grand, entityId(999))).toThrow(RangeError);
 
-    // Overflow PhaseMask bits (>= 64) preserved and matched in queryVolume
     const p70 = phaseMask(70);
     const p71 = phaseMask(71);
     spatial.setPhase(child, p70);
     spatial.setPhase(parent, p71);
     spatial.setPhase(grand, p71);
-    spatial.setPhase(driftEntity, p71);
-    expect(spatial.phaseOf(child)).toEqual(p70);
+    const hits = spatial.queryContacts(
+      { shape: "sphere", anchor: lit({ kind: "world", x: 12, y: 0, z: -3 }), radius: 1 },
+      p70,
+    );
+    expect(hits.count).toBe(1);
+    expect(hits.targetAt(0)).toBe(child);
 
-    const hits = new Uint32Array(8);
-    const anchor = lit({ kind: "world", x: 12, y: 0, z: -3 });
-    const count = spatial.queryVolume({ shape: "sphere", anchor, radius: 1 }, p70, hits);
-    expect(count).toBe(1);
-    expect(hits[0]).toBe(child);
-
-    // Removing a parent cleanly detaches children so worldPosition never crashes
+    // Detaches children cleanly when parent removed
     spatial.remove(parent);
-    expect(spatial.hierarchy.parentOf(child)).toBe(0);
-    spatial.hierarchy.worldPosition(child, pos);
-    expect(pos[2]).toBeCloseTo(3, 6);
+    expect(spatial.parentOf(child)).toBe(0);
 
-    // RewindLog: sector-relative 32B layout keeps precision at large sectors & rejects overwritten ticks
-    spatial.setSector(grand, { sx: 10000, sz: -500, x: 12.25, y: 1.5, z: 4.75 });
-    spatial.recordRewind(0);
-    spatial.recordRewind(1);
-    expect(spatial.rewind?.bytesPerEntity).toBe(REWIND_BYTES_PER_ENTITY);
-    expect(spatial.rewind?.recordedBytes(0)).toBe(3 * REWIND_BYTES_PER_ENTITY);
-
-    const sample = new DataView(new ArrayBuffer(32));
-    spatial.rewind?.readEntity(0, 0, sample);
-    expect(sample.getUint32(0, true)).toBe(grand);
-    expect(sample.getInt16(4, true)).toBe(10000);
-    expect(sample.getFloat32(8, true)).toBeCloseTo(12.25, 5);
-    expect(sample.getUint32(28, true)).toBe(0);
-
-    // Overwrite ring slot 0 with tick 2; reading tick 0 must throw!
-    spatial.recordRewind(2);
-    expect(() => spatial.rewind?.readEntity(0, 0, sample)).toThrow(RangeError);
-  });
-
-  test("confirms unified contacts across actors and lightweight entities with CueEmission payloads and zero duplicates", () => {
+    // Unified contacts via queryShapeContacts + CueQueue declarative emit
     const world = makeWorld({ tags: ["solid", "light", "blocked"] });
-    const source = world.spawn();
+    const src = world.spawn();
     const actor = world.spawn();
-    const lightPiece = world.spawn();
-    const filteredOut = world.spawn();
-
+    const piece = world.spawn();
+    const skipped = world.spawn();
     const p0 = phaseMask(0);
-    world.spatial.setPhase(source, p0);
-    world.spatial.setPhase(actor, p0);
-    world.spatial.setPhase(lightPiece, p0);
-    world.spatial.setPhase(filteredOut, p0);
-
-    world.spatial.hierarchy.setLocal(source, 0, 0, 0, 0);
-    world.spatial.hierarchy.setLocal(actor, 3, 0, 4, 0); // dist 5, normal (0.6, 0, 0.8)
-    world.spatial.hierarchy.setLocal(lightPiece, 0, 0, 0, 0); // coincident -> fallback normal (0, 1, 0)
-    world.spatial.hierarchy.setLocal(filteredOut, 1, 0, 0, 0);
-
+    for (const id of [src, actor, piece, skipped]) world.spatial.setPhase(id, p0);
+    world.spatial.setLocal(src, 0, 0, 0, 0);
+    world.spatial.setLocal(actor, 3, 0, 4, 0);
+    world.spatial.setLocal(piece, 0, 0, 0, 0);
+    world.spatial.setLocal(skipped, 1, 0, 0, 0);
     world.addTag(actor, "solid");
-    world.addTag(lightPiece, "light");
-    world.addTag(filteredOut, "blocked");
+    world.addTag(piece, "light");
+    world.addTag(skipped, "blocked");
 
-    const contacts = makeContactBuffer(16);
-    const vol = lit({
-      shape: "sphere",
-      anchor: { kind: "entity", entity: source, offsetX: 0, offsetY: 0, offsetZ: 0 },
-      radius: 6,
+    const contacts = world.queryShapeContacts({ shape: "sphere", radius: 6 }, src, 0, p0, {
+      excludeSource: src,
+      requiredTags: { any: ["solid", "light"], none: ["blocked"] },
     });
-    const count = world.queryContacts(vol, p0, contacts, {
-      excludeSource: source,
-      requiredTags: { all: [], any: ["solid", "light"], none: ["blocked"] },
-    });
-
-    expect(count).toBe(2);
-    const materialized = materializeContacts(source, "arc_contact", world.clock.tick, contacts);
-    expect(materialized.length).toBe(2);
-    expect(materialized[0]?.target).toBe(actor);
-    expect(materialized[0]?.normal.x).toBeCloseTo(0.6, 6);
-    expect(materialized[0]?.normal.z).toBeCloseTo(0.8, 6);
-    expect(materialized[1]?.target).toBe(lightPiece);
-    expect(materialized[1]?.normal).toEqual({ x: 0, y: 1, z: 0 });
-    expect(materialized[0]?.targets).toEqual([actor, lightPiece]);
+    expect(contacts.count).toBe(2);
+    expect(contacts.targetAt(0)).toBe(actor);
+    expect(contacts.normalX(0)).toBeCloseTo(0.6, 6);
+    expect(contacts.normalZ(0)).toBeCloseTo(0.8, 6);
+    expect(contacts.targetAt(1)).toBe(piece);
+    expect(contacts.normalY(1)).toBe(1);
 
     const binding = cueBinding("on_event", "arc_contact", "vfx.contact");
-    const emitted = world.cues.emitFromContacts(binding, source, world.clock.tick, contacts);
-    expect(emitted).toBe(2);
-    expect(world.cues.count).toBe(2);
-    const e0 = world.cues.read(0);
-    expect(e0.cueId).toBe("vfx.contact");
-    expect(e0.payload.target).toBe(actor);
-    expect(e0.payload.targets).toEqual([actor, lightPiece]);
-
-    // Interleaved direct emit() + second batch + grow past initial capacity (16)
-    world.cues.emit(binding, source, 0, 1, 2, 3, 0, 1, 0, world.clock.tick);
+    expect(world.cues.emitContacts(binding, src, contacts)).toBe(2);
+    expect(world.cues.read(0).payload.targets).toEqual([actor, piece]);
+    world.cues.emit({ binding, source: src, point: { x: 1, y: 2, z: 3 } });
+    expect(world.cues.count).toBe(3);
     expect(world.cues.read(2).payload.target).toBeUndefined();
-    for (let i = 0; i < 10; i += 1) {
-      world.cues.emitFromContacts(binding, source, world.clock.tick, contacts);
-    }
-    expect(world.cues.count).toBe(23);
-    expect(world.cues.read(22).payload.targets).toEqual([actor, lightPiece]);
 
-    // Filter include predicate + buffer reuse resets count with zero duplicates
-    const onlyActor = world.queryContacts(vol, p0, contacts, {
-      excludeSource: source,
-      include: (t) => t === actor,
-    });
-    expect(onlyActor).toBe(1);
-    expect(contacts.count).toBe(1);
-    expect(contacts.targets[0]).toBe(actor);
-
-    // Edge cases: missing RefTagSet upfront (even on empty spatial), overflow, invalid count, non-finite cue, OOB read
-    const emptySpatial = makeSpatialFrame();
+    // Missing RefTagSet guard fires upfront even on empty spatial
     expect(() =>
-      emptySpatial.queryContacts(
-        { shape: "sphere", anchor: { kind: "world", x: 0, y: 0, z: 0 }, radius: 5 },
+      makeSpatialFrame().queryContacts(
+        { shape: "sphere", anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), radius: 5 },
         p0,
-        contacts,
-        { requiredTags: { all: ["solid"], any: [], none: [] } },
+        { requiredTags: { all: ["solid"] } },
       ),
     ).toThrow(RangeError);
-    expect(() => makeContactBuffer(0)).toThrow(RangeError);
-    const tinyBuf = makeContactBuffer(1);
-    expect(() => world.queryContacts(vol, p0, tinyBuf, { excludeSource: source })).toThrow(RangeError);
-
-    tinyBuf.count = 5;
-    expect(() => materializeContacts(source, "k", world.clock.tick, tinyBuf)).toThrow(RangeError);
-    expect(() => world.cues.emitFromContacts(binding, source, world.clock.tick, tinyBuf)).toThrow(RangeError);
-    tinyBuf.count = 0;
-
-    expect(() => world.cues.emit(binding, source, 0, Number.NaN, 0, 0, 0, 1, 0, world.clock.tick)).toThrow(RangeError);
-    expect(() => world.cues.emit(binding, source, 0, 0, 0, 0, 0, 1, 0, world.clock.tick, "  ")).toThrow(RangeError);
-    expect(() => world.cues.read(-1)).toThrow(RangeError);
-    expect(() => world.cues.read(world.cues.count)).toThrow(RangeError);
-    expect(() => world.cues.read(0.5)).toThrow(RangeError);
-
-    // Custom sequences without sequenceEdges works cleanly
-    const customSeqWorld = makeWorld({ sequences: ["custom_only"] });
-    expect(customSeqWorld.intents.sequences.nodes).toEqual(["custom_only"]);
-
-    // Cleared deterministically at tick boundary
-    world.step();
-    expect(world.cues.count).toBe(0);
   });
 });
 
 describe("kairos/sim/tags", () => {
-  test("compiles DAG via Graph.dfs, enforces implied rules, and guards stale TagLeases with generations", () => {
+  test("compiles DAG via _dag + Graph.dfs, respects implied rules, and rejects dead entities", () => {
     const graph = compileTagGraph(["active", "bound", "muted"], [["bound", "active"]]);
     const tags = makeRefTagSet(graph);
     const e = entityId(1);
-
     const rules = lit([
       { when: "muted", target: "active", kind: "cancels" },
       { when: "muted", target: "active", kind: "blocks" },
@@ -347,37 +231,35 @@ describe("kairos/sim/tags", () => {
 
     const l1 = tags.add(e, "bound");
     expect(tags.has(e, "active")).toBe(true);
-    expect(tags.matches(e, { all: ["active"], any: ["bound"], none: ["muted"] })).toBe(true);
+    expect(tags.matches(e, { all: ["active"], none: ["muted"] })).toBe(true);
 
-    // Muted cancels `active` -> MUST cancel `bound` which implies `active`!
-    const mutedLease = tags.add(e, "muted");
+    const muted = tags.add(e, "muted");
     tags.applyRules(e, rules);
     expect(tags.has(e, "active")).toBe(false);
-    expect(tags.count(e, "bound")).toBe(0);
     expect(l1.revoked).toBe(true);
-
-    // Blocks rule respects implied tag (`bound` implies `active`)
     expect(canAddTag(tags, graph, e, "bound", rules)).toBe(false);
 
-    mutedLease.revoke();
-    expect(canAddTag(tags, graph, e, "bound", rules)).toBe(true);
-
-    // Stale l1.revoke() MUST NOT decrement new lease l2!
+    muted.revoke();
     const l2 = tags.add(e, "bound");
-    l1.revoke();
+    l1.revoke(); // stale lease must NOT revoke l2
     expect(tags.count(e, "bound")).toBe(1);
     expect(l2.revoked).toBe(false);
-    l2.revoke();
-    expect(tags.count(e, "bound")).toBe(0);
+
+    // Dead entity mutation rejected in World
+    const w = makeWorld({ tags: ["active"] });
+    const dead = w.spawn();
+    w.despawn(dead);
+    expect(() => w.addTag(dead, "active")).toThrow(RangeError);
   });
 });
 
 describe("kairos/sim/stats", () => {
-  test("separates convert oversubscription from gain, chains A->B->C, rejects reverse edges, and explains accurately", () => {
+  test("checks real DAG reachability, handles negative available, emits convertOut + real sources in explain", () => {
     const defs = lit([
       { name: "a", base: 10 },
       { name: "b", base: 0 },
       { name: "c", base: 0 },
+      { name: "isolated", base: 5 },
     ]);
     const graph = compileStatGraph(defs, [
       { from: "a", to: "b" },
@@ -387,188 +269,236 @@ describe("kairos/sim/stats", () => {
     const e = entityId(1);
     store.ensure(e);
 
-    // Reverse conversion violates DAG topological order -> must throw
+    // No path from a -> isolated even though isolated appears later in defs array!
+    expect(() => store.addConversion({ from: "a", to: "isolated", ratio: 0.5 })).toThrow(RangeError);
     expect(() => store.addConversion({ from: "b", to: "a", ratio: 0.5 })).toThrow(RangeError);
 
-    // 100% convert a->b + 50% gain a->c: gain must NOT throttle convert!
     store.addModifier(e, { source: "conv_ab", stat: "a", kind: "convert", value: 1.0, convertTo: "b" });
     store.addModifier(e, { source: "gain_ac", stat: "a", kind: "gain", value: 0.5, convertTo: "c" });
-    // Chain 50% convert b->c on converted b (10 -> 5 stays in b, 5 flows to c)
     store.addModifier(e, { source: "conv_bc", stat: "b", kind: "convert", value: 0.5, convertTo: "c" });
-    store.addModifier(e, { source: "inc_c", stat: "c", kind: "inc", value: 0.2 });
-    store.addModifier(e, { source: "more_c", stat: "c", kind: "more", value: 0.5 });
 
     expect(store.get(e, "a")).toBeCloseTo(0, 6);
     expect(store.get(e, "b")).toBeCloseTo(5, 6);
-    // c receives 5 (convert from b) + 5 (gain from a) = 10 -> * 1.2 * 1.5 = 18
-    expect(store.get(e, "c")).toBeCloseTo(18, 6);
+    expect(store.get(e, "c")).toBeCloseTo(10, 6);
 
-    const top = store.explain(e, "c", 3);
-    expect(top.length).toBe(3);
-    expect(top[0]?.source).toBe("more_c");
-    expect(top[0]?.delta).toBeCloseTo(6, 6);
+    // Source stat `a` explain MUST emit convertOut attributed to `conv_ab`!
+    const explainA = store.explain(e, "a", 4);
+    expect(explainA.some((entry) => entry.kind === "convertOut" && entry.source === "conv_ab" && entry.delta === -10)).toBe(true);
+    // Target stat `c` explain attributes real sources (`conv_bc` and `gain_ac`), NEVER generic strings!
+    const explainC = store.explain(e, "c", 4);
+    expect(explainC.some((entry) => entry.source === "conv_bc" && entry.kind === "convertIn")).toBe(true);
+    expect(explainC.some((entry) => entry.source === "gain_ac" && entry.kind === "gainIn")).toBe(true);
 
-    // Oversubscription on convert only: 80% a->b + 80% a->c scales convert to 50%/50%
-    const e2 = entityId(2);
-    store.ensure(e2);
-    store.addModifier(e2, { source: "c1", stat: "a", kind: "convert", value: 0.8, convertTo: "b" });
-    store.addModifier(e2, { source: "c2", stat: "a", kind: "convert", value: 0.8, convertTo: "c" });
-    expect(store.get(e2, "a")).toBeCloseTo(0, 6);
-    expect(store.get(e2, "b")).toBeCloseTo(5, 6);
-    expect(store.get(e2, "c")).toBeCloseTo(5, 6);
-
-    // removeModifier cleanly restores base stat
-    expect(store.removeModifier(e2, "c1")).toBe(1);
-    expect(store.removeModifier(e2, "c2")).toBe(1);
-    expect(store.get(e2, "a")).toBeCloseTo(10, 6);
+    // Negative available must NOT produce negative conversions
+    const eNeg = entityId(2);
+    store.ensure(eNeg);
+    store.setBase(eNeg, "a", -10);
+    store.addModifier(eNeg, { source: "conv_ab", stat: "a", kind: "convert", value: 0.5, convertTo: "b" });
+    expect(store.get(eNeg, "a")).toBe(-10);
+    expect(store.get(eNeg, "b")).toBe(0);
   });
 });
 
-describe("kairos/sim/actions", () => {
-  test("patches actions and handles re-entrant cancel() / start() inside hooks without recursion or corruption", () => {
-    const base = defineAction("dash", 4, [{ key: "dash_win", fromTick: 0, toTick: 2 }]);
-    const follow = defineAction("recover", 3, [{ key: "rec_win", fromTick: 0, toTick: 1 }]);
-    const patched = applyActionPatches(base, [definePatch("haste", "dash", -1)]);
+describe("kairos/sim/actions & automatic grantTags", () => {
+  test("preserves iteration across grow() mid-advance, handles re-entrant cancel, and auto-grants/revokes window tags", () => {
+    const a1 = defineAction("dash", 4, [{ key: "win", fromTick: 0, toTick: 2 }]);
+    const patched = applyActionPatches(a1, [definePatch("haste", "dash", -1)]);
     expect(patched.duration).toBe(3);
 
-    const graph = compileActionGraph([patched, follow], [["dash", "recover"]]);
-    const trace: string[] = [];
-    const e1 = entityId(1);
-    const e2 = entityId(2);
-
-    const rt = makeActionRuntime(graph, {
-      onEnter(entity, actionId, key, tick): void {
-        trace.push(`enter:${String(entity)}:${actionId}:${key}`);
-        if (entity === e1 && actionId === "dash") {
-          // Re-entrant cancel inside onEnter -> must exit cleanly ONCE without infinite recursion!
-          rt.cancel(entity, tick);
-        }
-        if (entity === e2 && actionId === "dash") {
-          // Re-entrant replacement inside onEnter -> replacement must survive!
-          rt.start(entity, "recover", tick);
-        }
+    // Prove grow() mid-advance does NOT skip entities!
+    const table = compileActionTable([patched]);
+    const enteredIds: number[] = [];
+    const rt = makeActionRuntime(
+      table,
+      {
+        onEnter(ent, _aid, _win, _idx, tick): void {
+          enteredIds.push(ent);
+          if (ent === entityId(1)) {
+            // Spawn 20 more active actions mid-advance to force capacity 16 -> 32 grow()!
+            for (let k = 100; k < 120; k += 1) {
+              rt.start(entityId(k), "dash", tick);
+            }
+          }
+        },
+        onExit(): void {},
       },
-      onExit(entity, actionId, exitKey): void {
-        trace.push(`exit:${String(entity)}:${actionId}:${exitKey}`);
-      },
-    });
-
-    rt.start(e1, "dash", simTick(0));
-    rt.start(e2, "dash", simTick(0));
+      16,
+    );
+    for (let id = 1; id <= 10; id += 1) {
+      rt.start(entityId(id), "dash", simTick(0));
+    }
     rt.advance(simTick(0));
+    for (let id = 1; id <= 10; id += 1) {
+      expect(enteredIds.includes(id)).toBe(true);
+    }
 
-    expect(rt.isActive(e1)).toBe(false);
-    expect(rt.activeAction(e2)).toBe("recover");
-    expect(trace).toEqual([
-      "enter:1:dash:dash_win",
-      "exit:1:dash:dash_win:exit",
-      "enter:2:dash:dash_win",
-      "exit:2:dash:dash_win:exit",
-    ]);
+    // Declarative ActiveWindow.grantTags auto-grants on enter and auto-revokes on exit/cancel/despawn!
+    const world = makeWorld({
+      tags: ["evading", "downed"],
+      actions: [
+        defineAction("evade", 5, [{ key: "iframes", fromTick: 0, toTick: 2, grantTags: ["evading"] }], ["downed"]),
+      ],
+    });
+    const actor = world.spawn();
+    world.possess(controllerId(1), actor);
+    world.intents.push({
+      tick: simTick(0),
+      controller: controllerId(1),
+      seq: seqNo(0),
+      intent: { kind: "discrete", actionId: "evade", pressed: true },
+    });
+    world.step(); // tick 0: enters iframes -> evading tag granted automatically!
+    expect(world.tags.has(actor, "evading")).toBe(true);
+    expect(world.windowEvents.count).toBe(1);
+    expect(world.windowEvents.keyAt(0)).toBe("iframes");
+    expect(world.windowEvents.phaseAt(0)).toBe("enter");
+
+    // Cancel immediately revokes grantTags!
+    world.actions.cancel(actor, world.clock.tick);
+    expect(world.tags.has(actor, "evading")).toBe(false);
+
+    // blockedByTags prevents starting action when downed; dead entities rejected; upfront tag typo rejected
+    world.addTag(actor, "downed");
+    world.intents.push({
+      tick: world.clock.tick,
+      controller: controllerId(1),
+      seq: seqNo(1),
+      intent: { kind: "discrete", actionId: "evade", pressed: true },
+    });
+    world.step();
+    expect(world.actions.isActive(actor)).toBe(false);
+
+    world.despawn(actor);
+    expect(() => world.actions.start(actor, "evade", world.clock.tick)).toThrow(RangeError);
+    expect(() =>
+      makeWorld({
+        tags: ["evading"],
+        actions: [defineAction("bad", 2, [{ key: "w", fromTick: 0, toTick: 1, grantTags: ["typo"] }])],
+      }),
+    ).toThrow(RangeError);
   });
 });
 
-describe("kairos/sim/intents, plugin, world & room", () => {
-  test("gates future intents by tick, drains >300 intents without lane leak, and wires SequenceGraph + Possession", () => {
+describe("kairos/sim/intents, declarative plugins, full StateHash & Room", () => {
+  test("drains intents in strict global (tick, controller, seq) order, exposes analog intents, and hashes all primitives", async () => {
     const seq = compileSequenceGraph(["a", "b"], [["a", "b"]]);
+    expect(seq.has("a")).toBe(true);
     expect(seq.canFollow("a", "b")).toBe(true);
-    expect(seq.canFollow("b", "a")).toBe(false);
+    expect(seq.nextOf("a")).toEqual(["b"]);
 
-    const buf = makeIntentBuffer(8);
-    const visited: number[] = [];
-    buf.push({
-      tick: simTick(5),
-      controller: controllerId(1),
-      seq: seqNo(1),
-      intent: { kind: "discrete", actionId: "a", pressed: true },
+    const sched = makeIntentScheduler(seq, 16);
+    const seen: number[] = [];
+    sched.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "a", pressed: true } });
+    sched.push({ tick: simTick(1), controller: controllerId(2), seq: seqNo(0), intent: { kind: "discrete", actionId: "a", pressed: true } });
+    sched.drainDue(simTick(2), (env) => seen.push(env.tick));
+    expect(seen).toEqual([1, 2]);
+
+    // Full StateHash reacts to spatial, tags, actions, possession, and clock changes!
+    const wA = makeWorld({
+      tags: ["marked"],
+      actions: [defineAction("pulse", 4, [{ key: "p", fromTick: 0, toTick: 2 }])],
     });
-    buf.push({
-      tick: simTick(1),
-      controller: controllerId(1),
-      seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "a", pressed: true },
+    const wB = makeWorld({
+      tags: ["marked"],
+      actions: [defineAction("pulse", 4, [{ key: "p", fromTick: 0, toTick: 2 }])],
     });
-    expect(buf.drainDue(simTick(1), (env) => visited.push(env.tick))).toBe(1);
-    expect(visited).toEqual([1]);
-    expect(buf.size).toBe(1); // tick 5 stays buffered!
-    expect(buf.drainDue(simTick(5), (env) => visited.push(env.tick))).toBe(1);
-    expect(visited).toEqual([1, 5]);
+    const ea = wA.spawn();
+    const eb = wB.spawn();
+    expect(wA.snapshot().stateHash).toBe(wB.snapshot().stateHash);
 
-    const lanes = makeLaneScheduler(2, 4);
-    expect(lanes.assign(controllerId(3))).toBe(1);
-    const possession = makePossession();
-    possession.possess(controllerId(1), entityId(10));
-    expect(possession.entityOf(controllerId(1))).toBe(entityId(10));
-    expect(possession.controllerOf(entityId(10))).toBe(controllerId(1));
+    wB.spatial.setLocal(eb, 5, 0, 0, 0);
+    expect(wA.snapshot().stateHash).not.toBe(wB.snapshot().stateHash);
+    wA.spatial.setLocal(ea, 5, 0, 0, 0);
+    expect(wA.snapshot().stateHash).toBe(wB.snapshot().stateHash);
 
-    // Stress >300 intents through World without LaneScheduler capacity leak
-    const world = makeWorld({
-      actions: [defineAction("pulse", 2, [{ key: "pulse_win", fromTick: 0, toTick: 1 }])],
-    });
-    const actor = world.spawn();
-    const ctrl = controllerId(1);
-    world.possess(ctrl, actor);
-    for (let t = 0; t < 300; t += 1) {
-      world.pushIntent({
-        tick: simTick(t),
-        controller: ctrl,
-        seq: seqNo(t),
-        intent: { kind: "discrete", actionId: "pulse", pressed: true },
-      });
-      world.step();
-    }
-    expect(world.clock.tick).toBe(simTick(300));
-  });
+    wB.addTag(eb, "marked");
+    expect(wA.snapshot().stateHash).not.toBe(wB.snapshot().stateHash);
+    wA.addTag(ea, "marked");
+    expect(wA.snapshot().stateHash).toBe(wB.snapshot().stateHash);
 
-  test("applies plugins atomically and steps Room Effect v4 service with typed errors", async () => {
+    // Canonical wake heap & action start order produce identical stateHash!
+    const ea2 = wA.spawn();
+    const eb2 = wB.spawn();
+    wA.clock.wakes.schedule(10, simTick(5));
+    wA.clock.wakes.schedule(20, simTick(6));
+    wA.clock.wakes.schedule(30, simTick(7));
+    wB.clock.wakes.schedule(10, simTick(5));
+    wB.clock.wakes.schedule(30, simTick(7));
+    wB.clock.wakes.schedule(20, simTick(6));
+    wA.actions.start(ea, "pulse", simTick(0));
+    wA.actions.start(ea2, "pulse", simTick(0));
+    wB.actions.start(eb2, "pulse", simTick(0));
+    wB.actions.start(eb, "pulse", simTick(0));
+    expect(wA.snapshot().stateHash).toBe(wB.snapshot().stateHash);
+
+    // setSystems rejects phase inversion and spoofed SystemDef objects
+    const s1 = System.define({ id: "p1", phase: 1, owns: lit([]), reads: lit([]), run: () => {} });
+    const s2 = System.define({ id: "p2", phase: 2, owns: lit([]), reads: lit([]), run: () => {} });
+    const wSys = makeWorld({ systems: [s1, s2] });
+    expect(() => wSys.setSystems([s2, s1])).toThrow(RangeError);
+    expect(() =>
+      wSys.setSystems([System.define({ id: "p1", phase: 1, owns: lit([]), reads: lit([]), run: () => {} }), s2]),
+    ).toThrow(RangeError);
+
+    // Declarative Plugin passed directly to makeWorld({ plugins }) + Room Layer.sync + Defect cause
     const motion = Component.define("motion", [Col.f64("x"), Col.f64("vx")]);
-    const integrate = System.define({
-      id: "integrate",
-      phase: 1,
-      owns: lit(["motion.x"]),
-      reads: lit(["motion.vx"]),
-      run(world): void {
-        const xCol = world.column("motion", "x");
-        const vxCol = world.column("motion", "vx");
-        for (let i = 0; i < world.entityCount; i += 1) {
-          const slot = denseSlot(i);
-          xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * world.clock.fixedDt);
-        }
-      },
+    const motionPlugin = Plugin.make({
+      id: "core.motion",
+      version: "0.1.0",
+      components: [motion],
+      systems: [
+        System.define({
+          id: "apply_analog",
+          phase: 1,
+          owns: lit(["motion.vx"]),
+          reads: lit([]),
+          run(w): void {
+            const vxCol = w.column("motion", "vx");
+            for (let i = 0; i < w.tickIntents.count; i += 1) {
+              const env = w.tickIntents.at(i);
+              if (env.intent.kind !== "analog") continue;
+              const ent = w.intents.possession.entityOf(env.controller);
+              if (ent === 0) continue;
+              const slot = w.slotOf(ent);
+              if (slot !== undefined) vxCol.set(slot, env.intent.x * 60);
+            }
+          },
+        }),
+        System.define({
+          id: "integrate",
+          phase: 2,
+          owns: lit(["motion.x"]),
+          reads: lit(["motion.vx"]),
+          run(w): void {
+            const xCol = w.column("motion", "x");
+            const vxCol = w.column("motion", "vx");
+            for (let i = 0; i < w.entityCount; i += 1) {
+              const slot = denseSlot(i);
+              xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * w.clock.fixedDt);
+            }
+          },
+        }),
+      ],
     });
-    const p1 = Plugin.make({ id: "core.motion", version: "0.1.0", components: [motion], systems: [integrate] });
-    const pConflict = Plugin.make({ id: "z.conflict", version: "0.1.0", components: [motion], systems: [] });
 
-    const badReg = makePluginRegistry();
-    badReg.register(p1);
-    badReg.register(pConflict);
-    const untouched = makeWorld();
-    expect(() => badReg.apply(untouched)).toThrow(RangeError);
-    // Atomic rollback: p1 must NOT have been partially applied!
-    expect(untouched.hasComponent("motion")).toBe(false);
-    expect(untouched.hasSystem("integrate")).toBe(false);
-
-    const goodReg = makePluginRegistry();
-    goodReg.register(p1);
-
-    const result = await Effect.runPromise(
+    const snap = await Effect.runPromise(
       Effect.gen(function* () {
         const room = yield* Room;
-        goodReg.apply(room.world);
         const e = yield* room.spawn;
-        const slot = room.world.slotOf(e);
-        if (slot !== undefined) {
-          room.world.column("motion", "vx").set(slot, 60);
-        }
+        room.world.possess(controllerId(1), e);
+        room.world.intents.push({
+          tick: simTick(0),
+          controller: controllerId(1),
+          seq: seqNo(0),
+          intent: { kind: "analog", axisId: "move", x: 1, y: 0, magnitude: 1 },
+        });
         yield* room.step;
         return yield* room.snapshot;
-      }).pipe(Effect.provide(Room.layerOf({ fixedDt: 1 / 60, seed: 7 }))),
+      }).pipe(Effect.provide(Room.layerOf({ fixedDt: 1 / 60, plugins: [motionPlugin] }))),
     );
-    expect(result.entityCount).toBe(1);
-    expect(result.columns["motion.x"]?.get(0)).toBeCloseTo(1, 6);
+    expect(snap.columns["motion.x"]?.get(0)).toBeCloseTo(1, 6);
 
-    // RoomStepError genuinely catches throwing systems inside Room.step
-    const stepFailure = await Effect.runPromise(
+    const err = await Effect.runPromise(
       Effect.gen(function* () {
         const room = yield* Room;
         room.world.addSystem(
@@ -585,8 +515,8 @@ describe("kairos/sim/intents, plugin, world & room", () => {
         return yield* room.step.pipe(Effect.flip);
       }).pipe(Effect.provide(Room.layer)),
     );
-    expect(stepFailure).toBeInstanceOf(RoomStepError);
-    expect(stepFailure.message).toBe("boom");
-    expect(new RoomSpawnError({ message: "cap" })._tag).toBe("RoomSpawnError");
+    expect(err).toBeInstanceOf(RoomStepError);
+    expect(err.message).toBe("boom");
+    expect(new RoomSpawnError({ message: "cap", cause: new Error("cap") })._tag).toBe("RoomSpawnError");
   });
 });

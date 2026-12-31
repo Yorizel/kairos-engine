@@ -1,4 +1,4 @@
-// kairos/testing/scenario — Room/World scenario runner genuinely paced by TestClock and seeded by Random.withSeed.
+// kairos/testing/scenario — Room/World scenario runner paced by TestClock and seeded by Random.withSeed.
 
 import { Effect, Fiber, Layer, Random } from "effect";
 import { TestClock } from "effect/testing";
@@ -11,6 +11,7 @@ export interface ScenarioOptions {
   readonly seed: number | string;
   readonly world?: Omit<WorldOptions, "seed">;
   readonly setup?: (world: World) => void;
+  readonly onTick?: (world: World) => void;
 }
 
 export interface ScenarioResult {
@@ -32,15 +33,19 @@ export const runScenario = Effect.fnUntraced(function* (
   }
   const stepMs = Math.max(1, Math.round(room.world.clock.fixedDt * 1000));
 
-  // Fork a TestClock-paced loop so TestClock.adjust genuinely drives every simulation tick
   const loopFiber = yield* Effect.gen(function* () {
     for (let i = 0; i < options.ticks; i += 1) {
       yield* Effect.sleep(stepMs);
+      if (options.onTick !== undefined) {
+        options.onTick(room.world);
+      }
       yield* room.step;
     }
   }).pipe(Effect.forkChild);
 
   for (let i = 0; i < options.ticks; i += 1) {
+    const polled = loopFiber.pollUnsafe();
+    if (polled !== undefined) break;
     yield* TestClock.adjust(stepMs);
   }
   yield* Fiber.join(loopFiber);
@@ -48,7 +53,7 @@ export const runScenario = Effect.fnUntraced(function* (
   const snapshot = yield* room.snapshot;
   return {
     ticks: options.ticks,
-    derivedSeed: room.world.clock.stream("scenario").seed,
+    derivedSeed: room.world.clock.seed,
     stateHash: snapshot.stateHash,
     entityCount: snapshot.entityCount,
   };
@@ -56,12 +61,8 @@ export const runScenario = Effect.fnUntraced(function* (
 
 export function runScenarioPromise(options: ScenarioOptions): Promise<ScenarioResult> {
   const program = Effect.gen(function* () {
-    // Derive world seed from Effect's Random service so Random.withSeed genuinely controls determinism
     const derivedSeed = yield* Random.nextIntBetween(1, 0x7fff_ffff);
-    const roomLayer = Room.layerOf({
-      ...(options.world ?? {}),
-      seed: derivedSeed,
-    });
+    const roomLayer = Room.layerOf({ ...(options.world ?? {}), seed: derivedSeed });
     return yield* runScenario(options).pipe(
       Effect.provide(Layer.mergeAll(roomLayer, TestClock.layer())),
     );

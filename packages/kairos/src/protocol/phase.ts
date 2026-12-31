@@ -81,7 +81,7 @@ export function phaseMaskUnion(a: PhaseMask, b: PhaseMask): PhaseMask {
   if (trimmedLen === 0) {
     return { lo, hi };
   }
-  const overflow = new Array<number>(trimmedLen);
+  const overflow = new Array<number>(trimmedLen).fill(0);
   for (let i = 0; i < trimmedLen; i += 1) {
     overflow[i] = ((ao?.[i] ?? 0) | (bo?.[i] ?? 0)) >>> 0;
   }

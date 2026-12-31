@@ -1,7 +1,9 @@
-// kairos/sim/tags — TagGraph DAG via effect/Graph (dfs + topo), arbitrary multi-word bitsets, RefTagSet with generation-safe TagLease, TagQuery, InteractionRule.
+// kairos/sim/tags — TagGraph DAG via _dag + Graph.dfs, arbitrary multi-word bitsets, generation-safe TagLease, optional TagQuery.
 
 import { Graph } from "effect";
 import type { EntityId } from "../protocol/ids.ts";
+import { fnvMixU32 } from "../protocol/snapshot.ts";
+import { compileDag } from "./_dag.ts";
 
 export interface TagLease {
   readonly entity: EntityId;
@@ -11,9 +13,9 @@ export interface TagLease {
 }
 
 export interface TagQuery {
-  readonly all: ReadonlyArray<string>;
-  readonly any: ReadonlyArray<string>;
-  readonly none: ReadonlyArray<string>;
+  readonly all?: ReadonlyArray<string>;
+  readonly any?: ReadonlyArray<string>;
+  readonly none?: ReadonlyArray<string>;
 }
 
 export type InteractionKind = "blocks" | "cancels";
@@ -35,77 +37,43 @@ export interface TagGraph {
 
 export interface RefTagSet {
   add(entity: EntityId, tag: string): TagLease;
+  acquireBit(entity: EntityId, bit: number): number;
+  releaseBit(entity: EntityId, bit: number, generation: number): void;
   count(entity: EntityId, tag: string): number;
   has(entity: EntityId, tag: string): boolean;
   matches(entity: EntityId, query: TagQuery): boolean;
   applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>): void;
   clear(entity: EntityId): void;
+  hashState(h: number, entities: Uint32Array, entityCount: number): number;
 }
 
 export function compileTagGraph(
   tags: ReadonlyArray<string>,
   edges: ReadonlyArray<readonly [string, string]>,
 ): TagGraph {
-  if (tags.length === 0) {
-    throw new RangeError("TagGraph requires at least one tag");
-  }
-  const indexByName = new Map<string, number>();
-  for (let i = 0; i < tags.length; i += 1) {
-    const tag = tags[i];
-    if (tag === undefined || tag.trim().length === 0) {
-      throw new RangeError("Invalid tag name");
-    }
-    if (indexByName.has(tag)) {
-      throw new RangeError(`Duplicate tag "${tag}"`);
-    }
-    indexByName.set(tag, i);
-  }
-
-  const graph = Graph.directed<string, string>((mutable) => {
-    for (const tag of tags) {
-      Graph.addNode(mutable, tag);
-    }
-    for (const edge of edges) {
-      const from = indexByName.get(edge[0]);
-      const to = indexByName.get(edge[1]);
-      if (from === undefined || to === undefined) {
-        throw new RangeError(`TagGraph edge references unknown tag "${edge[0]}" -> "${edge[1]}"`);
-      }
-      Graph.addEdge(mutable, from, to, "implies");
-    }
-    return undefined;
-  });
-
-  if (!Graph.isAcyclic(graph)) {
-    throw new RangeError("TagGraph must be a DAG");
-  }
-
+  const dag = compileDag(tags, edges, "TagGraph");
   const wordCount = Math.ceil(tags.length / 32);
-  // Flat table: impliedWords[tagBit * wordCount + w]
   const impliedWords = new Uint32Array(tags.length * wordCount);
-  for (let i = 0; i < tags.length; i += 1) {
-    const rowBase = i * wordCount;
-    for (const reachable of Graph.indices(Graph.dfs(graph, { start: [i] }))) {
-      const w = reachable >>> 5;
-      const bit = reachable & 31;
-      impliedWords[rowBase + w] = ((impliedWords[rowBase + w] ?? 0) | ((1 << bit) >>> 0)) >>> 0;
-    }
-  }
 
-  const order: string[] = [];
-  for (const index of Graph.indices(Graph.topo(graph))) {
-    const name = tags[index];
-    if (name !== undefined) {
-      order.push(name);
+  for (let i = 0; i < tags.length; i += 1) {
+    const startNode = dag.nodeIndices[i];
+    if (startNode === undefined) continue;
+    const rowBase = i * wordCount;
+    for (const reachableName of Graph.values(Graph.dfs(dag.graph, { start: [startNode] }))) {
+      const bitIdx = dag.indexByName.get(reachableName);
+      if (bitIdx === undefined) continue;
+      const w = bitIdx >>> 5;
+      const mask = (1 << (bitIdx & 31)) >>> 0;
+      impliedWords[rowBase + w] = ((impliedWords[rowBase + w] ?? 0) | mask) >>> 0;
     }
   }
 
   return {
     tags,
-    order,
+    order: dag.order,
     wordCount,
     bitOf(tag: string): number {
-      const bit = indexByName.get(tag);
+      const bit = dag.indexByName.get(tag);
       if (bit === undefined) {
         throw new RangeError(`Unknown tag "${tag}"`);
       }
@@ -128,16 +96,14 @@ interface EntityTags {
   readonly bits: Uint32Array;
 }
 
-export function makeRefTagSet(graph: TagGraph): RefTagSet {
+export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => boolean): RefTagSet {
   const entities = new Map<number, EntityTags>();
   const tagCount = graph.tags.length;
   const wordCount = graph.wordCount;
 
   function stateOf(entity: EntityId): EntityTags {
     const existing = entities.get(entity);
-    if (existing !== undefined) {
-      return existing;
-    }
+    if (existing !== undefined) return existing;
     const created: EntityTags = {
       counts: new Uint16Array(tagCount),
       generations: new Uint32Array(tagCount),
@@ -150,9 +116,7 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
   function rebuild(state: EntityTags): void {
     state.bits.fill(0);
     for (let i = 0; i < tagCount; i += 1) {
-      if ((state.counts[i] ?? 0) === 0) {
-        continue;
-      }
+      if ((state.counts[i] ?? 0) === 0) continue;
       for (let w = 0; w < wordCount; w += 1) {
         state.bits[w] = ((state.bits[w] ?? 0) | graph.impliedWord(i, w)) >>> 0;
       }
@@ -160,25 +124,35 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
   }
 
   function hasBit(state: EntityTags | undefined, bit: number): boolean {
-    if (state === undefined) {
-      return false;
-    }
-    const w = bit >>> 5;
-    const mask = (1 << (bit & 31)) >>> 0;
-    return ((state.bits[w] ?? 0) & mask) !== 0;
+    if (state === undefined) return false;
+    return (((state.bits[bit >>> 5] ?? 0) >>> (bit & 31)) & 1) === 1;
   }
 
   return {
-    add(entity: EntityId, tag: string): TagLease {
-      const bit = graph.bitOf(tag);
+    acquireBit(entity: EntityId, bit: number): number {
+      if (isAlive !== undefined && !isAlive(entity)) {
+        throw new RangeError(`Cannot add tag bit ${String(bit)} to dead entity ${String(entity)}`);
+      }
       const state = stateOf(entity);
       const next = (state.counts[bit] ?? 0) + 1;
-      if (next > 0xffff) {
-        throw new RangeError(`Tag ref-count overflow for "${tag}"`);
-      }
+      if (next > 0xffff) throw new RangeError(`Tag ref-count overflow at bit ${String(bit)}`);
       state.counts[bit] = next;
-      const leaseGen = state.generations[bit] ?? 0;
       rebuild(state);
+      return state.generations[bit] ?? 0;
+    },
+    releaseBit(entity: EntityId, bit: number, generation: number): void {
+      const state = entities.get(entity);
+      if (state === undefined || (state.generations[bit] ?? 0) !== generation) return;
+      const current = state.counts[bit] ?? 0;
+      if (current > 0) {
+        state.counts[bit] = current - 1;
+        rebuild(state);
+      }
+    },
+    add(entity: EntityId, tag: string): TagLease {
+      const bit = graph.bitOf(tag);
+      const leaseGen = this.acquireBit(entity, bit);
+      const state = stateOf(entity);
       let revoked = false;
       return {
         entity,
@@ -187,14 +161,9 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
           return revoked || (state.generations[bit] ?? 0) !== leaseGen;
         },
         revoke(): void {
-          if (revoked) {
-            return;
-          }
+          if (revoked) return;
           revoked = true;
-          // Stale lease from before a cancel/clear must NOT decrement a newer lease!
-          if ((state.generations[bit] ?? 0) !== leaseGen) {
-            return;
-          }
+          if ((state.generations[bit] ?? 0) !== leaseGen) return;
           const current = state.counts[bit] ?? 0;
           if (current > 0) {
             state.counts[bit] = current - 1;
@@ -205,23 +174,20 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
     },
     count(entity: EntityId, tag: string): number {
       const state = entities.get(entity);
-      if (state === undefined) {
-        return 0;
-      }
-      return state.counts[graph.bitOf(tag)] ?? 0;
+      return state === undefined ? 0 : (state.counts[graph.bitOf(tag)] ?? 0);
     },
     has(entity: EntityId, tag: string): boolean {
       return hasBit(entities.get(entity), graph.bitOf(tag));
     },
     matches(entity: EntityId, query: TagQuery): boolean {
       const state = entities.get(entity);
-      for (let i = 0; i < query.all.length; i += 1) {
-        const tag = query.all[i];
-        if (tag !== undefined && !hasBit(state, graph.bitOf(tag))) {
-          return false;
+      if (query.all !== undefined) {
+        for (let i = 0; i < query.all.length; i += 1) {
+          const tag = query.all[i];
+          if (tag !== undefined && !hasBit(state, graph.bitOf(tag))) return false;
         }
       }
-      if (query.any.length > 0) {
+      if (query.any !== undefined && query.any.length > 0) {
         let matched = false;
         for (let i = 0; i < query.any.length; i += 1) {
           const tag = query.any[i];
@@ -230,38 +196,27 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
             break;
           }
         }
-        if (!matched) {
-          return false;
-        }
+        if (!matched) return false;
       }
-      for (let i = 0; i < query.none.length; i += 1) {
-        const tag = query.none[i];
-        if (tag !== undefined && hasBit(state, graph.bitOf(tag))) {
-          return false;
+      if (query.none !== undefined) {
+        for (let i = 0; i < query.none.length; i += 1) {
+          const tag = query.none[i];
+          if (tag !== undefined && hasBit(state, graph.bitOf(tag))) return false;
         }
       }
       return true;
     },
     applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>): void {
       const state = entities.get(entity);
-      if (state === undefined || rules.length === 0) {
-        return;
-      }
-      // Run bounded fixed-point so rule ordering is deterministic and implied tags are canceled too
+      if (state === undefined || rules.length === 0) return;
       const maxPasses = rules.length + 1;
       for (let pass = 0; pass < maxPasses; pass += 1) {
         let changed = false;
         for (let r = 0; r < rules.length; r += 1) {
           const rule = rules[r];
-          if (rule === undefined || rule.kind !== "cancels") {
-            continue;
-          }
-          const whenBit = graph.bitOf(rule.when);
-          if (!hasBit(state, whenBit)) {
-            continue;
-          }
+          if (rule === undefined || rule.kind !== "cancels") continue;
+          if (!hasBit(state, graph.bitOf(rule.when))) continue;
           const targetBit = graph.bitOf(rule.target);
-          // Cancel every active direct tag that implies targetBit (including targetBit itself)
           for (let i = 0; i < tagCount; i += 1) {
             if ((state.counts[i] ?? 0) > 0 && graph.implies(i, targetBit)) {
               state.counts[i] = 0;
@@ -270,17 +225,13 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
             }
           }
         }
-        if (!changed) {
-          break;
-        }
+        if (!changed) break;
         rebuild(state);
       }
     },
     clear(entity: EntityId): void {
       const state = entities.get(entity);
-      if (state === undefined) {
-        return;
-      }
+      if (state === undefined) return;
       for (let i = 0; i < tagCount; i += 1) {
         if ((state.counts[i] ?? 0) > 0) {
           state.counts[i] = 0;
@@ -289,6 +240,20 @@ export function makeRefTagSet(graph: TagGraph): RefTagSet {
       }
       state.bits.fill(0);
       entities.delete(entity);
+    },
+    hashState(h: number, entityIds: Uint32Array, entityCount: number): number {
+      let acc = fnvMixU32(h, tagCount);
+      for (let i = 0; i < entityCount; i += 1) {
+        const id = entityIds[i] ?? 0;
+        const state = entities.get(id);
+        for (let w = 0; w < wordCount; w += 1) {
+          acc = fnvMixU32(acc, state === undefined ? 0 : (state.bits[w] ?? 0));
+        }
+        for (let t = 0; t < tagCount; t += 1) {
+          acc = fnvMixU32(acc, state === undefined ? 0 : (state.counts[t] ?? 0));
+        }
+      }
+      return acc;
     },
   };
 }
@@ -303,11 +268,8 @@ export function canAddTag(
   const candidateBit = graph.bitOf(candidate);
   for (let i = 0; i < rules.length; i += 1) {
     const rule = rules[i];
-    if (rule === undefined || rule.kind !== "blocks") {
-      continue;
-    }
-    const targetBit = graph.bitOf(rule.target);
-    if (graph.implies(candidateBit, targetBit) && tags.has(entity, rule.when)) {
+    if (rule === undefined || rule.kind !== "blocks") continue;
+    if (graph.implies(candidateBit, graph.bitOf(rule.target)) && tags.has(entity, rule.when)) {
       return false;
     }
   }

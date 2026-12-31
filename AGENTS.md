@@ -10,14 +10,14 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 - **Hardware local:** GPU **AMD** (nunca assuma NVIDIA/CUDA).
 - **Isolamento:** nunca toque arquivos fora de `/home/yorizel/Documents/kairos-engine`.
 
-## Checklist-Guilhotina (Aplicar em Todo Código e Toda Revisão Adversarial Neon ↔ Helium)
+## Checklist-Guilhotina (Aplicar em Todo Código e Toda Revisão Adversarial Neon ↔ Neon)
 1. **Imports diretos:** importa `effect/*`, `three/webgpu` e `@alchemy.run/domain` diretamente — **ZERO `adapters/`**, fachadas, wrappers ou `createX` redundante.
-2. **Zero wrappers vazios:** nenhuma função que só embrulha `Effect.gen` de 1 linha ou `Effect.fn` em volta de `sync`.
+2. **Estilo declarativo puro, zero indireção & zero retrocompatibilidade:** prefira dados/specs declarativos a funções helper que só adicionam indireção; nenhuma função que só embrulha `Effect.gen` de 1 linha, passthrough de 1 linha ou `Effect.fn` em volta de `sync`. Ao melhorar uma API, **apague a forma antiga na hora** — zero alias, zero shim, zero `@deprecated`.
 3. **Sem guards manuais:** zero `isRecord`/`isString` escritos na mão — use `Schema` na borda e `Predicate.*` do `effect/Predicate` no resto.
 4. **Zero DTO + mapper redundante** entre dois tipos com o mesmo shape.
 5. **Zero barrel `index.ts`**, zero arquivo de ~15 linhas só re-exportando, zero pacote/pasta vazia "para depois" — use subpaths explícitos em `package.json` `exports` e importe direto do arquivo.
 6. **Hot loop 20–60 Hz 100% puro:** zero `Effect`, `Fiber`, `Schema.decode`, `new`, `[]`, `.map` ou alocação por tick dentro de `tick`/`step`/`onFrame`.
-7. **1 único `World` síncrono (NÃO 7 `Context.Service`/Layers):** as 7 primitivas vivem num único `World` síncrono (`makeWorld` + `world.step()`); na casca Effect existe apenas `Room` (`Context.Service` com `static readonly layer = Layer.effect(...)`) chamando `Effect.sync(() => world.step())`.
+7. **1 único `World` síncrono (NÃO 7 `Context.Service`/Layers):** as 7 primitivas vivem num único `World` síncrono (`makeWorld` + `world.step()`); na casca Effect existe apenas `Room` (`Context.Service` com `Layer.sync(...)`) chamando `Effect.sync(() => world.step())`.
 8. **Zero reimplementação:** não reimplemente grafo, cache, fila, worker, MCP, CLI, event store ou 2PC que `effect@4.2.1` ou `@alchemy.run/domain` já entregam prontos.
 9. **Durabilidade só em fatos raros:** via `Domain.Command` + 1 `Layer` de host do Alchemy (`Domain.InMemory | DomainCloudflare.layerDurableObjects() | DomainRivet.layerDurableObjects() | DomainCluster.layerEntities()`) — nunca no tick 60 Hz e sem `HostLayer`/`DurableBridge` custom.
 10. **Higiene absoluta:** zero mock (`vi.mock`/`spyOn`), zero `fast-check`, zero `tsc` (só `tsrs`), zero `as` (nem `as const` — use `lit(...)` / `<const T>`), zero `any`, zero `!`, Z3 (`Prove`) só em Node (nunca Bun).
@@ -26,3 +26,4 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 - **Zero vocabulário de gênero no núcleo:** proibido `skill`, `boss`, `hp`, `mana`, `qi`, `raid`, `hitstop`, `limb`, `sect`, `morale`, `crater`, `on_hit`, `on_cast` em `protocol/` e `sim/`.
 - **Effect v4.2.1 idiomático na casca:** `Context.Service`, `Layer.effect`, `Effect.fn` / `Effect.fnUntraced`, `Schema.TaggedError`, `Schema.Literals([...])`, `Predicate.*`, `Effect.acquireRelease` + `Scope`, `Random.withSeed`, `TestClock.layer()`, `Arbitrary.checkEffect`.
 - **Gates:** `bun run check` (`tsrs` + `oxlint` com `@kairos/oxlint` e `import/no-cycle`) + `bun run test` 100% verdes. Fronteiras ficam no Bun Isolated Linker + `package.json` `exports`.
+- **Auditoria Zero-Base a cada 5 iterações (`I05`, `I10`, `I15`, `I20`, `I25`, `I30`, `I35`, `I40`, `I45`):** revisar **toda** a `kairos-engine` do zero para garantir que ela contém **apenas primitivas puras e 100% agnósticas**; qualquer lógica específica de jogo/gênero que tiver vazado para o núcleo é expulsa imediatamente para plugin do jogo.

@@ -1,4 +1,4 @@
-// kairos/sim/world — 1 synchronous World holding all 7 SoA primitives with zero per-tick allocations.
+// kairos/sim/world — 1 synchronous World composing all 7 SoA primitives with declarative Plugins, auto-granted window tags, and full StateHash.
 
 import type { CueBinding, CueEmission, CueTrigger } from "../protocol/cue.ts";
 import {
@@ -7,38 +7,42 @@ import {
   simTick,
   type ControllerId,
   type EntityId,
-  type SimTick,
   type SocketId,
 } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
 import type { PhaseMask } from "../protocol/phase.ts";
 import {
+  FNV_OFFSET_BASIS,
   hashSnapshotViews,
   readonlyNumericView,
   type ReadonlyNumericView,
   type ReadonlySnapshot,
 } from "../protocol/snapshot.ts";
-import type { SpatialVolume } from "../protocol/volume.ts";
-import {
-  compileActionGraph,
-  defineAction,
-  makeActionRuntime,
-  type ActionDef,
-  type ActionRuntime,
-  type WindowHooks,
-} from "./actions.ts";
-import { makeSimClock, type SimClock } from "./clock.ts";
+import type { SpatialVolume, Vec3, VolumeShape } from "../protocol/volume.ts";
 import {
   allocateTypedArray,
   clearSlot,
   copySlot,
-  denseSlot,
-  growTypedArray,
+  growF64,
+  growNumericArray,
+  growU32,
   makeLiveWriteColumn,
+  type LiveColumnBacking,
+} from "./_storage.ts";
+import {
+  compileActionTable,
+  makeActionRuntime,
+  type ActionDef,
+  type ActionRuntime,
+  type ActiveWindow,
+  type WindowHooks,
+} from "./actions.ts";
+import { makeSimClock, type SimClock } from "./clock.ts";
+import {
+  denseSlot,
   type ColDef,
   type ComponentDef,
   type DenseSlot,
-  type LiveColumnBacking,
   type WriteNumericColumn,
 } from "./columns.ts";
 import {
@@ -46,11 +50,11 @@ import {
   makeIntentScheduler,
   type IntentScheduler,
 } from "./intents.ts";
+import type { Plugin } from "./plugin.ts";
 import {
   makeSpatialFrame,
-  validateContactBufferCount,
-  type ContactBuffer,
   type ContactFilter,
+  type ContactView,
   type SpatialFrame,
 } from "./spatial.ts";
 import {
@@ -59,7 +63,6 @@ import {
   type Conversion,
   type StatDef,
   type StatEdge,
-  type StatModifier,
   type StatStore,
 } from "./stats.ts";
 import {
@@ -92,50 +95,11 @@ export const System = {
     readonly reads: ReadonlyArray<Reads>;
     readonly run: (world: World) => void;
   } & (NoInfer<ValidateDisjoint<Owns, Reads>> extends never ? never : object)): SystemDef {
-    if (spec.id.trim().length === 0) {
-      throw new RangeError(`Invalid system id: "${spec.id}"`);
-    }
-    if (!Number.isInteger(spec.phase)) {
-      throw new RangeError(`Invalid system phase: ${String(spec.phase)}`);
-    }
+    if (spec.id.trim().length === 0) throw new RangeError(`Invalid system id: "${spec.id}"`);
+    if (!Number.isInteger(spec.phase)) throw new RangeError(`Invalid system phase: ${String(spec.phase)}`);
     return spec;
   },
 };
-
-export function permuteSamePhase(systems: ReadonlyArray<SystemDef>, seed: number): SystemDef[] {
-  const phases = new Map<number, SystemDef[]>();
-  for (const system of systems) {
-    const bucket = phases.get(system.phase);
-    if (bucket === undefined) {
-      phases.set(system.phase, [system]);
-    } else {
-      bucket.push(system);
-    }
-  }
-  const phaseIds = Array.from(phases.keys()).sort((a, b) => a - b);
-  const ordered: SystemDef[] = [];
-  let state = seed >>> 0;
-  if (state === 0) {
-    state = 0x9e3779b9;
-  }
-  for (const phase of phaseIds) {
-    const bucket = phases.get(phase) ?? [];
-    for (let i = bucket.length - 1; i > 0; i -= 1) {
-      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-      const j = state % (i + 1);
-      const tmp = bucket[i];
-      const swap = bucket[j];
-      if (tmp !== undefined && swap !== undefined) {
-        bucket[i] = swap;
-        bucket[j] = tmp;
-      }
-    }
-    for (const system of bucket) {
-      ordered.push(system);
-    }
-  }
-  return ordered;
-}
 
 export interface TickEvents {
   spawned: Uint32Array<ArrayBuffer>;
@@ -146,41 +110,40 @@ export interface TickEvents {
   wokenCount: number;
 }
 
-export interface Outbox {
-  readonly keys: ReadonlyArray<string>;
-  readonly entities: Uint32Array;
+export type WindowEventPhase = "enter" | "exit";
+
+export interface WindowEventView {
   readonly count: number;
-  push(key: string, entity: EntityId): void;
-  clear(): void;
+  entityAt(index: number): EntityId;
+  actionAt(index: number): string;
+  keyAt(index: number): string;
+  phaseAt(index: number): WindowEventPhase;
+}
+
+export interface TickIntentView {
+  readonly count: number;
+  at(index: number): IntentEnvelope;
+}
+
+export interface CueEmitSpec {
+  readonly binding: CueBinding;
+  readonly source: EntityId;
+  readonly target?: EntityId;
+  readonly point?: Vec3;
+  readonly normal?: Vec3;
+  readonly key?: string;
 }
 
 export interface CueQueue {
   readonly count: number;
-  emit(
-    binding: CueBinding,
-    source: EntityId,
-    target: EntityId | 0,
-    px: number,
-    py: number,
-    pz: number,
-    nx: number,
-    ny: number,
-    nz: number,
-    tick: SimTick,
-    key?: string,
-  ): void;
-  emitFromContacts(
-    binding: CueBinding,
-    source: EntityId,
-    tick: SimTick,
-    contacts: ContactBuffer,
-    key?: string,
-  ): number;
+  emit(spec: CueEmitSpec): void;
+  emitContacts(binding: CueBinding, source: EntityId, contacts: ContactView, key?: string): number;
   read(index: number): CueEmission;
   clear(): void;
 }
 
-interface ColumnStore extends LiveColumnBacking {
+interface ColumnStore {
+  readonly backing: LiveColumnBacking;
   readonly qualifiedName: string;
   readonly view: WriteNumericColumn;
 }
@@ -189,18 +152,18 @@ export interface WorldOptions {
   readonly capacity?: number;
   readonly seed?: number;
   readonly fixedDt?: number;
-  readonly rewindTicks?: number;
+  readonly plugins?: ReadonlyArray<Plugin>;
   readonly tags?: ReadonlyArray<string>;
   readonly tagEdges?: ReadonlyArray<readonly [string, string]>;
+  readonly interactionRules?: ReadonlyArray<InteractionRule>;
   readonly stats?: ReadonlyArray<StatDef>;
   readonly statEdges?: ReadonlyArray<StatEdge>;
   readonly conversions?: ReadonlyArray<Conversion>;
   readonly actions?: ReadonlyArray<ActionDef>;
-  readonly actionEdges?: ReadonlyArray<readonly [string, string]>;
   readonly sequences?: ReadonlyArray<string>;
   readonly sequenceEdges?: ReadonlyArray<readonly [string, string]>;
-  readonly interactionRules?: ReadonlyArray<InteractionRule>;
-  readonly shuffleSeed?: number;
+  readonly components?: ReadonlyArray<ComponentDef>;
+  readonly systems?: ReadonlyArray<SystemDef>;
 }
 
 export interface World {
@@ -212,7 +175,8 @@ export interface World {
   readonly actions: ActionRuntime;
   readonly intents: IntentScheduler;
   readonly events: TickEvents;
-  readonly outbox: Outbox;
+  readonly windowEvents: WindowEventView;
+  readonly tickIntents: TickIntentView;
   readonly cues: CueQueue;
   readonly entityCount: number;
   readonly capacity: number;
@@ -222,48 +186,27 @@ export interface World {
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
   column(component: string, column: string): WriteNumericColumn;
-  queryContacts(
-    volume: SpatialVolume,
+  queryContacts(volume: SpatialVolume, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
+  queryShapeContacts(
+    shape: VolumeShape,
+    originEntity: EntityId,
+    yaw: number,
     phaseMask: PhaseMask,
-    out: ContactBuffer,
     filter?: ContactFilter,
-  ): number;
+  ): ContactView;
   hasComponent(name: string): boolean;
   hasSystem(id: string): boolean;
   addComponent(def: ComponentDef): void;
   addSystem(system: SystemDef): void;
+  setSystems(ordered: ReadonlyArray<SystemDef>): void;
   systems(): ReadonlyArray<SystemDef>;
-  shuffleSystems(seed: number): void;
   addTag(entity: EntityId, tag: string): TagLease | undefined;
-  addModifier(entity: EntityId, modifier: StatModifier): void;
-  pushIntent(envelope: IntentEnvelope): void;
   possess(controller: ControllerId, entity: EntityId): void;
   step(): void;
   snapshot(): ReadonlySnapshot;
 }
 
-const DEFAULT_TAGS = ["active", "bound"];
-const DEFAULT_STATS: ReadonlyArray<StatDef> = [
-  { name: "rate", base: 1 },
-  { name: "mass", base: 1 },
-];
-const DEFAULT_ACTIONS: ReadonlyArray<ActionDef> = [
-  defineAction("idle", 4, [{ key: "idle_window", fromTick: 0, toTick: 2 }]),
-];
-
-function growU32(source: Uint32Array<ArrayBuffer>, next: number): Uint32Array<ArrayBuffer> {
-  const out = new Uint32Array(next);
-  out.set(source);
-  return out;
-}
-
-function growF64(source: Float64Array<ArrayBuffer>, next: number): Float64Array<ArrayBuffer> {
-  const out = new Float64Array(next);
-  out.set(source);
-  return out;
-}
-
-function makeCueQueue(initialCapacity = 64): CueQueue {
+function makeCueQueue(getTick: () => number, initialCapacity = 64): CueQueue {
   let cap = Math.max(16, initialCapacity);
   let count = 0;
   const cueIds: string[] = new Array<string>(cap).fill("");
@@ -305,9 +248,9 @@ function makeCueQueue(initialCapacity = 64): CueQueue {
     cap = next;
   }
 
-  function validateCueArgs(
+  function validate(
     binding: CueBinding,
-    resolvedKey: string,
+    key: string,
     px: number,
     py: number,
     pz: number,
@@ -315,21 +258,10 @@ function makeCueQueue(initialCapacity = 64): CueQueue {
     ny: number,
     nz: number,
   ): void {
-    if (binding.cueId.trim().length === 0) {
-      throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
-    }
-    if (resolvedKey.trim().length === 0) {
-      throw new RangeError(`Invalid Cue key: "${resolvedKey}"`);
-    }
-    if (
-      !Number.isFinite(px) ||
-      !Number.isFinite(py) ||
-      !Number.isFinite(pz) ||
-      !Number.isFinite(nx) ||
-      !Number.isFinite(ny) ||
-      !Number.isFinite(nz)
-    ) {
-      throw new RangeError("Cue coordinates and normal must be finite");
+    if (binding.cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
+    if (key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${key}"`);
+    if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz) || !Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) {
+      throw new RangeError("Cue point and normal must be finite");
     }
   }
 
@@ -344,13 +276,11 @@ function makeCueQueue(initialCapacity = 64): CueQueue {
     ny: number,
     nz: number,
     key: string,
-    tick: SimTick,
+    tick: number,
     batchStart: number,
     batchCount: number,
   ): void {
-    if (count >= cap) {
-      grow();
-    }
+    if (count >= cap) grow();
     cueIds[count] = binding.cueId;
     triggers[count] = binding.trigger;
     sockets[count] = binding.socket;
@@ -373,64 +303,43 @@ function makeCueQueue(initialCapacity = 64): CueQueue {
     get count(): number {
       return count;
     },
-    emit(binding, source, target, px, py, pz, nx, ny, nz, tick, key = binding.key): void {
-      validateCueArgs(binding, key, px, py, pz, nx, ny, nz);
-      pushRaw(binding, source, target, px, py, pz, nx, ny, nz, key, tick, count, target === 0 ? 0 : 1);
+    emit(spec: CueEmitSpec): void {
+      const key = spec.key ?? spec.binding.key;
+      const px = spec.point?.x ?? 0;
+      const py = spec.point?.y ?? 0;
+      const pz = spec.point?.z ?? 0;
+      const nx = spec.normal?.x ?? 0;
+      const ny = spec.normal?.y ?? 1;
+      const nz = spec.normal?.z ?? 0;
+      validate(spec.binding, key, px, py, pz, nx, ny, nz);
+      const target = spec.target ?? 0;
+      pushRaw(spec.binding, spec.source, target, px, py, pz, nx, ny, nz, key, getTick(), count, target === 0 ? 0 : 1);
     },
-    emitFromContacts(binding, source, tick, contacts, key = binding.key): number {
-      if (binding.cueId.trim().length === 0) {
-        throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
-      }
-      if (key.trim().length === 0) {
-        throw new RangeError(`Invalid Cue key: "${key}"`);
-      }
-      const n = validateContactBufferCount(contacts);
-      if (n === 0) {
-        return 0;
-      }
-      // Validate upfront before mutating count so a bad entry never leaves a partial batch
-      for (let i = 0; i < n; i += 1) {
-        if ((contacts.targets[i] ?? 0) === 0) {
-          continue;
-        }
-        validateCueArgs(
-          binding,
-          key,
-          contacts.pointX[i] ?? 0,
-          contacts.pointY[i] ?? 0,
-          contacts.pointZ[i] ?? 0,
-          contacts.normalX[i] ?? 0,
-          contacts.normalY[i] ?? 1,
-          contacts.normalZ[i] ?? 0,
-        );
-      }
+    emitContacts(binding: CueBinding, source: EntityId, contacts: ContactView, key = binding.key): number {
+      if (binding.cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
+      if (key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${key}"`);
+      const n = contacts.count;
+      if (n === 0) return 0;
+      const tick = getTick();
       const start = count;
       for (let i = 0; i < n; i += 1) {
-        const rawTarget = contacts.targets[i] ?? 0;
-        if (rawTarget === 0) {
-          continue;
-        }
         pushRaw(
           binding,
           source,
-          entityId(rawTarget),
-          contacts.pointX[i] ?? 0,
-          contacts.pointY[i] ?? 0,
-          contacts.pointZ[i] ?? 0,
-          contacts.normalX[i] ?? 0,
-          contacts.normalY[i] ?? 1,
-          contacts.normalZ[i] ?? 0,
+          contacts.targetAt(i),
+          contacts.pointX(i),
+          contacts.pointY(i),
+          contacts.pointZ(i),
+          contacts.normalX(i),
+          contacts.normalY(i),
+          contacts.normalZ(i),
           key,
           tick,
           start,
-          0,
+          n,
         );
       }
-      const emitted = count - start;
-      for (let i = start; i < count; i += 1) {
-        batchCounts[i] = emitted;
-      }
-      return emitted;
+      return n;
     },
     read(index: number): CueEmission {
       if (!Number.isInteger(index) || index < 0 || index >= count) {
@@ -448,9 +357,7 @@ function makeCueQueue(initialCapacity = 64): CueQueue {
       const batchTargets: EntityId[] = [];
       for (let i = 0; i < bCount; i += 1) {
         const t = targets[bStart + i] ?? 0;
-        if (t !== 0) {
-          batchTargets.push(entityId(t));
-        }
+        if (t !== 0) batchTargets.push(entityId(t));
       }
       const payload = {
         source,
@@ -461,14 +368,29 @@ function makeCueQueue(initialCapacity = 64): CueQueue {
         key,
         tick,
       };
-      return socket === undefined
-        ? { cueId, trigger, payload }
-        : { cueId, trigger, socket, payload };
+      return socket === undefined ? { cueId, trigger, payload } : { cueId, trigger, socket, payload };
     },
     clear(): void {
       count = 0;
     },
   };
+}
+
+function validateSamePhaseOwns(systems: ReadonlyArray<SystemDef>): void {
+  const ownsByPhase = new Map<number, Set<string>>();
+  for (const sys of systems) {
+    let owned = ownsByPhase.get(sys.phase);
+    if (owned === undefined) {
+      owned = new Set<string>();
+      ownsByPhase.set(sys.phase, owned);
+    }
+    for (const col of sys.owns) {
+      if (owned.has(col)) {
+        throw new RangeError(`Phase ${String(sys.phase)} has conflicting owns on "${col}" (system "${sys.id}")`);
+      }
+      owned.add(col);
+    }
+  }
 }
 
 export function makeWorld(options: WorldOptions = {}): World {
@@ -477,48 +399,73 @@ export function makeWorld(options: WorldOptions = {}): World {
     throw new RangeError(`Invalid World capacity: ${String(capacity)}`);
   }
 
-  const wakeCapacity = Math.max(capacity, 256);
-  const clock = makeSimClock({
-    fixedDt: options.fixedDt ?? 1 / 60,
-    seed: options.seed ?? 1,
-    wakeCapacity,
-  });
-  const spatial = makeSpatialFrame({
-    maxEntities: Math.max(capacity, 256),
-    ...(options.rewindTicks === undefined ? {} : { rewindTicks: options.rewindTicks }),
-  });
-  const tagGraph = compileTagGraph(
-    options.tags ?? DEFAULT_TAGS,
-    options.tagEdges ?? (options.tags === undefined ? [["bound", "active"]] : []),
-  );
-  const tags = makeRefTagSet(tagGraph);
-  const statDefs = options.stats ?? DEFAULT_STATS;
-  const statGraph = compileStatGraph(statDefs, options.statEdges ?? []);
-  const stats = makeStatStore(statGraph, statDefs);
-  for (const conversion of options.conversions ?? []) {
-    stats.addConversion(conversion);
+  // Merge declarative plugins + explicit WorldOptions atomically (zero fake defaults!)
+  const mergedTags: string[] = [...(options.tags ?? [])];
+  const mergedTagEdges: Array<readonly [string, string]> = [...(options.tagEdges ?? [])];
+  const mergedRules: InteractionRule[] = [...(options.interactionRules ?? [])];
+  const mergedStats: StatDef[] = [...(options.stats ?? [])];
+  const mergedStatEdges: StatEdge[] = [...(options.statEdges ?? [])];
+  const mergedConversions: Conversion[] = [...(options.conversions ?? [])];
+  const mergedActions: ActionDef[] = [...(options.actions ?? [])];
+  const mergedSequences: string[] = [...(options.sequences ?? [])];
+  const mergedSequenceEdges: Array<readonly [string, string]> = [...(options.sequenceEdges ?? [])];
+  const mergedComponents: ComponentDef[] = [...(options.components ?? [])];
+  const mergedSystems: SystemDef[] = [...(options.systems ?? [])];
+
+  const seenPluginIds = new Set<string>();
+  for (const plugin of options.plugins ?? []) {
+    if (seenPluginIds.has(plugin.id)) throw new RangeError(`Duplicate plugin id "${plugin.id}"`);
+    seenPluginIds.add(plugin.id);
+    if (plugin.tags !== undefined) mergedTags.push(...plugin.tags);
+    if (plugin.tagEdges !== undefined) mergedTagEdges.push(...plugin.tagEdges);
+    if (plugin.interactionRules !== undefined) mergedRules.push(...plugin.interactionRules);
+    if (plugin.stats !== undefined) mergedStats.push(...plugin.stats);
+    if (plugin.statEdges !== undefined) mergedStatEdges.push(...plugin.statEdges);
+    if (plugin.conversions !== undefined) mergedConversions.push(...plugin.conversions);
+    if (plugin.actions !== undefined) mergedActions.push(...plugin.actions);
+    if (plugin.sequences !== undefined) mergedSequences.push(...plugin.sequences);
+    if (plugin.sequenceEdges !== undefined) mergedSequenceEdges.push(...plugin.sequenceEdges);
+    if (plugin.components !== undefined) mergedComponents.push(...plugin.components);
+    if (plugin.systems !== undefined) mergedSystems.push(...plugin.systems);
   }
-  const actionGraph = compileActionGraph(options.actions ?? DEFAULT_ACTIONS, options.actionEdges ?? []);
-  const intents = makeIntentScheduler(
-    compileSequenceGraph(
-      options.sequences ?? ["root", "follow"],
-      options.sequenceEdges ?? (options.sequences === undefined ? [["root", "follow"]] : []),
-    ),
-  );
-  const rules = options.interactionRules ?? [];
 
   let entities: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
   const slotByEntity = new Map<number, number>();
   let entityCount = 0;
   let nextEntity = 1;
+  const isEntityAlive = (entity: EntityId): boolean => slotByEntity.has(entity);
 
-  // 2-level map eliminates `${component}.${column}` string allocation on world.column() in hot loops!
+  const wakeCapacity = Math.max(capacity, 256);
+  const clock = makeSimClock({ fixedDt: options.fixedDt ?? 1 / 60, seed: options.seed ?? 1, wakeCapacity });
+  const spatial = makeSpatialFrame(Math.max(capacity, 64));
+  const tagGraph = compileTagGraph(mergedTags, mergedTagEdges);
+  const tags = makeRefTagSet(tagGraph, isEntityAlive);
+  const statGraph = compileStatGraph(mergedStats, mergedStatEdges);
+  const stats = makeStatStore(statGraph, mergedStats, isEntityAlive);
+  for (const conversion of mergedConversions) {
+    stats.addConversion(conversion);
+  }
+  const actionTable = compileActionTable(mergedActions);
+  // Validate all tag references upfront so typos fail at makeWorld() instead of mid-step()
+  for (const rule of mergedRules) {
+    tagGraph.bitOf(rule.when);
+    tagGraph.bitOf(rule.target);
+  }
+  for (const action of mergedActions) {
+    for (const blocker of action.blockedByTags) tagGraph.bitOf(blocker);
+    for (const w of action.windows) {
+      for (const tag of w.grantTags) tagGraph.bitOf(tag);
+    }
+  }
+  const intents = makeIntentScheduler(compileSequenceGraph(mergedSequences, mergedSequenceEdges));
+
   const columnsByComponent = new Map<string, Map<string, ColumnStore>>();
   const allColumns: ColumnStore[] = [];
   const components = new Map<string, ComponentDef>();
-  const systemIds = new Set<string>();
+  const systemsById = new Map<string, SystemDef>();
   const systems: SystemDef[] = [];
-  const statScratch = new Map<string, Float64Array>();
+  const statScratch = new Map<string, Float64Array<ArrayBuffer>>();
+  const hashScratch = new DataView(new ArrayBuffer(8));
 
   const events: TickEvents = {
     spawned: new Uint32Array(capacity),
@@ -529,80 +476,188 @@ export function makeWorld(options: WorldOptions = {}): World {
     wokenCount: 0,
   };
 
-  // Pre-allocated SoA Outbox — ZERO object allocations on push()!
-  let outboxCapacity = 64;
-  const outboxKeys: string[] = new Array<string>(outboxCapacity).fill("");
-  let outboxEntities: Uint32Array<ArrayBuffer> = new Uint32Array(outboxCapacity);
-  let outboxCount = 0;
+  // Pre-allocated SoA window events (replaces Outbox string-hack!)
+  let winCap = 64;
+  let winCount = 0;
+  let winEntities: Uint32Array<ArrayBuffer> = new Uint32Array(winCap);
+  const winActions: string[] = new Array<string>(winCap).fill("");
+  const winKeys: string[] = new Array<string>(winCap).fill("");
+  const winPhases: WindowEventPhase[] = new Array<WindowEventPhase>(winCap).fill("enter");
 
-  const outbox: Outbox = {
-    get keys(): ReadonlyArray<string> {
-      return outboxKeys;
-    },
-    get entities(): Uint32Array {
-      return outboxEntities;
-    },
-    get count(): number {
-      return outboxCount;
-    },
-    push(key: string, entity: EntityId): void {
-      if (outboxCount >= outboxCapacity) {
-        outboxCapacity *= 2;
-        outboxKeys.length = outboxCapacity;
-        outboxEntities = growU32(outboxEntities, outboxCapacity);
+  function pushWindowEvent(entity: EntityId, actionId: string, key: string, phase: WindowEventPhase): void {
+    if (winCount >= winCap) {
+      const prev = winCap;
+      winCap *= 2;
+      winEntities = growU32(winEntities, winCap);
+      for (let i = prev; i < winCap; i += 1) {
+        winActions.push("");
+        winKeys.push("");
+        winPhases.push("enter");
       }
-      outboxKeys[outboxCount] = key;
-      outboxEntities[outboxCount] = entity;
-      outboxCount += 1;
+    }
+    winEntities[winCount] = entity;
+    winActions[winCount] = actionId;
+    winKeys[winCount] = key;
+    winPhases[winCount] = phase;
+    winCount += 1;
+  }
+
+  function checkWinIdx(index: number): number {
+    if (!Number.isInteger(index) || index < 0 || index >= winCount) {
+      throw new RangeError(`WindowEventView index out of bounds: ${String(index)} (count ${String(winCount)})`);
+    }
+    return index;
+  }
+
+  const windowEvents: WindowEventView = {
+    get count(): number {
+      return winCount;
     },
-    clear(): void {
-      outboxCount = 0;
-    },
+    entityAt: (index) => entityId(winEntities[checkWinIdx(index)] ?? 0),
+    actionAt: (index) => winActions[checkWinIdx(index)] ?? "",
+    keyAt: (index) => winKeys[checkWinIdx(index)] ?? "",
+    phaseAt: (index) => winPhases[checkWinIdx(index)] ?? "enter",
   };
+
+  // Zero-alloc flat SoA pool for ActiveWindow.grantTags (auto-revoked on exit/cancel/despawn!)
+  let leaseCap = 64;
+  let leaseCount = 0;
+  let leaseEntities: Uint32Array<ArrayBuffer> = new Uint32Array(leaseCap);
+  let leaseWinIdx: Uint32Array<ArrayBuffer> = new Uint32Array(leaseCap);
+  let leaseTagBits: Uint32Array<ArrayBuffer> = new Uint32Array(leaseCap);
+  let leaseGens: Uint32Array<ArrayBuffer> = new Uint32Array(leaseCap);
+
+  function pushWindowLease(entity: EntityId, windowIndex: number, tagBit: number, gen: number): void {
+    if (leaseCount >= leaseCap) {
+      leaseCap *= 2;
+      leaseEntities = growU32(leaseEntities, leaseCap);
+      leaseWinIdx = growU32(leaseWinIdx, leaseCap);
+      leaseTagBits = growU32(leaseTagBits, leaseCap);
+      leaseGens = growU32(leaseGens, leaseCap);
+    }
+    leaseEntities[leaseCount] = entity;
+    leaseWinIdx[leaseCount] = windowIndex;
+    leaseTagBits[leaseCount] = tagBit;
+    leaseGens[leaseCount] = gen;
+    leaseCount += 1;
+  }
+
+  function swapRemoveLease(i: number): void {
+    const last = leaseCount - 1;
+    if (i !== last) {
+      leaseEntities[i] = leaseEntities[last] ?? 0;
+      leaseWinIdx[i] = leaseWinIdx[last] ?? 0;
+      leaseTagBits[i] = leaseTagBits[last] ?? 0;
+      leaseGens[i] = leaseGens[last] ?? 0;
+    }
+    leaseCount -= 1;
+  }
+
+  function revokeWindowLeases(entity: EntityId, windowIndex: number): void {
+    for (let i = leaseCount - 1; i >= 0; i -= 1) {
+      if (leaseEntities[i] === entity && leaseWinIdx[i] === windowIndex) {
+        const bit = leaseTagBits[i] ?? 0;
+        const gen = leaseGens[i] ?? 0;
+        swapRemoveLease(i);
+        tags.releaseBit(entity, bit, gen);
+      }
+    }
+  }
+
+  function revokeAllWindowLeases(entity: EntityId): void {
+    for (let i = leaseCount - 1; i >= 0; i -= 1) {
+      if (leaseEntities[i] === entity) {
+        const bit = leaseTagBits[i] ?? 0;
+        const gen = leaseGens[i] ?? 0;
+        swapRemoveLease(i);
+        tags.releaseBit(entity, bit, gen);
+      }
+    }
+  }
 
   const hooks: WindowHooks = {
-    onEnter(entity, _actionId, key): void {
-      outbox.push(key, entity);
-    },
-    onExit(entity, _actionId, exitKey): void {
-      outbox.push(exitKey, entity);
-    },
-  };
-  const cues = makeCueQueue(capacity);
-  const actions = makeActionRuntime(actionGraph, hooks, capacity);
-
-  const applyIntent = (envelope: IntentEnvelope): void => {
-    const possessed = intents.possession.entityOf(envelope.controller);
-    if (possessed === 0 || envelope.intent.kind !== "discrete" || !envelope.intent.pressed) {
-      return;
-    }
-    if (!actions.graph.has(envelope.intent.actionId)) {
-      return;
-    }
-    const current = actions.activeAction(possessed);
-    if (current !== undefined && current !== envelope.intent.actionId) {
-      // Allow immediate transition when SequenceGraph permits current -> next, or when not constrained
-      if (intents.sequences.nodes.includes(current) && intents.sequences.nodes.includes(envelope.intent.actionId)) {
-        if (!intents.sequences.canFollow(current, envelope.intent.actionId)) {
-          return;
+    onEnter(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number): void {
+      if (window.grantTags.length > 0 && isEntityAlive(entity)) {
+        revokeWindowLeases(entity, windowIndex);
+        for (let i = 0; i < window.grantTags.length; i += 1) {
+          const tag = window.grantTags[i];
+          if (tag === undefined) continue;
+          if (!canAddTag(tags, tagGraph, entity, tag, mergedRules)) continue;
+          const bit = tagGraph.bitOf(tag);
+          const gen = tags.acquireBit(entity, bit);
+          tags.applyRules(entity, mergedRules);
+          pushWindowLease(entity, windowIndex, bit, gen);
         }
       }
+      pushWindowEvent(entity, actionId, window.key, "enter");
+    },
+    onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number): void {
+      revokeWindowLeases(entity, windowIndex);
+      pushWindowEvent(entity, actionId, window.key, "exit");
+    },
+  };
+
+  const actions = makeActionRuntime(actionTable, hooks, capacity, isEntityAlive);
+  const cues = makeCueQueue(() => clock.tick, capacity);
+
+  // Per-tick drained intents view (exposes analog, lineDrag, and discrete intents zero-alloc to systems!)
+  const drainedIntents: IntentEnvelope[] = [];
+  let drainedIntentCount = 0;
+  const tickIntents: TickIntentView = {
+    get count(): number {
+      return drainedIntentCount;
+    },
+    at(index: number): IntentEnvelope {
+      if (!Number.isInteger(index) || index < 0 || index >= drainedIntentCount) {
+        throw new RangeError(`TickIntentView index out of bounds: ${String(index)} (count ${String(drainedIntentCount)})`);
+      }
+      const env = drainedIntents[index];
+      if (env === undefined) throw new RangeError(`Missing intent at index ${String(index)}`);
+      return env;
+    },
+  };
+
+  const applyIntent = (envelope: IntentEnvelope): void => {
+    if (drainedIntentCount < drainedIntents.length) {
+      drainedIntents[drainedIntentCount] = envelope;
+    } else {
+      drainedIntents.push(envelope);
     }
-    actions.start(possessed, envelope.intent.actionId, clock.tick);
+    drainedIntentCount += 1;
+
+    const possessed = intents.possession.entityOf(envelope.controller);
+    if (possessed === 0 || !isEntityAlive(possessed)) return;
+    if (envelope.intent.kind !== "discrete" || !envelope.intent.pressed) return;
+    const nextActionId = envelope.intent.actionId;
+    if (!actions.table.has(nextActionId)) return;
+
+    const actionDef = actions.table.action(nextActionId);
+    for (let i = 0; i < actionDef.blockedByTags.length; i += 1) {
+      const blocker = actionDef.blockedByTags[i];
+      if (blocker !== undefined && tags.has(possessed, blocker)) return;
+    }
+
+    const current = actions.activeAction(possessed);
+    if (current !== undefined) {
+      // Prevent self-restart loop AND enforce SequenceGraph transitions in O(1)
+      if (current === nextActionId) return;
+      if (intents.sequences.has(current) && intents.sequences.has(nextActionId)) {
+        if (!intents.sequences.canFollow(current, nextActionId)) return;
+      }
+    }
+    actions.start(possessed, nextActionId, clock.tick);
   };
 
   const getEntityCount = (): number => entityCount;
 
   function growIfNeeded(): void {
-    if (entityCount < capacity) {
-      return;
-    }
+    if (entityCount < capacity) return;
     const grown = capacity * 2;
     entities = growU32(entities, grown);
     for (let i = 0; i < allColumns.length; i += 1) {
       const store = allColumns[i];
       if (store !== undefined) {
-        store.data = growTypedArray(store.data, grown * store.def.stride);
+        store.backing.data = growNumericArray(store.backing.data, grown * store.backing.def.stride);
       }
     }
     capacity = grown;
@@ -614,21 +669,10 @@ export function makeWorld(options: WorldOptions = {}): World {
       compMap = new Map<string, ColumnStore>();
       columnsByComponent.set(component, compMap);
     }
-    if (compMap.has(def.name)) {
-      throw new RangeError(`Duplicate column "${component}.${def.name}"`);
-    }
-    const backing: LiveColumnBacking = {
-      def,
-      data: allocateTypedArray(def.kind, capacity * def.stride),
-    };
+    if (compMap.has(def.name)) throw new RangeError(`Duplicate column "${component}.${def.name}"`);
+    const backing: LiveColumnBacking = { def, data: allocateTypedArray(def.kind, capacity * def.stride) };
     const store: ColumnStore = {
-      def: backing.def,
-      get data() {
-        return backing.data;
-      },
-      set data(next) {
-        backing.data = next;
-      },
+      backing,
       qualifiedName: `${component}.${def.name}`,
       view: makeLiveWriteColumn(backing, getEntityCount),
     };
@@ -645,7 +689,8 @@ export function makeWorld(options: WorldOptions = {}): World {
     actions,
     intents,
     events,
-    outbox,
+    windowEvents,
+    tickIntents,
     cues,
     get entityCount(): number {
       return entityCount;
@@ -662,7 +707,7 @@ export function makeWorld(options: WorldOptions = {}): World {
       slotByEntity.set(id, slot);
       entityCount += 1;
       spatial.ensure(id);
-      stats.ensure(id);
+      if (stats.graph.names.length > 0) stats.ensure(id);
       if (events.spawnedCount >= events.spawned.length) {
         events.spawned = growU32(events.spawned, events.spawned.length * 2);
       }
@@ -672,17 +717,14 @@ export function makeWorld(options: WorldOptions = {}): World {
     },
     despawn(entity: EntityId): void {
       const slot = slotByEntity.get(entity);
-      if (slot === undefined) {
-        throw new RangeError(`Cannot despawn unknown entity ${String(entity)}`);
-      }
+      if (slot === undefined) throw new RangeError(`Cannot despawn unknown entity ${String(entity)}`);
       actions.cancel(entity, clock.tick);
+      revokeAllWindowLeases(entity);
       tags.clear(entity);
       stats.remove(entity);
       spatial.remove(entity);
       const owner = intents.possession.controllerOf(entity);
-      if (owner !== 0) {
-        intents.possession.release(owner);
-      }
+      if (owner !== 0) intents.possession.release(owner);
       const last = entityCount - 1;
       if (slot !== last) {
         const moved = entities[last] ?? 0;
@@ -692,18 +734,14 @@ export function makeWorld(options: WorldOptions = {}): World {
         const toSlot = denseSlot(slot);
         for (let i = 0; i < allColumns.length; i += 1) {
           const store = allColumns[i];
-          if (store !== undefined) {
-            copySlot(store.data, store.def.stride, fromSlot, toSlot);
-          }
+          if (store !== undefined) copySlot(store.backing.data, store.backing.def.stride, fromSlot, toSlot);
         }
       }
       entities[last] = 0;
       const clearTarget = denseSlot(last);
       for (let i = 0; i < allColumns.length; i += 1) {
         const store = allColumns[i];
-        if (store !== undefined) {
-          clearSlot(store.data, store.def.stride, clearTarget);
-        }
+        if (store !== undefined) clearSlot(store.backing.data, store.backing.def.stride, clearTarget);
       }
       slotByEntity.delete(entity);
       entityCount -= 1;
@@ -718,85 +756,80 @@ export function makeWorld(options: WorldOptions = {}): World {
       return slot === undefined ? undefined : denseSlot(slot);
     },
     entityAt(slot: DenseSlot): EntityId {
-      if (slot >= entityCount) {
-        throw new RangeError(`DenseSlot out of bounds: ${String(slot)}`);
-      }
+      if (slot >= entityCount) throw new RangeError(`DenseSlot out of bounds: ${String(slot)}`);
       return entityId(entities[slot] ?? 0);
     },
-    isAlive(entity: EntityId): boolean {
-      return slotByEntity.has(entity);
-    },
+    isAlive: isEntityAlive,
     column(component: string, columnName: string): WriteNumericColumn {
       const store = columnsByComponent.get(component)?.get(columnName);
-      if (store === undefined) {
-        throw new RangeError(`Unknown column "${component}.${columnName}"`);
-      }
+      if (store === undefined) throw new RangeError(`Unknown column "${component}.${columnName}"`);
       return store.view;
     },
-    queryContacts(
-      volume: SpatialVolume,
+    queryContacts(volume: SpatialVolume, phaseMask: PhaseMask, filter?: ContactFilter): ContactView {
+      return spatial.queryContacts(volume, phaseMask, filter, tags);
+    },
+    queryShapeContacts(
+      shape: VolumeShape,
+      originEntity: EntityId,
+      yaw: number,
       phaseMask: PhaseMask,
-      out: ContactBuffer,
       filter?: ContactFilter,
-    ): number {
-      return spatial.queryContacts(volume, phaseMask, out, filter, tags);
+    ): ContactView {
+      return spatial.queryShapeContacts(shape, originEntity, yaw, phaseMask, filter, tags);
     },
     hasComponent(name: string): boolean {
       return components.has(name);
     },
     hasSystem(id: string): boolean {
-      return systemIds.has(id);
+      return systemsById.has(id);
     },
     addComponent(def: ComponentDef): void {
-      if (components.has(def.name)) {
-        throw new RangeError(`Duplicate component "${def.name}"`);
-      }
+      if (def.name === "stat") throw new RangeError('Component name "stat" is reserved');
+      if (components.has(def.name)) throw new RangeError(`Duplicate component "${def.name}"`);
       components.set(def.name, def);
-      for (const column of def.columns) {
-        registerColumn(def.name, column);
-      }
+      for (const column of def.columns) registerColumn(def.name, column);
     },
     addSystem(system: SystemDef): void {
-      if (systemIds.has(system.id)) {
-        throw new RangeError(`Duplicate system "${system.id}"`);
-      }
-      systemIds.add(system.id);
+      if (systemsById.has(system.id)) throw new RangeError(`Duplicate system "${system.id}"`);
+      validateSamePhaseOwns([...systems, system]);
+      systemsById.set(system.id, system);
       systems.push(system);
-      if (options.shuffleSeed !== undefined) {
-        world.shuffleSystems(options.shuffleSeed);
-      } else {
-        systems.sort((a, b) => a.phase - b.phase);
+      systems.sort((a, b) => a.phase - b.phase);
+    },
+    setSystems(ordered: ReadonlyArray<SystemDef>): void {
+      if (ordered.length !== systems.length) {
+        throw new RangeError("setSystems requires the exact set of registered systems");
       }
+      const seen = new Set<string>();
+      let prevPhase: number | undefined;
+      for (const sys of ordered) {
+        const registered = systemsById.get(sys.id);
+        if (registered !== sys || seen.has(sys.id)) {
+          throw new RangeError(`Invalid or unregistered system "${sys.id}" in setSystems`);
+        }
+        if (prevPhase !== undefined && sys.phase < prevPhase) {
+          throw new RangeError(`setSystems violates monotonic phase order at "${sys.id}"`);
+        }
+        prevPhase = sys.phase;
+        seen.add(sys.id);
+      }
+      systems.length = 0;
+      for (const sys of ordered) systems.push(sys);
     },
     systems(): ReadonlyArray<SystemDef> {
       return systems.slice();
     },
-    shuffleSystems(seed: number): void {
-      const ordered = permuteSamePhase(systems, seed);
-      systems.length = 0;
-      for (let i = 0; i < ordered.length; i += 1) {
-        const sys = ordered[i];
-        if (sys !== undefined) {
-          systems.push(sys);
-        }
-      }
-    },
     addTag(entity: EntityId, tag: string): TagLease | undefined {
-      if (!canAddTag(tags, tagGraph, entity, tag, rules)) {
-        return undefined;
+      if (!isEntityAlive(entity)) {
+        throw new RangeError(`Cannot add tag "${tag}" to dead entity ${String(entity)}`);
       }
+      if (!canAddTag(tags, tagGraph, entity, tag, mergedRules)) return undefined;
       const lease = tags.add(entity, tag);
-      tags.applyRules(entity, rules);
+      tags.applyRules(entity, mergedRules);
       return lease;
     },
-    addModifier(entity: EntityId, modifier: StatModifier): void {
-      stats.addModifier(entity, modifier);
-    },
-    pushIntent(envelope: IntentEnvelope): void {
-      intents.lanes.enqueue(envelope);
-    },
     possess(controller: ControllerId, entity: EntityId): void {
-      if (!isControllerId(controller) || !world.isAlive(entity)) {
+      if (!isControllerId(controller) || !isEntityAlive(entity)) {
         throw new RangeError("possess requires a live entity and valid controller");
       }
       intents.possession.possess(controller, entity);
@@ -805,35 +838,30 @@ export function makeWorld(options: WorldOptions = {}): World {
       events.spawnedCount = 0;
       events.despawnedCount = 0;
       events.wokenCount = clock.wakes.drainDue(clock.tick, events.woken);
-      outbox.clear();
+      winCount = 0;
+      drainedIntentCount = 0;
       cues.clear();
-      intents.lanes.drainDue(clock.tick, applyIntent);
+      intents.drainDue(clock.tick, applyIntent);
       actions.advance(clock.tick);
       stats.evaluateAll(entities, entityCount);
-      spatial.recordRewind(clock.tick);
       for (let i = 0; i < systems.length; i += 1) {
         const system = systems[i];
-        if (system !== undefined) {
-          system.run(world);
-        }
+        if (system !== undefined) system.run(world);
       }
       clock.advance();
     },
     snapshot(): ReadonlySnapshot {
       const views: Record<string, ReadonlyNumericView> = {};
       const entityView = readonlyNumericView(entities, entityCount);
-      views["entities"] = entityView;
       for (let i = 0; i < allColumns.length; i += 1) {
         const store = allColumns[i];
         if (store !== undefined) {
-          views[store.qualifiedName] = readonlyNumericView(store.data, entityCount * store.def.stride);
+          views[store.qualifiedName] = readonlyNumericView(store.backing.data, entityCount * store.backing.def.stride);
         }
       }
       for (let s = 0; s < stats.graph.names.length; s += 1) {
         const statName = stats.graph.names[s];
-        if (statName === undefined) {
-          continue;
-        }
+        if (statName === undefined) continue;
         let data = statScratch.get(statName);
         if (data === undefined || data.length < entityCount) {
           data = new Float64Array(Math.max(capacity, entityCount));
@@ -845,15 +873,33 @@ export function makeWorld(options: WorldOptions = {}): World {
         }
         views[`stat.${statName}`] = readonlyNumericView(data, entityCount);
       }
+      // Hash ALL remaining primitives in canonical entity order into extraHash!
+      let extraHash = FNV_OFFSET_BASIS;
+      extraHash = clock.hashState(extraHash, hashScratch);
+      extraHash = spatial.hashState(extraHash, entities, entityCount, hashScratch);
+      extraHash = tags.hashState(extraHash, entities, entityCount);
+      extraHash = actions.hashState(extraHash, entities, entityCount, hashScratch);
+      extraHash = intents.possession.hashState(extraHash);
+
       return {
         tick: clock.tick,
-        stateHash: hashSnapshotViews(clock.tick, entityCount, entityView, views),
+        stateHash: hashSnapshotViews(clock.tick, entityCount, entityView, views, extraHash),
         entityCount,
         entities: entityView,
         columns: views,
       };
     },
   };
+
+  // Register merged components & systems atomically
+  for (const def of mergedComponents) world.addComponent(def);
+  validateSamePhaseOwns(mergedSystems);
+  for (const sys of mergedSystems) {
+    if (systemsById.has(sys.id)) throw new RangeError(`Duplicate system "${sys.id}"`);
+    systemsById.set(sys.id, sys);
+    systems.push(sys);
+  }
+  systems.sort((a, b) => a.phase - b.phase);
 
   return world;
 }
