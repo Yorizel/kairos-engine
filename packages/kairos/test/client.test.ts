@@ -6,18 +6,10 @@ import { defineApp } from "kairos/cli/app";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { intersectHorizontalPlane, makeInputRouter } from "kairos/client/input";
-import { makeCameraOrigin, PerspectiveCamera, Scene } from "kairos/client/renderer";
-import { BufferGeometry } from "three";
-import {
-  BoxGeometry,
-  Group,
-  makeVisualPool,
-  makeVolumeOverlay,
-  Mesh,
-  MeshStandardMaterial,
-} from "kairos/client/scene";
+import { makeVisualPool, makeVolumeOverlay } from "kairos/client/scene";
 import { controllerId, entityId, lit, simTick, socketId } from "kairos/protocol/ids";
 import type { IntentEnvelope } from "kairos/protocol/intent";
+import { BoxGeometry, BufferGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene } from "three";
 import { parseKairosCli } from "../src/cli/main.ts";
 import { buildWebTarget, renderAppHtml } from "../src/cli/web.ts";
 
@@ -27,7 +19,6 @@ describe("kairos/client/fx-clock", () => {
     const e1 = entityId(1);
     const e2 = entityId(2);
 
-    // 1-frame pause (duration === realDt) MUST yield entityDt === 0 on that frame!
     fx.setEntityScale(e1, 0, 0.016);
     const frameDt = fx.advance(0.016);
     expect(frameDt).toBeCloseTo(0.016, 6);
@@ -35,7 +26,6 @@ describe("kairos/client/fx-clock", () => {
     expect(fx.entityDt(e2, frameDt)).toBeCloseTo(0.016, 6);
     expect(fx.entityScale(e1)).toBe(1);
 
-    // Global dilation splits across boundary accurately
     fx.setGlobalScale(0.25, 0.04);
     expect(fx.advance(0.1)).toBeCloseTo(0.04 * 0.25 + 0.06, 6);
     expect(fx.globalScale).toBe(1);
@@ -43,7 +33,7 @@ describe("kairos/client/fx-clock", () => {
   });
 });
 
-describe("kairos/client/camera & renderer origin", () => {
+describe("kairos/client/camera", () => {
   test("separates CameraPose from InputBasis with latch and stays stable under dt=0.1 hitch", () => {
     const basePose: CameraPose = {
       position: { x: 100, y: 12, z: 110 },
@@ -74,18 +64,16 @@ describe("kairos/client/camera & renderer origin", () => {
     stack.releaseInputBasis();
     expect(stack.inputBasis.forwardX).toBeCloseTo(-1, 6);
 
-    // Stability proof: 100ms frame hitch must NOT explode spring!
     stack.addImpulse(5, 0, 0, 180, 22);
     stack.addOscillation(0.5, 20, 10);
     let last = stack.step(rotatedPose, 0.1);
     for (let i = 0; i < 20; i += 1) last = stack.step(rotatedPose, 0.1);
     expect(Math.abs(last.position.x - rotatedPose.position.x)).toBeLessThan(0.05);
 
-    const origin = makeCameraOrigin(100, 0, 100);
     const threeCam = new PerspectiveCamera(45, 16 / 9);
-    syncThreeCamera(p1, origin, threeCam);
-    expect(threeCam.position.x).toBeCloseTo(0, 6);
-    expect(threeCam.position.z).toBeCloseTo(10, 6);
+    syncThreeCamera(p1, threeCam);
+    expect(threeCam.position.x).toBeCloseTo(100, 6);
+    expect(threeCam.position.z).toBeCloseTo(110, 6);
     expect(threeCam.fov).toBe(50);
   });
 });
@@ -109,21 +97,19 @@ describe("kairos/client/input", () => {
     expect(collected[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: true });
     expect(collected[1]?.intent).toEqual({ kind: "analog", axisId: "move", x: 0, y: -1, magnitude: 1 });
 
-    // clearKeys(tick) emits pressed: false for held discrete bindings (no stuck keys on blur!)
     const released: IntentEnvelope[] = [];
     router.clearKeys(simTick(2));
     expect(router.drain((env) => { released.push(env); })).toBe(1);
     expect(released[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: false });
 
-    const hit = intersectHorizontalPlane({ x: 0, y: 10, z: 0 }, { x: 0.5, y: -1, z: 0 }, 0);
-    expect(hit).toEqual({ x: 5, y: 0, z: 0 });
+    const intersect = intersectHorizontalPlane({ x: 0, y: 10, z: 0 }, { x: 0.5, y: -1, z: 0 }, 0);
+    expect(intersect).toEqual({ x: 5, y: 0, z: 0 });
   });
 });
 
 describe("kairos/client/scene (VisualPool + VolumeOverlay +Z alignment)", () => {
   test("manages sockets, VisibilityMask, base-preserving emissive pulse, and +Z aligned Cone overlay", () => {
     const scene = new Scene();
-    const origin = makeCameraOrigin(10, 0, 10);
     const pool = makeVisualPool(scene);
     const fx = makeFxClock();
     const e = entityId(1);
@@ -147,19 +133,23 @@ describe("kairos/client/scene (VisualPool + VolumeOverlay +Z alignment)", () => 
     expect(body.visible).toBe(true);
     expect(crest.visible).toBe(false);
 
-    pool.setTransform(e, 15, 0, 12, Math.PI / 4, origin);
-    expect(root.position.x).toBeCloseTo(5, 6);
-    expect(root.position.z).toBeCloseTo(2, 6);
+    pool.setTransform(e, { x: 15, y: 0, z: 12, yaw: Math.PI / 4 });
+    expect(root.position.x).toBeCloseTo(15, 6);
+    expect(root.position.z).toBeCloseTo(12, 6);
 
     pool.triggerScaleSpring(e, 1.3, 0.8, 1.3, 12);
     pool.triggerEmissivePulse(e, 2.0, 12);
     expect(mat.emissiveIntensity).toBeCloseTo(2.5, 6);
     pool.stepPresentation(fx, 1.0);
-    expect(mat.emissiveIntensity).toBeCloseTo(0.5, 6); // preserves base intensity!
+    expect(mat.emissiveIntensity).toBeCloseTo(0.5, 6);
 
-    // Verify Cone overlay vertices point strictly toward +Z (NOT -Z!)
     const overlay = makeVolumeOverlay(scene);
-    overlay.show("cone_z", { shape: "cone", radius: 4, halfAngleRad: Math.PI / 6, halfHeight: 1 }, 10, 0, 10, 0, { color: 0xff3344, opacity: 0.4 }, origin);
+    overlay.show({
+      id: "cone_z",
+      shape: { shape: "cone", radius: 4, halfAngleRad: Math.PI / 6, halfHeight: 1 },
+      pose: { x: 10, y: 0, z: 10, yaw: 0 },
+      style: { color: 0xff3344, opacity: 0.4 },
+    });
     const coneMesh = scene.children.find((obj): obj is Mesh => obj instanceof Mesh);
     expect(coneMesh).toBeDefined();
     if (coneMesh !== undefined && coneMesh.geometry instanceof BufferGeometry) {
@@ -187,7 +177,6 @@ describe("kairos/cli (Schema-validated defineApp + zero-temp-file Vite 8 web bui
     expect(app.entry).toBe("src/main.ts");
     expect(renderAppHtml(app)).toContain('<script type="module" src="/src/main.ts"></script>');
 
-    // Security validations: reject protocol/traversal entries and outDir traversal
     expect(() => defineApp({ title: "Bad", entry: "//evil.com/x.js" })).toThrow();
     expect(() => defineApp({ title: "Bad", entry: "../escape.ts" })).toThrow();
     expect(() => defineApp({ title: "Bad", entry: "src/main.ts", outDir: ".." })).toThrow();
@@ -204,7 +193,7 @@ describe("kairos/cli (Schema-validated defineApp + zero-temp-file Vite 8 web bui
       writeFileSync(join(dir, "src/main.ts"), "export const boot = 1; console.log(boot);\n", "utf8");
       const outDir = await buildWebTarget(dir, defineApp({ title: "Test App", entry: "src/main.ts" }));
       expect(existsSync(join(outDir, "index.html"))).toBe(true);
-      expect(existsSync(join(dir, "index.html"))).toBe(false); // NEVER writes index.html to game folder!
+      expect(existsSync(join(dir, "index.html"))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

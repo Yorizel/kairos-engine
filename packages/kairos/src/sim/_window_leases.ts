@@ -1,6 +1,7 @@
 // Internal SoA WindowEventBuffer (frozen snapshot count during system phase) and zero-alloc TagLeasePool.
 
 import { entityId, type EntityId } from "../protocol/ids.ts";
+import { fnvMixU32 } from "../protocol/snapshot.ts";
 import { growI32, growU32 } from "./_storage.ts";
 import type { RefTagSet } from "./tags.ts";
 
@@ -89,6 +90,7 @@ export interface TagLeasePool {
   revokeScope(entity: EntityId, scopeId: number, tags: RefTagSet): void;
   revokeAll(entity: EntityId, tags: RefTagSet): void;
   hasImplied(entity: EntityId, targetBit: number, implies: (tagBit: number, targetBit: number) => boolean): boolean;
+  hashState(h: number, tags: RefTagSet): number;
 }
 
 export function makeTagLeasePool(initialCap = 64): TagLeasePool {
@@ -150,6 +152,27 @@ export function makeTagLeasePool(initialCap = 64): TagLeasePool {
         if (entities[i] === entity && implies(tagBits[i] ?? 0, targetBit)) return true;
       }
       return false;
+    },
+    hashState(h: number, tags: RefTagSet): number {
+      const live: number[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const raw = entities[i] ?? 0;
+        if (raw === 0) continue;
+        if (tags.isGenerationCurrent(entityId(raw), tagBits[i] ?? 0, gens[i] ?? 0)) live.push(i);
+      }
+      live.sort((a, b) => {
+        const de = (entities[a] ?? 0) - (entities[b] ?? 0);
+        if (de !== 0) return de;
+        const ds = (scopes[a] ?? 0) - (scopes[b] ?? 0);
+        return ds === 0 ? (tagBits[a] ?? 0) - (tagBits[b] ?? 0) : ds;
+      });
+      let acc = fnvMixU32(h, live.length);
+      for (const i of live) {
+        acc = fnvMixU32(acc, entities[i] ?? 0);
+        acc = fnvMixU32(acc, (scopes[i] ?? 0) >>> 0);
+        acc = fnvMixU32(acc, tagBits[i] ?? 0);
+      }
+      return acc;
     },
   };
 }

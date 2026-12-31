@@ -3,12 +3,12 @@
 import { stateHash, type SimTick, type StateHash } from "./ids.ts";
 
 export type NumericTypedArray =
-  | Float32Array
-  | Float64Array
-  | Int32Array
-  | Uint32Array
-  | Uint16Array
-  | Uint8Array;
+  | Float32Array<ArrayBuffer>
+  | Float64Array<ArrayBuffer>
+  | Int32Array<ArrayBuffer>
+  | Uint32Array<ArrayBuffer>
+  | Uint16Array<ArrayBuffer>
+  | Uint8Array<ArrayBuffer>;
 
 export interface ReadonlyNumericView {
   readonly length: number;
@@ -104,12 +104,10 @@ export function hashSnapshotViews(
     h = fnvMixU32(h, entities.get(i) >>> 0);
   }
 
-  const names = Object.keys(columns).toSorted();
+  const names = Object.keys(columns).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   for (const name of names) {
     const view = columns[name];
-    if (view === undefined) {
-      continue;
-    }
+    if (view === undefined) continue;
     h = fnvMixString(h, name);
     h = fnvMixU32(h, view.length);
     for (let i = 0; i < view.length; i += 1) {

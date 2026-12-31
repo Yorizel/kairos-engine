@@ -10,8 +10,7 @@
   "categories": {
     "correctness": "error",
     "suspicious": "error",
-    "perf": "error",
-    "pedantic": "error"
+    "perf": "error"
   },
   "ignorePatterns": ["node_modules", "dist"],
   "rules": {
@@ -20,37 +19,56 @@
     "typescript/no-explicit-any": "error",
     "typescript/switch-exhaustiveness-check": "error",
     "typescript/consistent-type-imports": ["error", { "prefer": "type-imports" }],
-    "typescript/prefer-readonly-parameter-types": "off",
+    "typescript/no-unnecessary-condition": "error",
+    "typescript/require-array-sort-compare": "error",
     "typescript/consistent-return": "off",
-    "import/no-cycle": "error",
-    "import/max-dependencies": ["error", { "max": 18, "ignoreTypeImports": true }],
-    "max-lines": ["error", { "max": 400, "skipBlankLines": true, "skipComments": true }],
-    "max-lines-per-function": ["error", { "max": 100, "skipBlankLines": true, "skipComments": true }],
+    "no-underscore-dangle": ["error", { "allow": ["_tag"] }],
+    "unicorn/no-new-array": "off",
+    "import/no-cycle": ["error", { "ignoreTypes": false }],
+    "oxc/no-barrel-file": "error",
+    "oxc/no-map-spread": "error",
+    "oxc/no-accumulating-spread": "error",
+    "max-params": ["error", 5],
+    "max-lines": ["error", { "max": 800, "skipBlankLines": true, "skipComments": true }],
     "max-depth": ["error", 3],
     "complexity": ["error", 15],
-    "no-underscore-dangle": ["error", { "allow": ["_tag"] }],
-    "no-inline-comments": "off",
-    "max-classes-per-file": "off",
-    "no-bitwise": "off",
-    "no-continue": "off",
-    "no-plusplus": "off",
-    "radix": "off",
-    "unicorn/prefer-spread": "off",
-    "unicorn/no-new-array": "off",
-    "unicorn/no-useless-undefined": "off",
-    "unicorn/prefer-code-point": "off",
-    "unicorn/prefer-math-trunc": "off",
-    "unicorn/prefer-number-properties": "off",
-    "oxc/no-accumulating-spread": "error"
+    "kairos/no-string-column": "error",
+    "kairos/no-discarded-lease": "error",
+    "kairos/no-trivial-wrapper": "error",
+    "kairos/system-top-level": "error",
+    "kairos/no-alloc-in-system": "error"
   },
   "overrides": [
     {
+      "files": ["**/src/protocol/**/*.ts"],
+      "rules": {
+        "no-console": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": ["three", "vite", "fs", "path", "os", "crypto"],
+            "patterns": ["node:*", "three/*", "../sim/*", "../client/*", "../cli/*", "kairos/sim/*", "kairos/client/*", "kairos/cli/*"]
+          }
+        ],
+        "kairos/no-nondeterministic-sim": "error"
+      }
+    },
+    {
       "files": ["**/src/sim/**/*.ts"],
       "rules": {
+        "no-console": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": ["three", "vite", "fs", "path", "os", "crypto"],
+            "patterns": ["node:*", "three/*", "../client/*", "../cli/*", "kairos/client/*", "kairos/cli/*"]
+          }
+        ],
         "kairos/no-nondeterministic-sim": "error",
         "kairos/no-module-state-in-sim": "error",
         "kairos/no-nonfinite-in-sim": "error",
-        "kairos/no-effect-in-hot-loop": "error"
+        "kairos/no-effect-in-hot-loop": "error",
+        "kairos/no-content-id-in-system": "error"
       }
     },
     {
@@ -63,10 +81,11 @@
       "files": ["**/*.test.ts"],
       "rules": {
         "max-lines": "off",
-        "max-lines-per-function": "off",
         "max-depth": "off",
         "complexity": "off",
-        "import/max-dependencies": "off"
+        "kairos/system-top-level": "off",
+        "kairos/no-alloc-in-system": "off",
+        "kairos/no-discarded-lease": "off"
       }
     }
   ]

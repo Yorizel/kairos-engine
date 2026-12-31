@@ -1,7 +1,8 @@
 // kairos/testing/shuffle — deterministic same-phase schedule permutation & invariance verification (zero wasted tick-0 snapshot!).
 
 import type { StateHash } from "../protocol/ids.ts";
-import type { SystemDef, World } from "../sim/world.ts";
+import type { SystemDef } from "../sim/system.ts";
+import type { World } from "../sim/world.ts";
 
 export interface ScheduleShuffleOrder {
   readonly seed: number;

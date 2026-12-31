@@ -1,6 +1,41 @@
-// Internal StatStore O(V + E + |mods|) pipeline stages (split for <= 15 complexity, <= 3 depth).
+// Internal StatStore O(V + E + |mods|) pipeline stages (zero cycle, <= 5 params, <= 15 complexity, <= 3 depth).
 
-import type { StatExplainEntry, StatGraph, StatModifier } from "./stats.ts";
+export type StatModifier =
+  | {
+      readonly source: string;
+      readonly stat: string;
+      readonly kind: "flat" | "inc" | "more" | "override" | "clampMin" | "clampMax";
+      readonly value: number;
+    }
+  | {
+      readonly source: string;
+      readonly stat: string;
+      readonly kind: "convert" | "gain";
+      readonly value: number;
+      readonly convertTo: string;
+    };
+
+export type StatExplainKind =
+  | StatModifier["kind"]
+  | "base"
+  | "local"
+  | "convertIn"
+  | "convertOut"
+  | "gainIn";
+
+export interface StatExplainEntry {
+  readonly source: string;
+  readonly kind: StatExplainKind;
+  readonly delta: number;
+}
+
+export interface StatGraph {
+  readonly names: ReadonlyArray<string>;
+  readonly order: ReadonlyArray<string>;
+  readonly orderIndices: Uint32Array<ArrayBuffer>;
+  indexOf(name: string): number;
+  isReachable(fromIdx: number, toIdx: number): boolean;
+}
 
 export interface CompiledConversion {
   readonly source: string;
@@ -32,6 +67,15 @@ export interface StatScratch {
   readonly outgoingConvert: Float64Array;
 }
 
+export interface StatEvalCtx {
+  readonly graph: StatGraph;
+  readonly state: EntityStats;
+  readonly convsByStat: ReadonlyArray<ReadonlyArray<CompiledConversion>>;
+  readonly sc: StatScratch;
+  readonly traceTarget: number;
+  readonly traceOut: StatExplainEntry[] | undefined;
+}
+
 function sumFlatAndConvert(
   mods: ReadonlyArray<CompiledModifier>,
   trace: StatExplainEntry[] | undefined,
@@ -49,91 +93,73 @@ function sumFlatAndConvert(
   return { flat, outConv };
 }
 
-function accumulateOneStat(
-  state: EntityStats,
-  convsByStat: ReadonlyArray<ReadonlyArray<CompiledConversion>>,
-  sc: StatScratch,
-  i: number,
-  traceTarget: number,
-  traceOut: StatExplainEntry[] | undefined,
-): void {
-  const b = state.base[i] ?? 0;
-  const l = state.local[i] ?? 0;
-  const trace = i === traceTarget ? traceOut : undefined;
+function accumulateOneStat(ctx: StatEvalCtx, i: number): void {
+  const b = ctx.state.base[i] ?? 0;
+  const l = ctx.state.local[i] ?? 0;
+  const trace = i === ctx.traceTarget ? ctx.traceOut : undefined;
   if (trace !== undefined && b !== 0) trace.push({ source: "base", kind: "base", delta: b });
   if (trace !== undefined && l !== 0) trace.push({ source: "local", kind: "local", delta: l });
 
-  const { flat, outConv } = sumFlatAndConvert(state.modsByStat[i] ?? [], trace);
+  const { flat, outConv } = sumFlatAndConvert(ctx.state.modsByStat[i] ?? [], trace);
   let totalConv = outConv;
-  for (const conv of convsByStat[i] ?? []) totalConv += conv.ratio;
+  for (const conv of ctx.convsByStat[i] ?? []) totalConv += conv.ratio;
 
-  sc.postFlat[i] = b + l + flat;
-  sc.convertIn[i] = 0;
-  sc.gainIn[i] = 0;
-  sc.outgoingConvert[i] = totalConv;
+  ctx.sc.postFlat[i] = b + l + flat;
+  ctx.sc.convertIn[i] = 0;
+  ctx.sc.gainIn[i] = 0;
+  ctx.sc.outgoingConvert[i] = totalConv;
 }
 
-function emitTransferTrace(
-  traceOut: StatExplainEntry[] | undefined,
-  traceTarget: number,
-  from: number,
-  to: number,
-  source: string,
-  amount: number,
-  isConvert: boolean,
-): void {
-  if (traceOut === undefined || amount === 0) return;
-  if (to === traceTarget) traceOut.push({ source, kind: isConvert ? "convertIn" : "gainIn", delta: amount });
-  if (isConvert && from === traceTarget) traceOut.push({ source, kind: "convertOut", delta: -amount });
+interface TransferInfo {
+  readonly from: number;
+  readonly to: number;
+  readonly source: string;
+  readonly amount: number;
+  readonly isConvert: boolean;
 }
 
-function propagateModTransfers(
-  mods: ReadonlyArray<CompiledModifier>,
-  sc: StatScratch,
-  from: number,
-  available: number,
-  scale: number,
-  traceTarget: number,
-  traceOut: StatExplainEntry[] | undefined,
-): number {
+function emitTransferTrace(ctx: StatEvalCtx, info: TransferInfo): void {
+  if (ctx.traceOut === undefined || info.amount === 0) return;
+  if (info.to === ctx.traceTarget) {
+    ctx.traceOut.push({ source: info.source, kind: info.isConvert ? "convertIn" : "gainIn", delta: info.amount });
+  }
+  if (info.isConvert && info.from === ctx.traceTarget) {
+    ctx.traceOut.push({ source: info.source, kind: "convertOut", delta: -info.amount });
+  }
+}
+
+function propagateModTransfers(ctx: StatEvalCtx, from: number, available: number, scale: number): number {
   let deducted = 0;
-  for (const mod of mods) {
+  for (const mod of ctx.state.modsByStat[from] ?? []) {
     if (mod.kind === "convert") {
       const amount = available * mod.value * scale;
-      sc.convertIn[mod.toIdx] = (sc.convertIn[mod.toIdx] ?? 0) + amount;
+      ctx.sc.convertIn[mod.toIdx] = (ctx.sc.convertIn[mod.toIdx] ?? 0) + amount;
       deducted += amount;
-      emitTransferTrace(traceOut, traceTarget, from, mod.toIdx, mod.source, amount, true);
+      emitTransferTrace(ctx, { from, to: mod.toIdx, source: mod.source, amount, isConvert: true });
     } else if (mod.kind === "gain") {
       const amount = available * mod.value;
-      sc.gainIn[mod.toIdx] = (sc.gainIn[mod.toIdx] ?? 0) + amount;
-      emitTransferTrace(traceOut, traceTarget, from, mod.toIdx, mod.source, amount, false);
+      ctx.sc.gainIn[mod.toIdx] = (ctx.sc.gainIn[mod.toIdx] ?? 0) + amount;
+      emitTransferTrace(ctx, { from, to: mod.toIdx, source: mod.source, amount, isConvert: false });
     }
   }
   return deducted;
 }
 
-function propagateFromNode(
-  state: EntityStats,
-  convsByStat: ReadonlyArray<ReadonlyArray<CompiledConversion>>,
-  sc: StatScratch,
-  from: number,
-  traceTarget: number,
-  traceOut: StatExplainEntry[] | undefined,
-): void {
-  const available = (sc.postFlat[from] ?? 0) + (sc.convertIn[from] ?? 0);
+function propagateFromNode(ctx: StatEvalCtx, from: number): void {
+  const available = (ctx.sc.postFlat[from] ?? 0) + (ctx.sc.convertIn[from] ?? 0);
   if (available <= 0) return;
-  const totalConvert = sc.outgoingConvert[from] ?? 0;
+  const totalConvert = ctx.sc.outgoingConvert[from] ?? 0;
   const scale = totalConvert > 1 ? 1 / totalConvert : 1;
   let deducted = 0;
 
-  for (const conv of convsByStat[from] ?? []) {
+  for (const conv of ctx.convsByStat[from] ?? []) {
     const amount = available * conv.ratio * scale;
-    sc.convertIn[conv.toIdx] = (sc.convertIn[conv.toIdx] ?? 0) + amount;
+    ctx.sc.convertIn[conv.toIdx] = (ctx.sc.convertIn[conv.toIdx] ?? 0) + amount;
     deducted += amount;
-    emitTransferTrace(traceOut, traceTarget, from, conv.toIdx, conv.source, amount, true);
+    emitTransferTrace(ctx, { from, to: conv.toIdx, source: conv.source, amount, isConvert: true });
   }
-  deducted += propagateModTransfers(state.modsByStat[from] ?? [], sc, from, available, scale, traceTarget, traceOut);
-  if (deducted > 0) sc.postFlat[from] = (sc.postFlat[from] ?? 0) - deducted;
+  deducted += propagateModTransfers(ctx, from, available, scale);
+  if (deducted > 0) ctx.sc.postFlat[from] = (ctx.sc.postFlat[from] ?? 0) - deducted;
 }
 
 function applyOverridesAndClamps(
@@ -208,36 +234,22 @@ function applyMoreMods(
   return postInc * more;
 }
 
-function finalizeOneStat(
-  graph: StatGraph,
-  state: EntityStats,
-  sc: StatScratch,
-  idx: number,
-  traceTarget: number,
-  traceOut: StatExplainEntry[] | undefined,
-): void {
-  const preScale = (sc.postFlat[idx] ?? 0) + (sc.convertIn[idx] ?? 0) + (sc.gainIn[idx] ?? 0);
-  const trace = idx === traceTarget ? traceOut : undefined;
-  const mods = state.modsByStat[idx] ?? [];
+function finalizeOneStat(ctx: StatEvalCtx, idx: number): void {
+  const preScale = (ctx.sc.postFlat[idx] ?? 0) + (ctx.sc.convertIn[idx] ?? 0) + (ctx.sc.gainIn[idx] ?? 0);
+  const trace = idx === ctx.traceTarget ? ctx.traceOut : undefined;
+  const mods = ctx.state.modsByStat[idx] ?? [];
   const { inc, overrideMod, clampMinMod, clampMaxMod } = collectScaleMods(mods, preScale, trace);
   const scaled = applyMoreMods(mods, preScale * (1 + inc), trace);
   const value = applyOverridesAndClamps(scaled, overrideMod, clampMinMod, clampMaxMod, trace);
-  if (!Number.isFinite(value)) throw new RangeError(`Stat "${graph.names[idx] ?? ""}" evaluated to non-finite value`);
-  state.values[idx] = Object.is(value, -0) ? 0 : value;
+  if (!Number.isFinite(value)) throw new RangeError(`Stat "${ctx.graph.names[idx] ?? ""}" evaluated to non-finite value`);
+  ctx.state.values[idx] = Object.is(value, -0) ? 0 : value;
 }
 
-export function runStatPipeline(
-  graph: StatGraph,
-  state: EntityStats,
-  convsByStat: ReadonlyArray<ReadonlyArray<CompiledConversion>>,
-  sc: StatScratch,
-  traceTarget: number,
-  traceOut: StatExplainEntry[] | undefined,
-): void {
-  const n = graph.names.length;
-  const order = graph.orderIndices;
-  for (let i = 0; i < n; i += 1) accumulateOneStat(state, convsByStat, sc, i, traceTarget, traceOut);
-  for (let r = 0; r < n; r += 1) propagateFromNode(state, convsByStat, sc, order[r] ?? 0, traceTarget, traceOut);
-  for (let r = 0; r < n; r += 1) finalizeOneStat(graph, state, sc, order[r] ?? 0, traceTarget, traceOut);
-  state.dirty = false;
+export function runStatPipeline(ctx: StatEvalCtx): void {
+  const n = ctx.graph.names.length;
+  const order = ctx.graph.orderIndices;
+  for (let i = 0; i < n; i += 1) accumulateOneStat(ctx, i);
+  for (let r = 0; r < n; r += 1) propagateFromNode(ctx, order[r] ?? 0);
+  for (let r = 0; r < n; r += 1) finalizeOneStat(ctx, order[r] ?? 0);
+  ctx.state.dirty = false;
 }

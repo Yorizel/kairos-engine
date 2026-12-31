@@ -1,4 +1,4 @@
-// Internal SoA CueQueue with emitContactAt and zero-alloc SoA accessors (not exported directly; exposed on World.cues).
+// Internal SoA CueQueue with emitContactAt and zero-alloc SoA accessors (strictly <= 5 params per function).
 
 import type { CueBinding, CueEmission, CueTrigger } from "../protocol/cue.ts";
 import { entityId, simTick, type EntityId, type SocketId } from "../protocol/ids.ts";
@@ -55,13 +55,29 @@ interface CueStorage {
   batchCounts: Uint32Array<ArrayBuffer>;
 }
 
-function validateCueCoords(binding: CueBinding, key: string, px: number, py: number, pz: number, nx: number, ny: number, nz: number): void {
-  if (binding.cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
-  if (key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${key}"`);
-  if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) {
+interface CueEntryInput {
+  readonly binding: CueBinding;
+  readonly source: EntityId;
+  readonly target: EntityId | 0;
+  readonly px: number;
+  readonly py: number;
+  readonly pz: number;
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
+  readonly key: string;
+  readonly tick: number;
+  readonly batchStart: number;
+  readonly batchCount: number;
+}
+
+function validateCueEntry(e: CueEntryInput): void {
+  if (e.binding.cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${e.binding.cueId}"`);
+  if (e.key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${e.key}"`);
+  if (!Number.isFinite(e.px) || !Number.isFinite(e.py) || !Number.isFinite(e.pz)) {
     throw new RangeError("Cue point must be finite");
   }
-  if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) {
+  if (!Number.isFinite(e.nx) || !Number.isFinite(e.ny) || !Number.isFinite(e.nz)) {
     throw new RangeError("Cue normal must be finite");
   }
 }
@@ -89,39 +105,24 @@ function growCueStorage(s: CueStorage): void {
   s.cap = next;
 }
 
-function pushCue(
-  s: CueStorage,
-  binding: CueBinding,
-  source: EntityId,
-  target: EntityId | 0,
-  px: number,
-  py: number,
-  pz: number,
-  nx: number,
-  ny: number,
-  nz: number,
-  key: string,
-  tick: number,
-  batchStart: number,
-  batchCount: number,
-): void {
+function pushCue(s: CueStorage, e: CueEntryInput): void {
   if (s.count >= s.cap) growCueStorage(s);
   const idx = s.count;
-  s.cueIds[idx] = binding.cueId;
-  s.triggers[idx] = binding.trigger;
-  s.sockets[idx] = binding.socket;
-  s.keys[idx] = key;
-  s.sources[idx] = source;
-  s.targets[idx] = target;
-  s.ticks[idx] = tick;
-  s.pxArr[idx] = Object.is(px, -0) ? 0 : px;
-  s.pyArr[idx] = Object.is(py, -0) ? 0 : py;
-  s.pzArr[idx] = Object.is(pz, -0) ? 0 : pz;
-  s.nxArr[idx] = Object.is(nx, -0) ? 0 : nx;
-  s.nyArr[idx] = Object.is(ny, -0) ? 0 : ny;
-  s.nzArr[idx] = Object.is(nz, -0) ? 0 : nz;
-  s.batchStarts[idx] = batchStart;
-  s.batchCounts[idx] = batchCount;
+  s.cueIds[idx] = e.binding.cueId;
+  s.triggers[idx] = e.binding.trigger;
+  s.sockets[idx] = e.binding.socket;
+  s.keys[idx] = e.key;
+  s.sources[idx] = e.source;
+  s.targets[idx] = e.target;
+  s.ticks[idx] = e.tick;
+  s.pxArr[idx] = Object.is(e.px, -0) ? 0 : e.px;
+  s.pyArr[idx] = Object.is(e.py, -0) ? 0 : e.py;
+  s.pzArr[idx] = Object.is(e.pz, -0) ? 0 : e.pz;
+  s.nxArr[idx] = Object.is(e.nx, -0) ? 0 : e.nx;
+  s.nyArr[idx] = Object.is(e.ny, -0) ? 0 : e.ny;
+  s.nzArr[idx] = Object.is(e.nz, -0) ? 0 : e.nz;
+  s.batchStarts[idx] = e.batchStart;
+  s.batchCounts[idx] = e.batchCount;
   s.count += 1;
 }
 
@@ -132,47 +133,41 @@ function checkCueIndex(s: CueStorage, index: number): number {
   return index;
 }
 
-function readBatchTargets(s: CueStorage, index: number): EntityId[] {
-  const start = s.batchStarts[index] ?? index;
-  const len = s.batchCounts[index] ?? 0;
+function collectBatchTargets(s: CueStorage, i: number): EntityId[] {
+  const start = s.batchStarts[i] ?? i;
+  const len = s.batchCounts[i] ?? 0;
   const out: EntityId[] = [];
-  for (let i = 0; i < len; i += 1) {
-    const raw = s.targets[start + i] ?? 0;
+  for (let k = 0; k < len; k += 1) {
+    const raw = s.targets[start + k] ?? 0;
     if (raw !== 0) out.push(entityId(raw));
   }
   return out;
 }
 
-function readPoint(s: CueStorage, i: number): Vec3 {
-  return { x: s.pxArr[i] ?? 0, y: s.pyArr[i] ?? 0, z: s.pzArr[i] ?? 0 };
-}
-
-function readNormal(s: CueStorage, i: number): Vec3 {
-  return { x: s.nxArr[i] ?? 0, y: s.nyArr[i] ?? 1, z: s.nzArr[i] ?? 0 };
+function readVec3(xs: Float64Array, ys: Float64Array, zs: Float64Array, i: number, defY: number): Vec3 {
+  return { x: xs[i] ?? 0, y: ys[i] ?? defY, z: zs[i] ?? 0 };
 }
 
 function materializeCue(s: CueStorage, index: number): CueEmission {
   const i = checkCueIndex(s, index);
-  const cueId = s.cueIds[i] ?? "";
-  const trigger = s.triggers[i] ?? "on_event";
-  const socket = s.sockets[i];
   const rawTarget = s.targets[i] ?? 0;
-  const batchTargets = readBatchTargets(s, i);
+  const batchTargets = collectBatchTargets(s, i);
   const payload = {
     source: entityId(s.sources[i] ?? 0),
     ...(rawTarget === 0 ? {} : { target: entityId(rawTarget) }),
     ...(batchTargets.length === 0 ? {} : { targets: batchTargets }),
-    point: readPoint(s, i),
-    normal: readNormal(s, i),
+    point: readVec3(s.pxArr, s.pyArr, s.pzArr, i, 0),
+    normal: readVec3(s.nxArr, s.nyArr, s.nzArr, i, 1),
     key: s.keys[i] ?? "",
     tick: simTick(s.ticks[i] ?? 0),
   };
-  return socket === undefined ? { cueId, trigger, payload } : { cueId, trigger, socket, payload };
+  const socket = s.sockets[i];
+  const base = { cueId: s.cueIds[i] ?? "", trigger: s.triggers[i] ?? "on_event", payload };
+  return socket === undefined ? base : { ...base, socket };
 }
 
-export function makeCueQueue(getTick: () => number, initialCapacity = 64): CueQueue {
-  const cap = Math.max(16, initialCapacity);
-  const s: CueStorage = {
+function makeEmptyCueStorage(cap: number): CueStorage {
+  return {
     cap,
     count: 0,
     cueIds: new Array<string>(cap).fill(""),
@@ -191,49 +186,73 @@ export function makeCueQueue(getTick: () => number, initialCapacity = 64): CueQu
     batchStarts: new Uint32Array(cap),
     batchCounts: new Uint32Array(cap),
   };
+}
+
+function pushContactEntry(
+  s: CueStorage,
+  binding: CueBinding,
+  source: EntityId,
+  contacts: ContactView,
+  opts: { readonly index: number; readonly key: string; readonly tick: number; readonly start: number; readonly batchCount: number },
+): void {
+  pushCue(s, {
+    binding,
+    source,
+    target: contacts.targetAt(opts.index),
+    px: contacts.pointX(opts.index),
+    py: contacts.pointY(opts.index),
+    pz: contacts.pointZ(opts.index),
+    nx: contacts.normalX(opts.index),
+    ny: contacts.normalY(opts.index),
+    nz: contacts.normalZ(opts.index),
+    key: opts.key,
+    tick: opts.tick,
+    batchStart: opts.start,
+    batchCount: opts.batchCount,
+  });
+}
+
+export function makeCueQueue(getTick: () => number, initialCapacity = 64): CueQueue {
+  const s = makeEmptyCueStorage(Math.max(16, initialCapacity));
 
   return {
     get count(): number {
       return s.count;
     },
     emit(spec: CueEmitSpec): void {
-      const key = spec.key ?? spec.binding.key;
-      const px = spec.point === undefined ? 0 : spec.point.x;
-      const py = spec.point === undefined ? 0 : spec.point.y;
-      const pz = spec.point === undefined ? 0 : spec.point.z;
-      const nx = spec.normal === undefined ? 0 : spec.normal.x;
-      const ny = spec.normal === undefined ? 1 : spec.normal.y;
-      const nz = spec.normal === undefined ? 0 : spec.normal.z;
-      validateCueCoords(spec.binding, key, px, py, pz, nx, ny, nz);
       const target = spec.target ?? 0;
-      pushCue(s, spec.binding, spec.source, target, px, py, pz, nx, ny, nz, key, getTick(), s.count, target === 0 ? 0 : 1);
+      const entry: CueEntryInput = {
+        binding: spec.binding,
+        source: spec.source,
+        target,
+        px: spec.point === undefined ? 0 : spec.point.x,
+        py: spec.point === undefined ? 0 : spec.point.y,
+        pz: spec.point === undefined ? 0 : spec.point.z,
+        nx: spec.normal === undefined ? 0 : spec.normal.x,
+        ny: spec.normal === undefined ? 1 : spec.normal.y,
+        nz: spec.normal === undefined ? 0 : spec.normal.z,
+        key: spec.key ?? spec.binding.key,
+        tick: getTick(),
+        batchStart: s.count,
+        batchCount: target === 0 ? 0 : 1,
+      };
+      validateCueEntry(entry);
+      pushCue(s, entry);
     },
-    emitContacts(binding: CueBinding, source: EntityId, contacts: ContactView, key = binding.key): number {
+    emitContacts(binding, source, contacts, key = binding.key): number {
       if (binding.cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
       if (key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${key}"`);
       const n = contacts.count;
       if (n === 0) return 0;
       const tick = getTick();
       const start = s.count;
-      for (let i = 0; i < n; i += 1) {
-        pushCue(
-          s, binding, source, contacts.targetAt(i),
-          contacts.pointX(i), contacts.pointY(i), contacts.pointZ(i),
-          contacts.normalX(i), contacts.normalY(i), contacts.normalZ(i),
-          key, tick, start, n,
-        );
-      }
+      for (let i = 0; i < n; i += 1) pushContactEntry(s, binding, source, contacts, { index: i, key, tick, start, batchCount: n });
       return n;
     },
-    emitContactAt(binding: CueBinding, source: EntityId, contacts: ContactView, contactIndex: number, key = binding.key): void {
+    emitContactAt(binding, source, contacts, contactIndex, key = binding.key): void {
       if (binding.cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${binding.cueId}"`);
       if (key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${key}"`);
-      pushCue(
-        s, binding, source, contacts.targetAt(contactIndex),
-        contacts.pointX(contactIndex), contacts.pointY(contactIndex), contacts.pointZ(contactIndex),
-        contacts.normalX(contactIndex), contacts.normalY(contactIndex), contacts.normalZ(contactIndex),
-        key, getTick(), s.count, 1,
-      );
+      pushContactEntry(s, binding, source, contacts, { index: contactIndex, key, tick: getTick(), start: s.count, batchCount: 1 });
     },
     cueIdAt: (index) => s.cueIds[checkCueIndex(s, index)] ?? "",
     triggerAt: (index) => s.triggers[checkCueIndex(s, index)] ?? "on_event",

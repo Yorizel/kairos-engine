@@ -1,8 +1,8 @@
 {
   "name": "kairos",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
-  "description": "Data-oriented, Effect v4-native, agent-first 3D & MMO game engine (SoA ECS + WebGPU/TSL client + build CLI).",
+  "description": "Data-oriented, Effect v4-native, genre-agnostic 3D & simulation engine (SoA ECS + WebGPU client + Vite 8 CLI).",
   "license": "MIT",
   "homepage": "https://github.com/Yorizel/kairos-engine",
   "repository": {
@@ -32,8 +32,9 @@
     "./sim/stats": "./src/sim/stats.ts",
     "./sim/actions": "./src/sim/actions.ts",
     "./sim/intents": "./src/sim/intents.ts",
-    "./sim/world": "./src/sim/world.ts",
+    "./sim/system": "./src/sim/system.ts",
     "./sim/plugin": "./src/sim/plugin.ts",
+    "./sim/world": "./src/sim/world.ts",
     "./sim/room": "./src/sim/room.ts",
     "./testing/scenario": "./src/testing/scenario.ts",
     "./testing/shuffle": "./src/testing/shuffle.ts",
@@ -46,9 +47,19 @@
     "./cli/app": "./src/cli/app.ts"
   },
   "dependencies": {
-    "@types/three": "0.188.0",
     "effect": "4.2.1",
-    "three": "0.188.0",
     "vite": "8.4.6"
+  },
+  "peerDependencies": {
+    "three": "^0.188.0"
+  },
+  "peerDependenciesMeta": {
+    "three": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/three": "0.188.0",
+    "three": "0.188.0"
   }
 }

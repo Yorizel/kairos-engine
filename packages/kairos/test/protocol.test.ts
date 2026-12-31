@@ -17,14 +17,13 @@ import {
   stateHash,
 } from "kairos/protocol/ids";
 import { compareIntentEnvelope, type IntentEnvelope } from "kairos/protocol/intent";
-import { detCos, detHypot2, detHypot3, detSin } from "kairos/protocol/math";
+import { detAtan2, detCos, detHypot2, detHypot3, detSin } from "kairos/protocol/math";
 import {
   MAX_PHASE_BIT,
-  PHASE_ALL_64,
+  PHASE_ALL,
   PHASE_NONE,
   phaseMask,
   phaseMaskContains,
-  phaseMaskEquals,
   phaseMaskIntersects,
   phaseMaskUnion,
 } from "kairos/protocol/phase";
@@ -49,7 +48,6 @@ describe("kairos/protocol/ids", () => {
     expect(sock).toBe(socketId("hand_r"));
     expect(h).toBe(stateHash(0xffff_ffff));
 
-    // EntityId and ControllerId strictly reject 0 (eliminating sentinel collision!)
     expect(isEntityId(0)).toBe(false);
     expect(isControllerId(0)).toBe(false);
     expect(() => entityId(0)).toThrow(RangeError);
@@ -80,85 +78,70 @@ describe("kairos/protocol/ids", () => {
   });
 });
 
-describe("kairos/protocol/phase", () => {
-  test("supports 64-bit fast path, bounded overflow bits, and trims trailing zeros on union", () => {
+describe("kairos/protocol/phase (pure u32)", () => {
+  test("supports 32-bit zero-alloc masks and validates bit range 0..31", () => {
     const p0 = phaseMask(0);
+    const p15 = phaseMask(15);
     const p31 = phaseMask(31);
-    const p32 = phaseMask(32);
-    const p63 = phaseMask(63);
-    const p70 = phaseMask(70);
-    const p130 = phaseMask(130);
 
     expect(phaseMaskContains(p0, 0)).toBe(true);
     expect(phaseMaskContains(p0, 1)).toBe(false);
+    expect(phaseMaskContains(p15, 15)).toBe(true);
     expect(phaseMaskContains(p31, 31)).toBe(true);
-    expect(phaseMaskContains(p32, 32)).toBe(true);
-    expect(phaseMaskContains(p63, 63)).toBe(true);
-    expect(phaseMaskContains(p70, 70)).toBe(true);
-    expect(phaseMaskContains(p70, 69)).toBe(false);
-    expect(phaseMaskContains(p130, 130)).toBe(true);
+    expect(phaseMaskContains(p31, 32)).toBe(false);
 
-    expect(phaseMaskIntersects(p0, PHASE_ALL_64)).toBe(true);
+    expect(phaseMaskIntersects(p0, PHASE_ALL)).toBe(true);
     expect(phaseMaskIntersects(p0, PHASE_NONE)).toBe(false);
-    expect(phaseMaskIntersects(p0, p32)).toBe(false);
-    expect(phaseMaskIntersects(p70, p130)).toBe(false);
+    expect(phaseMaskIntersects(p0, p31)).toBe(false);
 
-    const combined = phaseMaskUnion(phaseMaskUnion(p0, p63), p70);
+    const combined = phaseMaskUnion(phaseMaskUnion(p0, p15), p31);
     expect(phaseMaskIntersects(combined, p0)).toBe(true);
-    expect(phaseMaskIntersects(combined, p63)).toBe(true);
-    expect(phaseMaskIntersects(combined, p70)).toBe(true);
-    expect(phaseMaskIntersects(combined, p130)).toBe(false);
-    expect(phaseMaskEquals(combined, phaseMaskUnion(p70, phaseMaskUnion(p63, p0)))).toBe(true);
-    expect(phaseMaskEquals(combined, p0)).toBe(false);
-
-    const trimmed = phaseMaskUnion({ lo: 1, hi: 0, overflow: [0, 0] }, { lo: 2, hi: 0 });
-    expect(trimmed.overflow).toBeUndefined();
-    expect(trimmed).toEqual({ lo: 3, hi: 0 });
+    expect(phaseMaskIntersects(combined, p15)).toBe(true);
+    expect(phaseMaskIntersects(combined, p31)).toBe(true);
+    expect(combined).toBe(phaseMaskUnion(p31, phaseMaskUnion(p15, p0)));
 
     expect(() => phaseMask(-1)).toThrow(RangeError);
     expect(() => phaseMask(MAX_PHASE_BIT + 1)).toThrow(RangeError);
   });
 });
 
-describe("kairos/protocol/volume", () => {
+describe("kairos/protocol/volume (unified { shape, anchor, yaw })", () => {
   test("contains points consistently across all 7 canonical shapes including non-orthogonal yaw", () => {
     const worldOrigin = lit({ kind: "world", x: 0, y: 0, z: 0 });
+    const zero = { x: 0, y: 0, z: 0 };
     const shapes: ReadonlyArray<{
       readonly volume: SpatialVolume;
       readonly inside: readonly [number, number, number];
       readonly outside: readonly [number, number, number];
     }> = [
-      { volume: { shape: "sphere", anchor: worldOrigin, radius: 5 }, inside: [3, 4, 0], outside: [4, 4, 0] },
-      { volume: { shape: "cylinder", anchor: worldOrigin, radius: 3, halfHeight: 2 }, inside: [2, 1.5, 2], outside: [2, 2.5, 0] },
-      { volume: { shape: "annulus", anchor: worldOrigin, innerRadius: 2, outerRadius: 5, halfHeight: 1 }, inside: [3, 0.5, 0], outside: [1, 0, 0] },
-      { volume: { shape: "obb", anchor: worldOrigin, halfX: 1, halfY: 1, halfZ: 5, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
-      { volume: { shape: "corridor", anchor: worldOrigin, length: 10, halfWidth: 1, halfHeight: 2, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
-      { volume: { shape: "cone", anchor: worldOrigin, radius: 10, halfAngleRad: Math.PI / 6, yaw: Math.PI / 4, halfHeight: 2 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
-      { volume: { shape: "capsule", anchor: worldOrigin, halfHeight: 3, radius: 1, yaw: 0, pitch: 0 }, inside: [0, 3.5, 0], outside: [2, 0, 0] },
+      { volume: { shape: { shape: "sphere", radius: 5 }, anchor: worldOrigin, yaw: 0 }, inside: [3, 4, 0], outside: [4, 4, 0] },
+      { volume: { shape: { shape: "cylinder", radius: 3, halfHeight: 2 }, anchor: worldOrigin, yaw: 0 }, inside: [2, 1.5, 2], outside: [2, 2.5, 0] },
+      { volume: { shape: { shape: "annulus", innerRadius: 2, outerRadius: 5, halfHeight: 1 }, anchor: worldOrigin, yaw: 0 }, inside: [3, 0.5, 0], outside: [1, 0, 0] },
+      { volume: { shape: { shape: "obb", halfX: 1, halfY: 1, halfZ: 5 }, anchor: worldOrigin, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { volume: { shape: { shape: "corridor", length: 10, halfWidth: 1, halfHeight: 2 }, anchor: worldOrigin, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { volume: { shape: { shape: "cone", radius: 10, halfAngleRad: Math.PI / 6, halfHeight: 2 }, anchor: worldOrigin, yaw: Math.PI / 4 }, inside: [3, 0, 3], outside: [-3, 0, 3] },
+      { volume: { shape: { shape: "capsule", halfHeight: 3, radius: 1, pitch: 0 }, anchor: worldOrigin, yaw: 0 }, inside: [0, 3.5, 0], outside: [2, 0, 0] },
     ];
 
     for (const entry of shapes) {
       const [ix, iy, iz] = entry.inside;
       const [ox, oy, oz] = entry.outside;
       expect(isValidVolume(entry.volume)).toBe(true);
-      expect(volumeContainsPoint(entry.volume, 0, 0, 0, ix, iy, iz)).toBe(true);
-      expect(volumeContainsPoint(entry.volume, 0, 0, 0, ox, oy, oz)).toBe(false);
-      expect(volumeBoundingRadius(entry.volume)).toBeGreaterThan(0);
+      expect(volumeContainsPoint(entry.volume, zero, { x: ix, y: iy, z: iz })).toBe(true);
+      expect(volumeContainsPoint(entry.volume, zero, { x: ox, y: oy, z: oz })).toBe(false);
+      expect(volumeBoundingRadius(entry.volume.shape)).toBeGreaterThan(0);
     }
 
     const fullCone: SpatialVolume = {
-      shape: "cone",
+      shape: { shape: "cone", radius: 5, halfAngleRad: Math.PI, halfHeight: 1 },
       anchor: worldOrigin,
-      radius: 5,
-      halfAngleRad: Math.PI,
       yaw: 0,
-      halfHeight: 1,
     };
-    expect(volumeContainsPoint(fullCone, 0, 0, 0, 0, 0, -4)).toBe(true);
+    expect(volumeContainsPoint(fullCone, zero, { x: 0, y: 0, z: -4 })).toBe(true);
 
-    const badSphere: SpatialVolume = { shape: "sphere", anchor: worldOrigin, radius: -5 };
-    expect(volumeContainsPoint(badSphere, 0, 0, 0, 3, 4, 0)).toBe(false);
-    expect(() => volumeBoundingRadius(badSphere)).toThrow(RangeError);
+    const badSphere: SpatialVolume = { shape: { shape: "sphere", radius: -5 }, anchor: worldOrigin, yaw: 0 };
+    expect(volumeContainsPoint(badSphere, zero, { x: 3, y: 4, z: 0 })).toBe(false);
+    expect(() => volumeBoundingRadius(badSphere.shape)).toThrow(RangeError);
   });
 });
 
@@ -257,11 +240,15 @@ describe("kairos/protocol/snapshot", () => {
 });
 
 describe("kairos/protocol/math (cross-engine Bun JSC === Node V8 determinism)", () => {
-  test("produces bit-identical trig and hypot outputs in Bun and Node", () => {
+  test("produces bit-identical trig, atan2, and hypot outputs in Bun and Node", () => {
     const angles = [-7.3, -Math.PI, -Math.PI / 4, 0, 0.123456789, 1.23456789, Math.PI, 12.345];
+    const pairs: ReadonlyArray<readonly [number, number]> = [
+      [0, 0], [1, 0], [0, 1], [-1, 0], [0, -1], [3, 4], [-3, 4], [3, -4], [-3, -4], [0.2, 5.7], [-5.7, 0.2],
+    ];
     const bunValues = [
       ...angles.map((a) => detSin(a)),
       ...angles.map((a) => detCos(a)),
+      ...pairs.map(([y, x]) => detAtan2(y, x)),
       detHypot2(3.5, 2.25),
       detHypot3(1e100, 2e100, 3e100),
     ];
@@ -269,11 +256,18 @@ describe("kairos/protocol/math (cross-engine Bun JSC === Node V8 determinism)", 
       expect(Math.abs(detSin(a) - Math.sin(a))).toBeLessThan(1e-12);
       expect(Math.abs(detCos(a) - Math.cos(a))).toBeLessThan(1e-12);
     }
+    for (const [y, x] of pairs) {
+      expect(Math.abs(detAtan2(y, x) - Math.atan2(y, x))).toBeLessThan(1e-10);
+    }
+    // Huge angle reduction stays bounded in [-1, 1] and finite!
+    expect(Number.isFinite(detSin(1e18)) && Math.abs(detSin(1e18)) <= 1.0001).toBe(true);
+    expect(Number.isFinite(detCos(1e300)) && Math.abs(detCos(1e300)) <= 1.0001).toBe(true);
 
     const script = [
-      `import { detSin, detCos, detHypot2, detHypot3 } from "${import.meta.dir}/../src/protocol/math.ts";`,
+      `import { detSin, detCos, detAtan2, detHypot2, detHypot3 } from "${import.meta.dir}/../src/protocol/math.ts";`,
       `const angles = ${JSON.stringify(angles)};`,
-      "const out = [...angles.map(detSin), ...angles.map(detCos), detHypot2(3.5, 2.25), detHypot3(1e100, 2e100, 3e100)];",
+      `const pairs = ${JSON.stringify(pairs)};`,
+      "const out = [...angles.map(detSin), ...angles.map(detCos), ...pairs.map(([y, x]) => detAtan2(y, x)), detHypot2(3.5, 2.25), detHypot3(1e100, 2e100, 3e100)];",
       "console.log(JSON.stringify(out));",
     ].join("\n");
     const proc = Bun.spawnSync(["node", "--input-type=module", "-e", script], { stdout: "pipe", stderr: "pipe" });

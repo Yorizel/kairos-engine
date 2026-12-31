@@ -1,27 +1,30 @@
 # Kairos Engine
 
-**Data-oriented, Effect v4-native, agent-first 3D & MMO game engine.**
-Built directly on `effect@4.2.1`, SoA ECS, TypeScript 7.1 (`tsrs`), and `oxlint` — zero adapters, zero barrel `index.ts`, zero codegen, zero escape hatches.
+**Engine ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1` e Three.js WebGPU — 100% agnóstica de gênero.**
+Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embutidos.
 
-## Packages (POC v0.1)
+## Pacotes
 
-- `packages/kairos` (`kairos`) — single consolidated package with explicit file subpaths in `package.json` `exports` (zero barrel files):
-  - `kairos/protocol/*` — 0 runtime deps (`lit`, `ids`, `phase`, `volume`, `intent`, `cue`, `snapshot`).
-  - `kairos/sim/*` — 1 synchronous `World` holding the 7 irreducible SoA primitives (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `plugin`) + `Room` Effect v4 `Context.Service`.
-  - `kairos/testing/*` — `scenario`, `shuffle`, `invariant` (`TestClock`, `Random`, `Arbitrary`).
-- `packages/oxlint` (`@kairos/oxlint`) — 5 lean ESTree rules (`kairos/*`) on top of `oxlint`'s Rust built-ins (zero `as`, zero `!`, zero `any`, `import/no-cycle`).
+- `packages/kairos` (`kairos`) — subpaths explícitos em `package.json` `exports`:
+  - `kairos/protocol/*` — tipos de protocolo e matemática determinística (`0` deps runtime).
+  - `kairos/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `intents`, `plugin`) + `Room` (`Context.Service` + `Layer.sync`).
+  - `kairos/client/*` — primitivas WebGPU agnósticas (`renderer`, `camera`, `input`, `scene`, `fx-clock`).
+  - `kairos/cli/*` — `kairos dev` e `kairos build --target web` (`kairos.config.ts`).
+  - `kairos/testing/*` — `scenario`, `shuffle`, `invariant`.
+- `packages/oxlint` (`@kairos/oxlint`) — regras ESTree `kairos/*` escopadas via `overrides.files`.
 
-## Docs
+## Documentos
 
-- [`AGENTS.md`](./AGENTS.md) — Engineering constitution & 10-point anti-bloat checklist
-- [`docs/DESIGN.md`](./docs/DESIGN.md) — Consolidated design, 7 primitives, and roadmap
+- [`AGENTS.md`](./AGENTS.md) — constituição de engenharia e regras anti-bloat
+- [`docs/DESIGN.md`](./docs/DESIGN.md) — estrutura e invariantes
+- [`docs/COEVOLUTION_ROADMAP.md`](./docs/COEVOLUTION_ROADMAP.md) — plano único da v1 (5 fatias)
 
-## Commands
+## Comandos
 
 ```sh
 bun install          # Bun workspaces (isolated linker + catalog)
-bun run check        # tsrs + oxlint (@kairos/oxlint + import/no-cycle)
-bun run test         # Real headless tests (zero mocks)
+bun run check        # effect-tsgo tsrs + effect-tsgo oxlint --type-aware
+bun run test         # Testes reais sem mocks
 ```
 
 ## License

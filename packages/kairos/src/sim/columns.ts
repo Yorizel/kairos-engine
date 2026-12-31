@@ -1,50 +1,51 @@
-// kairos/sim/columns — Public SoA column builders, branded DenseSlot, Component.define with bounded Schemas.
+// kairos/sim/columns — Typed SoA columns (8 pure numeric kinds), FieldHandle<Key>, Component.define, and built-in Transform.
 
-import { Arbitrary, Schema, type JsonSchema } from "effect";
 import { lit } from "../protocol/ids.ts";
 
-export const COLUMN_KINDS = lit([
-  "f32",
-  "f64",
-  "i32",
-  "u32",
-  "u16",
-  "u8",
-  "entity",
-  "vec3",
-  "bitset64",
-  "tag",
-  "sparse",
-]);
-
+export const COLUMN_KINDS = lit(["f32", "f64", "i32", "u32", "u16", "u8", "entity", "vec3"]);
 export type ColumnKind = (typeof COLUMN_KINDS)[number];
 
-export interface ColDef {
-  readonly kind: ColumnKind;
-  readonly name: string;
+export interface ColKindSpec<K extends ColumnKind = ColumnKind> {
+  readonly kind: K;
   readonly stride: number;
 }
 
-function col(kind: ColumnKind, name: string, stride: number): ColDef {
-  if (name.trim().length === 0 || name !== name.trim()) {
-    throw new RangeError(`Invalid column name: "${name}"`);
-  }
-  return { kind, name, stride };
+export const Col = {
+  f32: lit({ kind: "f32", stride: 1 }),
+  f64: lit({ kind: "f64", stride: 1 }),
+  i32: lit({ kind: "i32", stride: 1 }),
+  u32: lit({ kind: "u32", stride: 1 }),
+  u16: lit({ kind: "u16", stride: 1 }),
+  u8: lit({ kind: "u8", stride: 1 }),
+  entity: lit({ kind: "entity", stride: 1 }),
+  vec3: lit({ kind: "vec3", stride: 3 }),
+};
+
+export interface FieldHandle<Key extends string = string> {
+  readonly key: Key;
+  readonly component: string;
+  readonly field: string;
+  readonly kind: ColumnKind;
+  readonly stride: number;
 }
 
-export const Col = {
-  f32: (name: string): ColDef => col("f32", name, 1),
-  f64: (name: string): ColDef => col("f64", name, 1),
-  i32: (name: string): ColDef => col("i32", name, 1),
-  u32: (name: string): ColDef => col("u32", name, 1),
-  u16: (name: string): ColDef => col("u16", name, 1),
-  u8: (name: string): ColDef => col("u8", name, 1),
-  entity: (name: string): ColDef => col("entity", name, 1),
-  vec3: (name: string): ColDef => col("vec3", name, 3),
-  bitset64: (name: string): ColDef => col("bitset64", name, 2),
-  tag: (name: string): ColDef => col("tag", name, 1),
-  sparse: (name: string): ColDef => col("sparse", name, 1),
+export type AnyComponentDef = {
+  readonly name: string;
+  readonly fieldList: ReadonlyArray<FieldHandle>;
 };
+
+export type ComponentShape = Readonly<Record<string, ColKindSpec>>;
+
+export type ComponentFields<Name extends string, Shape extends ComponentShape> = {
+  readonly [F in keyof Shape & string]: FieldHandle<`${Name}.${F}`>;
+};
+
+export interface ComponentDef<Name extends string = string, Shape extends ComponentShape = ComponentShape>
+  extends AnyComponentDef {
+  readonly name: Name;
+  readonly fields: ComponentFields<Name, Shape>;
+  readonly fieldList: ReadonlyArray<FieldHandle>;
+}
 
 declare const DenseSlotBrand: unique symbol;
 export type DenseSlot = number & { readonly [DenseSlotBrand]: "DenseSlot" };
@@ -55,15 +56,13 @@ export function isDenseSlot(value: number): value is DenseSlot {
 
 export function denseSlot(value: number): DenseSlot {
   const normalized = Object.is(value, -0) ? 0 : value;
-  if (!isDenseSlot(normalized)) {
-    throw new RangeError(`Invalid DenseSlot: ${String(value)}`);
-  }
+  if (!isDenseSlot(normalized)) throw new RangeError(`Invalid DenseSlot: ${String(value)}`);
   return normalized;
 }
 
 export interface ReadonlyNumericColumn {
   readonly kind: ColumnKind;
-  readonly name: string;
+  readonly key: string;
   readonly stride: number;
   readonly length: number;
   get(slot: DenseSlot, lane?: number): number;
@@ -73,86 +72,65 @@ export interface WriteNumericColumn extends ReadonlyNumericColumn {
   set(slot: DenseSlot, value: number, lane?: number): void;
 }
 
-export interface ComponentDef {
-  readonly name: string;
-  readonly columns: ReadonlyArray<ColDef>;
-  readonly jsonSchema: JsonSchema.Document<"draft-2020-12">;
-  readonly arbitrary: Arbitrary.Arbitrary<Readonly<Record<string, unknown>>>;
+function isComponentFields<Name extends string, Shape extends ComponentShape>(
+  obj: Readonly<Record<string, FieldHandle>>,
+  name: Name,
+  shape: Shape,
+): obj is ComponentFields<Name, Shape> {
+  for (const field of Object.keys(shape)) {
+    const h = obj[field];
+    if (h === undefined || h.key !== `${name}.${field}`) return false;
+  }
+  return true;
 }
 
-const F32_MAX = 3.4028234e38;
-const F32_SCHEMA = Schema.Finite.check(Schema.isBetween({ minimum: -F32_MAX, maximum: F32_MAX }));
-const U8_SCHEMA = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0xff }));
-const U16_SCHEMA = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0xffff }));
-const U32_SCHEMA = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0xffff_ffff }));
-const I32_SCHEMA = Schema.Int.check(Schema.isInt32());
-
-function fieldSchemaFor(def: ColDef): Schema.Top {
-  switch (def.kind) {
-    case "f32":
-      return F32_SCHEMA;
-    case "f64":
-      return Schema.Finite;
-    case "vec3":
-      return Schema.Tuple([Schema.Finite, Schema.Finite, Schema.Finite]);
-    case "bitset64":
-      return Schema.Tuple([U32_SCHEMA, U32_SCHEMA]);
-    case "i32":
-      return I32_SCHEMA;
-    case "u32":
-    case "entity":
-    case "tag":
-      return U32_SCHEMA;
-    case "u16":
-      return U16_SCHEMA;
-    case "u8":
-    case "sparse":
-      return U8_SCHEMA;
+function buildFields<Name extends string, Shape extends ComponentShape>(
+  name: Name,
+  shape: Shape,
+): { readonly fields: ComponentFields<Name, Shape>; readonly fieldList: FieldHandle[] } {
+  const fields: Record<string, FieldHandle> = {};
+  const fieldList: FieldHandle[] = [];
+  for (const [field, spec] of Object.entries(shape)) {
+    if (field.trim().length === 0 || field !== field.trim()) {
+      throw new RangeError(`Invalid field name "${field}" on component "${name}"`);
+    }
+    const handle: FieldHandle = {
+      key: `${name}.${field}`,
+      component: name,
+      field,
+      kind: spec.kind,
+      stride: spec.stride,
+    };
+    fields[field] = handle;
+    fieldList.push(handle);
   }
+  if (fieldList.length === 0) throw new RangeError(`Component "${name}" requires at least one field`);
+  if (!isComponentFields(fields, name, shape)) {
+    throw new RangeError(`Failed to construct fields for component "${name}"`);
+  }
+  return { fields, fieldList };
 }
 
 export const Component = {
-  define(name: string, columns: ReadonlyArray<ColDef>): ComponentDef {
+  define<const Name extends string, const Shape extends ComponentShape>(
+    name: Name,
+    shape: Shape,
+  ): ComponentDef<Name, Shape> {
     if (name.trim().length === 0 || name !== name.trim()) {
       throw new RangeError(`Invalid component name: "${name}"`);
     }
-    if (columns.length === 0) {
-      throw new RangeError(`Component "${name}" requires at least one column`);
+    if (name === "stat" || name.startsWith("stat.")) {
+      throw new RangeError(`Component name "${name}" is reserved`);
     }
-    const seen = new Set<string>();
-    for (const column of columns) {
-      if (seen.has(column.name)) {
-        throw new RangeError(`Duplicate column "${column.name}" on component "${name}"`);
-      }
-      seen.add(column.name);
-    }
-
-    let cachedSchema: Schema.Struct<Record<string, Schema.Top>> | undefined;
-    let cachedJsonSchema: JsonSchema.Document<"draft-2020-12"> | undefined;
-    let cachedArbitrary: Arbitrary.Arbitrary<Readonly<Record<string, unknown>>> | undefined;
-
-    function getSchema(): Schema.Struct<Record<string, Schema.Top>> {
-      if (cachedSchema === undefined) {
-        const fields: Record<string, Schema.Top> = {};
-        for (const column of columns) {
-          fields[column.name] = fieldSchemaFor(column);
-        }
-        cachedSchema = Schema.Struct(fields);
-      }
-      return cachedSchema;
-    }
-
-    return {
-      name,
-      columns,
-      get jsonSchema(): JsonSchema.Document<"draft-2020-12"> {
-        cachedJsonSchema ??= Schema.toJsonSchemaDocument(getSchema());
-        return cachedJsonSchema;
-      },
-      get arbitrary(): Arbitrary.Arbitrary<Readonly<Record<string, unknown>>> {
-        cachedArbitrary ??= Arbitrary.schema(getSchema());
-        return cachedArbitrary;
-      },
-    };
+    const { fields, fieldList } = buildFields(name, shape);
+    return { name, fields, fieldList };
   },
 };
+
+// Built-in Transform component — single source of truth for spatial position and heading across the entire World!
+export const Transform = Component.define("transform", {
+  x: Col.f64,
+  y: Col.f64,
+  z: Col.f64,
+  yaw: Col.f64,
+});

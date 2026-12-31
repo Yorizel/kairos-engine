@@ -1,13 +1,13 @@
-// Internal plugin/option merger and upfront validator for makeWorld (keeps world.ts <= 350 lines).
+// Internal plugin merger and strict owns/reads phase validator (zero cycle, <= 5 params).
 
 import type { ActionDef } from "./actions.ts";
-import type { ComponentDef } from "./columns.ts";
+import type { AnyComponentDef } from "./columns.ts";
 import type { PluginDef } from "./plugin.ts";
 import type { Conversion, StatDef, StatEdge } from "./stats.ts";
+import type { SystemDef } from "./system.ts";
 import type { InteractionRule, TagGraph } from "./tags.ts";
-import type { SystemDef, WorldOptions } from "./world.ts";
 
-export interface MergedWorldConfig {
+export interface MergedPluginConfig {
   readonly tags: string[];
   readonly tagEdges: Array<readonly [string, string]>;
   readonly rules: InteractionRule[];
@@ -17,11 +17,11 @@ export interface MergedWorldConfig {
   readonly actions: ActionDef[];
   readonly sequences: string[];
   readonly sequenceEdges: Array<readonly [string, string]>;
-  readonly components: ComponentDef[];
+  readonly components: AnyComponentDef[];
   readonly systems: SystemDef[];
 }
 
-function appendPlugin(cfg: MergedWorldConfig, p: PluginDef): void {
+function appendPlugin(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.tags !== undefined) cfg.tags.push(...p.tags);
   if (p.tagEdges !== undefined) cfg.tagEdges.push(...p.tagEdges);
   if (p.interactionRules !== undefined) cfg.rules.push(...p.interactionRules);
@@ -35,22 +35,22 @@ function appendPlugin(cfg: MergedWorldConfig, p: PluginDef): void {
   if (p.systems !== undefined) cfg.systems.push(...p.systems);
 }
 
-export function mergeWorldOptions(options: WorldOptions): MergedWorldConfig {
-  const cfg: MergedWorldConfig = {
-    tags: [...(options.tags ?? [])],
-    tagEdges: [...(options.tagEdges ?? [])],
-    rules: [...(options.interactionRules ?? [])],
-    stats: [...(options.stats ?? [])],
-    statEdges: [...(options.statEdges ?? [])],
-    conversions: [...(options.conversions ?? [])],
-    actions: [...(options.actions ?? [])],
-    sequences: [...(options.sequences ?? [])],
-    sequenceEdges: [...(options.sequenceEdges ?? [])],
-    components: [...(options.components ?? [])],
-    systems: [...(options.systems ?? [])],
+export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginConfig {
+  const cfg: MergedPluginConfig = {
+    tags: [],
+    tagEdges: [],
+    rules: [],
+    stats: [],
+    statEdges: [],
+    conversions: [],
+    actions: [],
+    sequences: [],
+    sequenceEdges: [],
+    components: [],
+    systems: [],
   };
   const seen = new Set<string>();
-  for (const p of options.plugins ?? []) {
+  for (const p of plugins) {
     if (seen.has(p.id)) throw new RangeError(`Duplicate plugin id "${p.id}"`);
     seen.add(p.id);
     appendPlugin(cfg, p);
@@ -58,19 +58,35 @@ export function mergeWorldOptions(options: WorldOptions): MergedWorldConfig {
   return cfg;
 }
 
-export function validateSamePhaseOwns(systems: ReadonlyArray<SystemDef>): void {
+// Strictly enforces: (1) every owns/reads field exists, (2) no two writers in same phase, (3) NO reader + writer in same phase!
+export function validateSystemAccess(
+  systems: ReadonlyArray<SystemDef>,
+  knownFieldKeys: ReadonlySet<string>,
+): void {
   const ownsByPhase = new Map<number, Set<string>>();
+  const readsByPhase = new Map<number, Set<string>>();
+
   for (const sys of systems) {
     let owned = ownsByPhase.get(sys.phase);
     if (owned === undefined) {
       owned = new Set<string>();
       ownsByPhase.set(sys.phase, owned);
     }
-    for (const col of sys.owns) {
-      if (owned.has(col)) {
-        throw new RangeError(`Phase ${String(sys.phase)} has conflicting owns on "${col}" (system "${sys.id}")`);
-      }
-      owned.add(col);
+    let read = readsByPhase.get(sys.phase);
+    if (read === undefined) {
+      read = new Set<string>();
+      readsByPhase.set(sys.phase, read);
+    }
+    for (const f of sys.owns) {
+      if (!knownFieldKeys.has(f.key)) throw new RangeError(`System "${sys.id}" owns unknown field "${f.key}"`);
+      if (owned.has(f.key)) throw new RangeError(`Phase ${String(sys.phase)} has conflicting writers on "${f.key}" (system "${sys.id}")`);
+      if (read.has(f.key)) throw new RangeError(`Phase ${String(sys.phase)} has reader + writer conflict on "${f.key}" (system "${sys.id}")`);
+      owned.add(f.key);
+    }
+    for (const f of sys.reads) {
+      if (!knownFieldKeys.has(f.key)) throw new RangeError(`System "${sys.id}" reads unknown field "${f.key}"`);
+      if (owned.has(f.key)) throw new RangeError(`Phase ${String(sys.phase)} has reader + writer conflict on "${f.key}" (system "${sys.id}")`);
+      read.add(f.key);
     }
   }
 }
@@ -93,20 +109,6 @@ export function validateOrderedSystems(
     prevPhase = sys.phase;
     seen.add(sys.id);
   }
-}
-
-export function registerInitialSystems(
-  initial: ReadonlyArray<SystemDef>,
-  systemsById: Map<string, SystemDef>,
-  systems: SystemDef[],
-): void {
-  validateSamePhaseOwns(initial);
-  for (const sys of initial) {
-    if (systemsById.has(sys.id)) throw new RangeError(`Duplicate system "${sys.id}"`);
-    systemsById.set(sys.id, sys);
-    systems.push(sys);
-  }
-  systems.sort((a, b) => a.phase - b.phase);
 }
 
 export function validateWorldTags(

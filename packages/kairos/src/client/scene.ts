@@ -6,10 +6,8 @@ import {
   CircleGeometry,
   CylinderGeometry,
   DoubleSide,
-  Group,
   Mesh,
   MeshStandardMaterial,
-  PlaneGeometry,
   RingGeometry,
   SphereGeometry,
   type BufferGeometry,
@@ -19,7 +17,6 @@ import {
 import type { EntityId, SocketId } from "../protocol/ids.ts";
 import type { VolumeShape } from "../protocol/volume.ts";
 import type { FxClock } from "./fx-clock.ts";
-import type { CameraOrigin } from "./renderer.ts";
 
 interface ScaleSpring {
   sx: number;
@@ -43,11 +40,18 @@ interface VisualEntry {
   emissive: EmissivePulse | undefined;
 }
 
+export interface VisualPose {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly yaw: number;
+}
+
 export interface VisualPool {
   attach(entity: EntityId, root: Object3D): void;
   detach(entity: EntityId): void;
   get(entity: EntityId): Object3D | undefined;
-  setTransform(entity: EntityId, x: number, y: number, z: number, yaw: number, origin: CameraOrigin): void;
+  setTransform(entity: EntityId, pose: VisualPose): void;
   registerSocket(entity: EntityId, socket: SocketId, anchor: Object3D): void;
   attachToSocket(entity: EntityId, socket: SocketId, child: Object3D): void;
   registerSubMesh(entity: EntityId, subMesh: Object3D, zoneBit: number): void;
@@ -106,11 +110,11 @@ export function makeVisualPool(scene: Scene): VisualPool {
       entries.delete(entity);
     },
     get: (entity) => entries.get(entity)?.root,
-    setTransform(entity, x, y, z, yaw, origin): void {
+    setTransform(entity, pose): void {
       const entry = entries.get(entity);
       if (entry === undefined) return;
-      entry.root.position.set(origin.toLocalX(x), origin.toLocalY(y), origin.toLocalZ(z));
-      entry.root.rotation.y = yaw;
+      entry.root.position.set(pose.x, pose.y, pose.z);
+      entry.root.rotation.y = pose.yaw;
     },
     registerSocket(entity, socket, anchor): void {
       const entry = entries.get(entity);
@@ -173,8 +177,15 @@ export interface OverlayStyle {
   readonly elevationY?: number;
 }
 
+export interface VolumeOverlaySpec {
+  readonly id: string;
+  readonly shape: VolumeShape;
+  readonly pose: VisualPose;
+  readonly style: OverlayStyle;
+}
+
 export interface VolumeOverlay {
-  show(id: string, shape: VolumeShape, x: number, y: number, z: number, yaw: number, style: OverlayStyle, origin: CameraOrigin): void;
+  show(spec: VolumeOverlaySpec): void;
   hide(id: string): void;
   clear(): void;
   readonly activeCount: number;
@@ -217,21 +228,21 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
   const meshes = new Map<string, Mesh>();
 
   return {
-    show(id, shape, x, y, z, yaw, style, origin): void {
-      this.hide(id);
-      const geom = geometryForShape(shape);
+    show(spec): void {
+      this.hide(spec.id);
+      const geom = geometryForShape(spec.shape);
       const mat = new MeshStandardMaterial({
-        color: style.color,
-        opacity: style.opacity,
+        color: spec.style.color,
+        opacity: spec.style.opacity,
         transparent: true,
         depthWrite: false,
         side: DoubleSide,
       });
       const mesh = new Mesh(geom, mat);
-      mesh.position.set(origin.toLocalX(x), origin.toLocalY(y) + (style.elevationY ?? 0.04), origin.toLocalZ(z));
-      mesh.rotation.y = yaw;
+      mesh.position.set(spec.pose.x, spec.pose.y + (spec.style.elevationY ?? 0.04), spec.pose.z);
+      mesh.rotation.y = spec.pose.yaw;
       scene.add(mesh);
-      meshes.set(id, mesh);
+      meshes.set(spec.id, mesh);
     },
     hide(id: string): void {
       const existing = meshes.get(id);
@@ -249,5 +260,3 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
     },
   };
 }
-
-export { BoxGeometry, CapsuleGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial, PlaneGeometry, SphereGeometry };

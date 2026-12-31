@@ -1,111 +1,82 @@
-// kairos/client/renderer — WebGPURenderer (three/webgpu, Reversed-Z, WebGL2 fallback logging, preserved device.lost guard), CameraOrigin, RenderLoop.
+// kairos/client/renderer — WebGPU-first Three.js r188 renderer (Reversed-Z, safe device-lost) & generation-safe RenderLoop.
 
+import type { PerspectiveCamera, Scene } from "three";
 import { WebGPURenderer } from "three/webgpu";
-import { AmbientLight, DirectionalLight, PerspectiveCamera, Scene } from "three";
 
-export type RenderBackendKind = "webgpu" | "webgl2";
+export type RendererBackend = "webgpu" | "webgl2";
 
-export interface CameraOrigin {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-  set(x: number, y: number, z: number): void;
-  toLocalX(worldX: number): number;
-  toLocalY(worldY: number): number;
-  toLocalZ(worldZ: number): number;
-}
-
-export function makeCameraOrigin(x = 0, y = 0, z = 0): CameraOrigin {
-  let ox = x;
-  let oy = y;
-  let oz = z;
-  return {
-    get x(): number {
-      return ox;
-    },
-    get y(): number {
-      return oy;
-    },
-    get z(): number {
-      return oz;
-    },
-    set(nx: number, ny: number, nz: number): void {
-      if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) {
-        throw new RangeError("CameraOrigin coordinates must be finite");
-      }
-      ox = nx;
-      oy = ny;
-      oz = nz;
-    },
-    toLocalX: (worldX) => worldX - ox,
-    toLocalY: (worldY) => worldY - oy,
-    toLocalZ: (worldZ) => worldZ - oz,
-  };
-}
-
-export interface RendererOptions {
-  readonly canvas: HTMLCanvasElement;
-  readonly width: number;
-  readonly height: number;
-  readonly pixelRatio?: number;
+export interface KairosRendererOptions {
+  readonly container: HTMLElement;
   readonly antialias?: boolean;
-  readonly reversedDepth?: boolean;
-  readonly onBackend?: (backend: RenderBackendKind) => void;
-  readonly onDeviceLost?: (info: { readonly api: string; readonly message: string; readonly reason: string | null }) => void;
+  readonly reversedDepthBuffer?: boolean;
+  readonly maxPixelRatio?: number;
+  readonly onDeviceLost?: (reason: string) => void;
 }
 
 export interface KairosRenderer {
   readonly renderer: WebGPURenderer;
-  readonly backend: RenderBackendKind;
-  readonly origin: CameraOrigin;
-  resize(width: number, height: number, pixelRatio?: number): void;
+  readonly backend: RendererBackend;
+  readonly canvas: HTMLCanvasElement;
   render(scene: Scene, camera: PerspectiveCamera): void;
-  dispose(): Promise<void>;
+  resize(width: number, height: number, camera?: PerspectiveCamera): void;
+  dispose(): void;
 }
 
-function detectBackend(renderer: WebGPURenderer): RenderBackendKind {
-  return "isWebGPUBackend" in renderer.backend && renderer.backend.isWebGPUBackend === true ? "webgpu" : "webgl2";
+function detectBackend(renderer: WebGPURenderer): RendererBackend {
+  const backend: unknown = renderer.backend;
+  if (typeof backend === "object" && backend !== null && "isWebGPUBackend" in backend && backend.isWebGPUBackend === true) {
+    return "webgpu";
+  }
+  return "webgl2";
 }
 
-export async function createKairosRenderer(options: RendererOptions): Promise<KairosRenderer> {
+export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
+  const maxDpr = options.maxPixelRatio ?? 2;
   const renderer = new WebGPURenderer({
-    canvas: options.canvas,
     antialias: options.antialias ?? true,
-    reversedDepthBuffer: options.reversedDepth ?? true,
+    reversedDepthBuffer: options.reversedDepthBuffer ?? true,
   });
-  // Preserve Three.js internal onDeviceLost guard AND attach BEFORE init()
-  const originalOnDeviceLost = renderer.onDeviceLost.bind(renderer);
-  renderer.onDeviceLost = (info): void => {
-    originalOnDeviceLost(info);
-    options.onDeviceLost?.({ api: info.api, message: info.message, reason: info.reason });
-  };
+  renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, maxDpr));
 
-  renderer.setPixelRatio(Math.min(2, options.pixelRatio ?? 1));
-  renderer.setSize(options.width, options.height, false);
+  const initW = Math.max(1, options.container.clientWidth || globalThis.innerWidth || 1280);
+  const initH = Math.max(1, options.container.clientHeight || globalThis.innerHeight || 720);
+  renderer.setSize(initW, initH, false);
   await renderer.init();
 
-  const backend = detectBackend(renderer);
-  options.onBackend?.(backend);
+  const canvas = renderer.domElement;
+  canvas.style.width = "100%";
+  canvas.style.height = "100%";
+  canvas.style.display = "block";
+  options.container.append(canvas);
 
-  const origin = makeCameraOrigin();
-  let disposed = false;
+  const prevDeviceLost = renderer.onDeviceLost;
+  if (options.onDeviceLost !== undefined) {
+    const userHandler = options.onDeviceLost;
+    renderer.onDeviceLost = (info: Parameters<typeof prevDeviceLost>[0]): void => {
+      prevDeviceLost.call(renderer, info);
+      userHandler(info.reason ?? info.message);
+    };
+  }
 
   return {
     renderer,
-    backend,
-    origin,
-    resize(width: number, height: number, pixelRatio?: number): void {
-      if (disposed) return;
-      if (pixelRatio !== undefined) renderer.setPixelRatio(Math.min(2, pixelRatio));
-      renderer.setSize(width, height, false);
-    },
+    backend: detectBackend(renderer),
+    canvas,
     render(scene: Scene, camera: PerspectiveCamera): void {
-      if (!disposed) renderer.render(scene, camera);
+      renderer.render(scene, camera);
     },
-    dispose(): Promise<void> {
-      if (disposed) return Promise.resolve();
-      disposed = true;
-      return renderer.dispose();
+    resize(width: number, height: number, camera?: PerspectiveCamera): void {
+      const w = Math.max(1, Math.floor(width));
+      const h = Math.max(1, Math.floor(height));
+      renderer.setSize(w, h, false);
+      if (camera !== undefined) {
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+      }
+    },
+    dispose(): void {
+      void renderer.dispose();
+      canvas.remove();
     },
   };
 }
@@ -117,40 +88,36 @@ export interface RenderLoop {
 }
 
 export function createRenderLoop(onFrame: (dtSec: number, nowMs: number) => void): RenderLoop {
-  let active = false;
-  let rafId = 0;
-  let lastMs = 0;
-  let gen = 0;
+  const state = { active: false, rafId: 0, lastMs: 0, gen: 0 };
+  const isCurrent = (expectedGen: number): boolean => state.active && state.gen === expectedGen;
 
   function schedule(expectedGen: number): void {
-    rafId = requestAnimationFrame((nowMs: number) => {
-      if (!active || gen !== expectedGen) return;
-      const rawDt = lastMs === 0 ? 1 / 60 : (nowMs - lastMs) / 1000;
-      lastMs = nowMs;
+    state.rafId = requestAnimationFrame((nowMs: number) => {
+      if (!isCurrent(expectedGen)) return;
+      const rawDt = state.lastMs === 0 ? 1 / 60 : (nowMs - state.lastMs) / 1000;
+      state.lastMs = nowMs;
       const clampedDt = Math.max(0, Math.min(0.1, rawDt));
       onFrame(clampedDt, nowMs);
-      if (active && gen === expectedGen) schedule(expectedGen);
+      if (isCurrent(expectedGen)) schedule(expectedGen);
     });
   }
 
   return {
     get running(): boolean {
-      return active;
+      return state.active;
     },
     start(): void {
-      if (active) return;
-      active = true;
-      lastMs = 0;
-      gen += 1;
-      schedule(gen);
+      if (state.active) return;
+      state.active = true;
+      state.lastMs = 0;
+      state.gen += 1;
+      schedule(state.gen);
     },
     stop(): void {
-      if (!active) return;
-      active = false;
-      gen += 1;
-      cancelAnimationFrame(rafId);
+      if (!state.active) return;
+      state.active = false;
+      state.gen += 1;
+      cancelAnimationFrame(state.rafId);
     },
   };
 }
-
-export { AmbientLight, DirectionalLight, PerspectiveCamera, Scene };

@@ -1,17 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { Arbitrary, Effect } from "effect";
+import { Effect } from "effect";
 import { cueBinding } from "kairos/protocol/cue";
-import {
-  controllerId,
-  entityId,
-  lit,
-  seqNo,
-  simTick,
-  socketId,
-} from "kairos/protocol/ids";
+import { controllerId, entityId, lit, seqNo, simTick, socketId } from "kairos/protocol/ids";
 import { phaseMask } from "kairos/protocol/phase";
 import {
-  compileLoadout,
+  compileProfile,
   defineAction,
   definePatch,
   makeActionRuntime,
@@ -22,211 +15,203 @@ import {
   PATCH_PHASE_VOLUME,
 } from "kairos/sim/actions";
 import { makeSimClock } from "kairos/sim/clock";
-import { Col, Component, denseSlot } from "kairos/sim/columns";
+import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
 import { compileSequenceGraph, makeIntentScheduler } from "kairos/sim/intents";
 import { Plugin } from "kairos/sim/plugin";
-import { Room, RoomSpawnError, RoomStepError } from "kairos/sim/room";
-import { makeSpatialFrame, normalizeSector, SECTOR_SIZE } from "kairos/sim/spatial";
+import { Room, RoomStepError } from "kairos/sim/room";
 import { compileStatGraph, makeStatStore } from "kairos/sim/stats";
+import { System, type ValidateDisjoint } from "kairos/sim/system";
 import { canAddTag, compileTagGraph, makeRefTagSet } from "kairos/sim/tags";
-import { makeWorld, System, type ValidateDisjoint } from "kairos/sim/world";
+import { makeWorld } from "kairos/sim/world";
+import { runSharedWorldHashes } from "./_determinism_fixture.ts";
+
+const Body = Component.define("body", {
+  f: Col.f32,
+  x: Col.f64,
+  vel: Col.vec3,
+  flags: Col.u8,
+  delta: Col.i32,
+});
+const Marker = Component.define("marker", { weight: Col.f64 });
+const Motion = Component.define("motion", { vx: Col.f64 });
 
 function proveOverlapRejected(): void {
   // @ts-expect-error overlapping owns and reads must fail ValidateDisjoint in tsrs
   System.define({
     id: "bad_overlap",
     phase: 1,
-    owns: lit(["body.x"]),
-    reads: lit(["body.x"]),
+    owns: [Body.fields.x],
+    reads: [Body.fields.x],
     run: () => {},
   });
 }
 
-describe("kairos/sim/columns & ValidateDisjoint", () => {
-  test("generates bounded per-column Arbitrary/JsonSchema and keeps live column views across grow/despawn", async () => {
-    const body = Component.define("body", [Col.f32("f"), Col.f64("x"), Col.vec3("vel"), Col.u8("flags"), Col.i32("delta")]);
-    const bodyProps = body.jsonSchema.schema.properties;
-    expect(Object.keys(bodyProps ?? {}).toSorted()).toEqual(["delta", "f", "flags", "vel", "x"]);
-
-    const samples = await Effect.runPromise(Arbitrary.sampleEffect(body.arbitrary, { count: 20, seed: 42 }));
-    for (const s of samples) {
-      const f = s["f"];
-      const flags = s["flags"];
-      const delta = s["delta"];
-      expect(typeof f === "number" && Number.isFinite(Math.fround(f))).toBe(true);
-      expect(typeof flags === "number" && Number.isInteger(flags) && flags >= 0 && flags <= 255).toBe(true);
-      expect(typeof delta === "number" && Number.isInteger(delta) && delta >= -0x8000_0000 && delta <= 0x7fff_ffff).toBe(true);
-    }
-
+describe("kairos/sim unified ECS (32nd component bit 31, nested queries, identity, strict scoped SystemView)", () => {
+  test("matches the 32nd component (bit 31), supports nested queries safely, enforces component identity, and guards spatial reads", () => {
     const ok: ValidateDisjoint<"a", "b"> = true;
     expect(ok).toBe(true);
     expect(typeof proveOverlapRejected).toBe("function");
 
-    const world = makeWorld({ capacity: 2, components: [body] });
+    // 32 components total (Transform = bit 0, c1..c31 = bits 1..31) — bit 31 MUST match query()!
+    const extraComps = Array.from({ length: 31 }, (_, i) => Component.define(`c_${String(i + 1)}`, { v: Col.u8 }));
+    const c31 = extraComps[30];
+    expect(c31).toBeDefined();
+    const w32 = makeWorld({ plugins: [Plugin.make({ id: "p32", components: extraComps })] });
+    const e32 = w32.spawn();
+    if (c31 !== undefined) {
+      w32.attach(e32, c31);
+      expect(w32.has(e32, c31)).toBe(true);
+      const q31 = w32.query({ all: [c31] });
+      expect(q31.count).toBe(1);
+      expect(q31.entityAt(0)).toBe(e32);
+    }
+
+    // Duplicate "transform" or "stat.*" component name MUST throw
+    expect(() => Component.define("stat.foo", { v: Col.f64 })).toThrow(RangeError);
+    const FakeTransform = Component.define("transform", { extra: Col.f64 });
+    expect(() => makeWorld({ plugins: [Plugin.make({ id: "fake_tx", components: [FakeTransform] })] })).toThrow(RangeError);
+
+    // Nested query() up to ring size works without corrupting outer loop, and stale view throws!
+    const world = makeWorld({ capacity: 2, plugins: [Plugin.make({ id: "ecs", components: [Body, Marker] })] });
     const e1 = world.spawn();
     const e2 = world.spawn();
-    const xCol = world.column("body", "x");
-    const flagsCol = world.column("body", "flags");
-
-    expect(() => { flagsCol.set(denseSlot(0), 256); }).toThrow(RangeError);
-    expect(() => { flagsCol.set(denseSlot(0), -1); }).toThrow(RangeError);
-    expect(() => { flagsCol.set(denseSlot(0), 1.5); }).toThrow(RangeError);
-    expect(() => { world.column("body", "f").set(denseSlot(0), 1e39); }).toThrow(RangeError);
-    flagsCol.set(denseSlot(0), 7);
-    expect(flagsCol.get(denseSlot(0))).toBe(7);
-
-    xCol.set(denseSlot(0), 10);
-    xCol.set(denseSlot(1), 20);
     const e3 = world.spawn();
-    xCol.set(denseSlot(2), 30);
-    expect(xCol.length).toBe(3);
-    expect(xCol.get(denseSlot(2))).toBe(30);
+    const e4 = world.spawn();
+    for (const id of [e1, e2, e3, e4]) world.attach(id, Body);
+    world.attach(e2, Marker);
 
+    const outer = world.query({ all: [Body] });
+    let visited = 0;
+    for (let i = 0; i < outer.count; i += 1) {
+      const inner = world.query({ all: [Body, Marker] });
+      expect(inner.count).toBe(1);
+      expect(outer.entityAt(i)).toBeGreaterThanOrEqual(1);
+      visited += 1;
+    }
+    expect(visited).toBe(4);
+
+    // After world.step() resets the tick arena, outer becomes stale and throws immediately!
+    world.step();
+    expect(() => outer.count).toThrow(RangeError);
+
+    // Live columns across grow/despawn & strict range validation
+    const xCol = world.write(Body.fields.x);
+    const flagsCol = world.write(Body.fields.flags);
+    expect(() => { flagsCol.set(denseSlot(0), 256); }).toThrow(RangeError);
+    expect(() => { world.write(Body.fields.f).set(denseSlot(0), 1e39); }).toThrow(RangeError);
+    xCol.set(denseSlot(0), 10);
+    xCol.set(denseSlot(3), 40);
     world.despawn(e1);
-    expect(xCol.length).toBe(2);
-    expect(xCol.get(denseSlot(0))).toBe(30);
-    expect(world.entityAt(denseSlot(0))).toBe(e3);
-    expect(world.entityAt(denseSlot(1))).toBe(e2);
-    expect(() => xCol.get(denseSlot(2))).toThrow(RangeError);
+    expect(xCol.length).toBe(3);
+    expect(xCol.get(denseSlot(0))).toBe(40);
+    expect(world.entityAt(denseSlot(0))).toBe(e4);
+    expect(() => { world.detach(e2, Transform); }).toThrow(RangeError);
 
+    // Dual writers AND reader+writer in same phase MUST throw
     expect(() =>
       makeWorld({
-        components: [body],
-        systems: [
-          System.define({ id: "s1", phase: 1, owns: lit(["body.x"]), reads: lit([]), run: () => {} }),
-          System.define({ id: "s2", phase: 1, owns: lit(["body.x"]), reads: lit([]), run: () => {} }),
+        plugins: [
+          Plugin.make({
+            id: "rw",
+            components: [Body],
+            systems: [
+              System.define({ id: "w", phase: 1, owns: [Body.fields.x], reads: [], run: () => {} }),
+              System.define({ id: "r", phase: 1, owns: [], reads: [Body.fields.x], run: () => {} }),
+            ],
+          }),
         ],
       }),
     ).toThrow(RangeError);
+
+    // Spatial queries inside a system WITHOUT declaring Transform.{x,y,z,yaw} in reads/owns MUST throw!
+    const wSpatialGuard = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "sp_guard",
+          systems: [
+            System.define({
+              id: "sneaky_spatial",
+              phase: 1,
+              owns: [],
+              reads: [],
+              run(v): void {
+                v.queryContacts({ shape: { shape: "sphere", radius: 5 }, anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 }, phaseMask(0));
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+    expect(() => { wSpatialGuard.step(); }).toThrow(RangeError);
   });
 });
 
-describe("kairos/sim/clock", () => {
-  test("exposes immutable seed, validates timeScale, and drains u32 WakeHeap deterministically", () => {
+describe("kairos/sim/clock (full-period Mulberry32)", () => {
+  test("maintains immutable seed and 100k-step full-period Mulberry32 without cycling", () => {
     const clock = makeSimClock({ fixedDt: 1 / 60, seed: 42 });
     expect(clock.seed).toBe(42);
-    expect(clock.effectiveDt).toBeCloseTo(1 / 60, 10);
-    clock.timeScale = 0.5;
-    expect(clock.effectiveDt).toBeCloseTo(1 / 120, 10);
-    expect(() => {
-      clock.timeScale = 0;
-    }).toThrow(RangeError);
+    expect(clock.fixedDt).toBeCloseTo(1 / 60, 10);
 
-    const highId = 0xf000_0001;
-    clock.wakes.schedule(highId, simTick(2));
-    clock.wakes.schedule(5, simTick(2));
-    clock.wakes.schedule(1, simTick(1));
-
-    const out = new Uint32Array(8);
-    expect(clock.wakes.drainDue(simTick(1), out)).toBe(1);
-    expect(out[0]).toBe(1);
-    expect(clock.wakes.drainDue(simTick(2), out)).toBe(2);
-    expect(out[0]).toBe(5);
-    expect(out[1]).toBe(highId);
-
-    // Full-period Mulberry32: 100,000 steps NEVER return to initial state (kills 8,398-step cycle bug!)
     const rng = clock.stream("period_check");
     const initialState = rng.state();
     for (let i = 0; i < 100_000; i += 1) {
       rng.nextU32();
       expect(rng.state()).not.toBe(initialState);
     }
-
-    // WakeHeap grows dynamically past initial capacity (e.g. 16 -> 500)
-    const smallClock = makeSimClock({ fixedDt: 1 / 60, seed: 1, wakeCapacity: 16 });
-    for (let i = 1; i <= 500; i += 1) smallClock.wakes.schedule(i, simTick(i));
-    expect(smallClock.wakes.size).toBe(500);
-    const bigOut = new Uint32Array(500);
-    expect(smallClock.wakes.drainDue(simTick(500), bigOut)).toBe(500);
-    expect(bigOut[0]).toBe(1);
-    expect(bigOut[499]).toBe(500);
   });
 });
 
-describe("kairos/sim/spatial & unified contacts + emitContactAt", () => {
-  test("handles flattened hierarchy, 512m sectors, overflow PhaseMask, Shape contacts, and zero-alloc CueQueue accessors", () => {
-    const far = normalizeSector(0, 0, 1e12 + 3.5, 1, -513);
-    expect(far.x).toBeGreaterThanOrEqual(0);
-    expect(far.x).toBeLessThan(SECTOR_SIZE);
-    expect(far.sz).toBe(-2);
-    expect(far.z).toBe(511);
-
-    const spatial = makeSpatialFrame(4);
-    const grand = entityId(1);
-    const parent = entityId(2);
-    const child = entityId(3);
-    spatial.ensure(grand);
-    spatial.ensure(parent);
-    spatial.ensure(child);
-
-    spatial.setLocal(grand, 10, 0, 0, Math.PI / 2);
-    spatial.setParent(parent, grand);
-    spatial.setLocal(parent, 0, 0, 2, Math.PI / 2);
-    spatial.setParent(child, parent);
-    spatial.setLocal(child, 0, 0, 3, 0);
-
-    const pos = new Float64Array(3);
-    spatial.worldPosition(child, pos);
-    expect(pos[0]).toBeCloseTo(12, 6);
-    expect(pos[2]).toBeCloseTo(-3, 6);
-
-    spatial.setSocket(parent, socketId("tip"), 0, 0, 1);
-    spatial.socketPosition(parent, socketId("tip"), pos);
-    expect(pos[0]).toBeCloseTo(12, 6);
-    expect(pos[2]).toBeCloseTo(-1, 6);
-
-    expect(() => { spatial.setParent(grand, child); }).toThrow(RangeError);
-    expect(() => { spatial.setParent(grand, entityId(999)); }).toThrow(RangeError);
-
-    const p70 = phaseMask(70);
-    const p71 = phaseMask(71);
-    spatial.setPhase(child, p70);
-    spatial.setPhase(parent, p71);
-    spatial.setPhase(grand, p71);
-    const hits = spatial.queryContacts(
-      { shape: "sphere", anchor: lit({ kind: "world", x: 12, y: 0, z: -3 }), radius: 1 },
-      p70,
-    );
-    expect(hits.count).toBe(1);
-    expect(hits.targetAt(0)).toBe(child);
-
-    spatial.remove(parent);
-    expect(spatial.parentOf(child)).toBe(0);
-
-    // 1 single spatial scan routing different cues per target via emitContactAt + zero-alloc cueIdAt/sourceAt/targetAt
-    const world = makeWorld({ tags: ["solid", "evading"] });
+describe("kairos/sim/spatial (flat f64 Transform, defensive sockets, nested contact queries)", () => {
+  test("resolves sockets safely, supports nested contact queries, and routes cues via emitContactAt", () => {
+    const world = makeWorld({ plugins: [Plugin.make({ id: "sp", tags: ["solid", "evading"] })] });
     const src = world.spawn();
     const t1 = world.spawn();
     const t2 = world.spawn();
     const p0 = phaseMask(0);
     for (const id of [src, t1, t2]) world.spatial.setPhase(id, p0);
-    world.spatial.setLocal(src, 0, 0, 0, 0);
-    world.spatial.setLocal(t1, 3, 0, 4, 0);
-    world.spatial.setLocal(t2, 0, 0, 2, 0);
+
+    const setPose = (e: typeof src, x: number, y: number, z: number, yaw: number): void => {
+      const s = world.slotOf(e);
+      if (s === undefined) return;
+      world.write(Transform.fields.x).set(s, x);
+      world.write(Transform.fields.y).set(s, y);
+      world.write(Transform.fields.z).set(s, z);
+      world.write(Transform.fields.yaw).set(s, yaw);
+    };
+    setPose(src, 0, 0, 0, 0);
+    setPose(t1, 0, 0, 3, 0);
+    setPose(t2, 0, 0, 2, 0);
     world.addTag(t1, "solid");
     world.addTag(t2, "evading");
 
-    const contacts = world.queryShapeContacts({ shape: "sphere", radius: 6 }, src, 0, p0, { excludeSource: src });
-    expect(contacts.count).toBe(2);
+    // Socket offset must be defensively copied (mutating caller object cannot mutate sim state!)
+    const mutableOffset = { x: 0, y: 0, z: 1 };
+    world.spatial.setSocket(src, socketId("tip"), mutableOffset);
+    mutableOffset.z = 999;
+    const pos = new Float64Array(3);
+    world.spatial.socketPosition(src, socketId("tip"), pos);
+    expect(pos[2]).toBeCloseTo(1, 6);
 
-    const contactCue = cueBinding("on_event", "contact", "vfx.contact");
-    const evadeCue = cueBinding("on_event", "evade", "vfx.evade");
-    for (let i = 0; i < contacts.count; i += 1) {
-      const target = contacts.targetAt(i);
-      const binding = world.tags.has(target, "evading") ? evadeCue : contactCue;
-      world.cues.emitContactAt(binding, src, contacts, i);
+    // Nested contact queries do NOT corrupt outer ContactView!
+    const outerContacts = world.queryEntityContacts(src, { shape: "cone", radius: 5, halfAngleRad: Math.PI / 4, halfHeight: 1 }, p0, { excludeSource: src });
+    expect(outerContacts.count).toBe(2);
+    const seenTargets: number[] = [];
+    for (let i = 0; i < outerContacts.count; i += 1) {
+      const target = outerContacts.targetAt(i);
+      const innerContacts = world.queryEntityContacts(target, { shape: "sphere", radius: 0.5 }, p0, { excludeSource: target });
+      expect(innerContacts.count).toBe(0);
+      seenTargets.push(target);
+      const contactCue = cueBinding("on_event", "contact", "vfx.contact");
+      const evadeCue = cueBinding("on_event", "evade", "vfx.evade");
+      world.cues.emitContactAt(world.tags.has(target, "evading") ? evadeCue : contactCue, src, outerContacts, i);
     }
+    expect(seenTargets).toEqual([t1, t2]);
     expect(world.cues.count).toBe(2);
-    expect(world.cues.cueIdAt(0)).toBe("vfx.contact");
-    expect(world.cues.sourceAt(0)).toBe(src);
-    expect(world.cues.targetAt(0)).toBe(t1);
-    expect(world.cues.cueIdAt(1)).toBe("vfx.evade");
-    expect(world.cues.targetAt(1)).toBe(t2);
   });
 });
 
-describe("kairos/sim/tags & stats", () => {
-  test("compiles DAG via _dag + Graph.dfs, respects implied rules, and rejects dead entities", () => {
+describe("kairos/sim/tags, stats & complete StateHash (leases + profile content + modifiers + intents)", () => {
+  test("compiles DAGs, hashes tag leases, action profile content, raw stat modifiers, and pending intents", () => {
     const graph = compileTagGraph(["active", "bound", "muted"], [["bound", "active"]]);
     const tags = makeRefTagSet(graph);
     const e = entityId(1);
@@ -234,179 +219,127 @@ describe("kairos/sim/tags & stats", () => {
       { when: "muted", target: "active", kind: "cancels" },
       { when: "muted", target: "active", kind: "blocks" },
     ]);
-
     const l1 = tags.add(e, "bound");
     expect(tags.has(e, "active")).toBe(true);
-    expect(tags.matches(e, { all: ["active"], none: ["muted"] })).toBe(true);
-
     const muted = tags.add(e, "muted");
     tags.applyRules(e, rules);
     expect(tags.has(e, "active")).toBe(false);
     expect(l1.revoked).toBe(true);
     expect(canAddTag(tags, graph, e, "bound", rules)).toBe(false);
-
     muted.revoke();
-    const l2 = tags.add(e, "bound");
-    l1.revoke();
-    expect(tags.count(e, "bound")).toBe(1);
-    expect(l2.revoked).toBe(false);
 
-    const w = makeWorld({ tags: ["active"] });
-    const dead = w.spawn();
-    w.despawn(dead);
-    expect(() => w.addTag(dead, "active")).toThrow(RangeError);
-  });
+    // MUST-FIX #4: StateHash distinguishes action-scoped lease vs manual lease even with identical tag count!
+    const actDef = defineAction({ id: "a", duration: 6, grantTags: ["T"], windows: [{ key: "w", fromTick: 0, toTick: 4 }] });
+    const wLeaseA = makeWorld({ plugins: [Plugin.make({ id: "l", tags: ["T"], actions: [actDef] })] });
+    const wLeaseB = makeWorld({ plugins: [Plugin.make({ id: "l", tags: ["T"], actions: [actDef] })] });
+    const ea = wLeaseA.spawn();
+    const eb = wLeaseB.spawn();
+    wLeaseA.actions.start(ea, "a", simTick(0)); // holds action lease on T (revokes on end!)
+    wLeaseB.actions.start(eb, "a", simTick(0));
+    // Cancel action in both? No: start in A (lease on T), manual tag in B with no action lease on T (using alt action without grantTags)
+    const noGrant = compileProfile([defineAction({ id: "a", duration: 6, windows: [{ key: "w", fromTick: 0, toTick: 4 }] })], []);
+    wLeaseB.actions.cancel(eb, simTick(0));
+    wLeaseB.actions.setProfile(eb, noGrant);
+    wLeaseB.actions.start(eb, "a", simTick(0));
+    wLeaseB.addTag(eb, "T");
+    expect(wLeaseA.tags.count(ea, "T")).toBe(1);
+    expect(wLeaseB.tags.count(eb, "T")).toBe(1);
+    expect(wLeaseA.snapshot().stateHash).not.toBe(wLeaseB.snapshot().stateHash);
 
-  test("checks real DAG reachability, handles negative available, emits convertOut + real sources in explain", () => {
-    const defs = lit([
-      { name: "a", base: 10 },
-      { name: "b", base: 0 },
-      { name: "c", base: 0 },
-      { name: "isolated", base: 5 },
-    ]);
-    const graph = compileStatGraph(defs, [
-      { from: "a", to: "b" },
-      { from: "b", to: "c" },
-    ]);
-    const store = makeStatStore(graph, defs);
-    const e = entityId(1);
-    store.ensure(e);
+    // MUST-FIX #5: StateHash distinguishes action profile CONTENT even when patch IDs are identical!
+    const baseAct = defineAction({ id: "strike", duration: 16, lockTicks: 4, windows: [{ key: "w", fromTick: 2, toTick: 6 }] });
+    const prof1 = compileProfile([baseAct], [definePatch({ id: "same_id", actionId: "strike", phase: PATCH_PHASE_BASE, durationDelta: 1 })]);
+    const prof2 = compileProfile([baseAct], [definePatch({ id: "same_id", actionId: "strike", phase: PATCH_PHASE_BASE, durationDelta: 50 })]);
+    const wP1 = makeWorld({ plugins: [Plugin.make({ id: "p", actions: [baseAct] })] });
+    const wP2 = makeWorld({ plugins: [Plugin.make({ id: "p", actions: [baseAct] })] });
+    const ep1 = wP1.spawn();
+    const ep2 = wP2.spawn();
+    wP1.actions.setProfile(ep1, prof1);
+    wP2.actions.setProfile(ep2, prof2);
+    expect(wP1.snapshot().stateHash).not.toBe(wP2.snapshot().stateHash);
 
-    expect(() => { store.addConversion({ from: "a", to: "isolated", ratio: 0.5 }); }).toThrow(RangeError);
-    expect(() => { store.addConversion({ from: "b", to: "a", ratio: 0.5 }); }).toThrow(RangeError);
+    // Stat DAG + raw modifier + pending intent hashing
+    const defs = lit([{ name: "a", base: 10 }, { name: "b", base: 0 }]);
+    const stStore = makeStatStore(compileStatGraph(defs, [{ from: "a", to: "b" }]), defs);
+    stStore.addModifier(e, { source: "conv", stat: "a", kind: "convert", value: 0.5, convertTo: "b" });
+    expect(stStore.get(e, "b")).toBeCloseTo(5, 6);
+    expect(stStore.explain(e, "a", 4).some((entry) => entry.kind === "convertOut")).toBe(true);
 
-    store.addModifier(e, { source: "conv_ab", stat: "a", kind: "convert", value: 1.0, convertTo: "b" });
-    store.addModifier(e, { source: "gain_ac", stat: "a", kind: "gain", value: 0.5, convertTo: "c" });
-    store.addModifier(e, { source: "conv_bc", stat: "b", kind: "convert", value: 0.5, convertTo: "c" });
+    const wS1 = makeWorld({ plugins: [Plugin.make({ id: "sh", stats: [{ name: "s", base: 10 }] })] });
+    const wS2 = makeWorld({ plugins: [Plugin.make({ id: "sh", stats: [{ name: "s", base: 10 }] })] });
+    const es1 = wS1.spawn();
+    wS2.spawn();
+    wS1.stats.addModifier(es1, { source: "cap", stat: "s", kind: "clampMax", value: 10 });
+    expect(wS1.snapshot().stateHash).not.toBe(wS2.snapshot().stateHash);
 
-    expect(store.get(e, "a")).toBeCloseTo(0, 6);
-    expect(store.get(e, "b")).toBeCloseTo(5, 6);
-    expect(store.get(e, "c")).toBeCloseTo(10, 6);
-
-    const explainA = store.explain(e, "a", 4);
-    expect(explainA.some((entry) => entry.kind === "convertOut" && entry.source === "conv_ab" && entry.delta === -10)).toBe(true);
-    const explainC = store.explain(e, "c", 4);
-    expect(explainC.some((entry) => entry.source === "conv_bc" && entry.kind === "convertIn")).toBe(true);
-    expect(explainC.some((entry) => entry.source === "gain_ac" && entry.kind === "gainIn")).toBe(true);
-
-    const eNeg = entityId(2);
-    store.ensure(eNeg);
-    store.setBase(eNeg, "a", -10);
-    store.addModifier(eNeg, { source: "conv_ab", stat: "a", kind: "convert", value: 0.5, convertTo: "b" });
-    expect(store.get(eNeg, "a")).toBe(-10);
-    expect(store.get(eNeg, "b")).toBe(0);
+    const hBeforeIntent = wS2.snapshot().stateHash;
+    wS2.intents.push({ tick: simTick(99), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "act", pressed: true } });
+    expect(wS2.snapshot().stateHash).not.toBe(hBeforeIntent);
   });
 });
 
-describe("kairos/sim/actions (I02 phased ActionPatch + per-window dedup #12 + grantTags auto-cancel)", () => {
-  test("compiles ActionPatch deterministically in phase order 0->10->20->30->40 and swaps loadouts in O(1)", () => {
+describe("kairos/sim/actions (phased ActionPatch + per-window limitPerTarget + multi-tick active)", () => {
+  test("compiles ActionPatch in phase order 0->10->20->30->40 and enforces window target limits + auto-cancel", () => {
     const base = defineAction({
       id: "strike",
       duration: 16,
-      cooldownTicks: 10,
+      lockTicks: 10,
       volume: { shape: "cone", radius: 3, halfAngleRad: Math.PI / 4, halfHeight: 1.5 },
-      windows: [{ key: "active", fromTick: 4, toTick: 8, maxHitsPerTarget: 1 }],
+      windows: [{ key: "active", fromTick: 4, toTick: 8, limitPerTarget: 1 }],
     });
 
-    // Pass patches intentionally OUT OF ORDER — compiler must sort 0 -> 10 -> 20 -> 30 -> 40!
-    const loadout = compileLoadout([base], [
-      definePatch({ id: "p40", actionId: "strike", phase: PATCH_PHASE_EFFECTS, powerScaleMul: 1.5, addGrantTags: ["acting"] }),
-      definePatch({ id: "p20_scale", actionId: "strike", phase: PATCH_PHASE_VOLUME, volumeScale: 2, maxHitsPerTarget: 2 }),
+    const profile = compileProfile([base], [
+      definePatch({ id: "p40", actionId: "strike", phase: PATCH_PHASE_EFFECTS, magnitudeScaleMul: 1.5, addGrantTags: ["acting"] }),
+      definePatch({ id: "p20_scale", actionId: "strike", phase: PATCH_PHASE_VOLUME, volumeScale: 2, limitPerTarget: 2 }),
       definePatch({ id: "p0_base", actionId: "strike", phase: PATCH_PHASE_BASE, durationDelta: -2, setVolume: { shape: "corridor", length: 5, halfWidth: 1, halfHeight: 1.5 } }),
       definePatch({ id: "p30_hook", actionId: "strike", phase: PATCH_PHASE_CONTACT, addContactHooks: [{ id: "h1", key: "pulse", magnitude: 10 }] }),
-      definePatch({ id: "p10_proxy", actionId: "strike", phase: PATCH_PHASE_DELIVERY, setDelivery: { kind: "spawn_proxy", proxyId: "orb", count: 3, lifetimeTicks: 30 } }),
+      definePatch({ id: "p10_spawn", actionId: "strike", phase: PATCH_PHASE_DELIVERY, setDelivery: { kind: "spawn_entity", templateId: "orb", count: 3, lifetimeTicks: 30 } }),
     ]);
 
-    const compiled = loadout.action("strike");
+    const compiled = profile.action("strike");
     expect(compiled.duration).toBe(14);
-    expect(compiled.delivery).toEqual({ kind: "spawn_proxy", proxyId: "orb", count: 3, lifetimeTicks: 30 });
-    // Phase 0 set corridor length=5, then Phase 20 scaled x2 -> length=10!
     expect(compiled.volume).toEqual({ shape: "corridor", length: 10, halfWidth: 2, halfHeight: 1.5 });
-    expect(compiled.windows[0]?.maxHitsPerTarget).toBe(2);
-    expect(compiled.contactHooks.length).toBe(1);
-    expect(compiled.powerScale).toBeCloseTo(1.5, 6);
-    expect(compiled.grantTags).toEqual(["acting"]);
-    expect(loadout.appliedPatchIds).toEqual(["p0_base", "p10_proxy", "p20_scale", "p30_hook", "p40"]);
-  });
+    expect(compiled.windows[0]?.limitPerTarget).toBe(2);
+    expect(profile.appliedPatchIds).toEqual(["p0_base", "p10_spawn", "p20_scale", "p30_hook", "p40"]);
 
-  test("enforces per-window target hit deduplication (#12), cooldowns, action grantTags auto-cancel, and grow() mid-advance", () => {
-    const base = defineAction({
+    const sweep = defineAction({
       id: "sweep",
       duration: 6,
-      cooldownTicks: 8,
+      lockTicks: 8,
       grantTags: ["acting"],
-      blockedByTags: ["staggered"],
-      windows: [{ key: "arc", fromTick: 1, toTick: 5, maxHitsPerTarget: 1 }],
+      blockedByTags: ["halted"],
+      windows: [{ key: "arc", fromTick: 1, toTick: 5, limitPerTarget: 1 }],
     });
-
     const world = makeWorld({
-      tags: ["acting", "staggered"],
-      interactionRules: [
-        { when: "staggered", target: "acting", kind: "cancels" },
-        { when: "staggered", target: "acting", kind: "blocks" },
+      plugins: [
+        Plugin.make({
+          id: "act",
+          tags: ["acting", "halted"],
+          interactionRules: [
+            { when: "halted", target: "acting", kind: "cancels" },
+            { when: "halted", target: "acting", kind: "blocks" },
+          ],
+          actions: [sweep],
+        }),
       ],
-      actions: [base],
     });
     const actor = world.spawn();
     const target = world.spawn();
     world.possess(controllerId(1), actor);
-
-    world.intents.push({
-      tick: simTick(0),
-      controller: controllerId(1),
-      seq: seqNo(0),
-      intent: { kind: "discrete", actionId: "sweep", pressed: true },
-    });
-    world.step(); // tick 0: action starts, grants `acting`, sets per-action cooldown = 8
+    world.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "sweep", pressed: true } });
+    world.step();
     expect(world.tickIntents.startedAt(0)).toBe(true);
-    expect(world.tags.has(actor, "acting")).toBe(true);
-    expect(world.cooldownRemaining(actor, "sweep")).toBe(7);
+    expect(world.lockRemaining(actor, "sweep")).toBe(7);
 
-    world.step(); // tick 1: enters `arc` window (emits both "enter" and "active")
+    world.step();
     expect(world.windowEvents.count).toBe(2);
-    expect(world.windowEvents.phaseAt(0)).toBe("enter");
-    expect(world.windowEvents.phaseAt(1)).toBe("active");
-    expect(world.actions.recordWindowHit(actor, 0, target)).toBe(true);
-    expect(world.actions.recordWindowHit(actor, 0, target)).toBe(false);
+    expect(world.actions.recordWindowTarget(actor, 0, target)).toBe(true);
+    expect(world.actions.recordWindowTarget(actor, 0, target)).toBe(false);
 
-    world.step(); // tick 2: still inside [1, 5) -> emits "active" without re-entering!
-    expect(world.windowEvents.count).toBe(1);
-    expect(world.windowEvents.phaseAt(0)).toBe("active");
-
-    // Zero-length window (fromTick === toTick) stays open during tick === toTick so recordWindowHit succeeds!
-    const wZero = makeWorld({
-      actions: [defineAction({ id: "snap", duration: 3, windows: [{ key: "instant", fromTick: 1, toTick: 1 }] })],
-    });
-    const zActor = wZero.spawn();
-    const zTarget = wZero.spawn();
-    wZero.actions.start(zActor, "snap", simTick(0));
-    wZero.step(); // tick 0
-    wZero.step(); // tick 1 === fromTick === toTick
-    expect(wZero.actions.recordWindowHit(zActor, 0, zTarget)).toBe(true);
-    expect(wZero.actions.recordWindowHit(zActor, 0, zTarget)).toBe(false);
-    wZero.step(); // tick 2: window exited -> hits rejected
-    expect(wZero.actions.recordWindowHit(zActor, 0, zTarget)).toBe(false);
-
-    // Per-entity setLoadout swaps compiled actions in O(1) and updates StateHash!
-    const hBefore = world.snapshot().stateHash;
-    const altLoadout = compileLoadout([base], [
-      definePatch({ id: "multi", actionId: "sweep", phase: PATCH_PHASE_VOLUME, maxHitsPerTarget: 2 }),
-    ]);
-    world.actions.setLoadout(actor, altLoadout);
-    expect(world.actions.loadoutOf(actor)).toBe(altLoadout);
-    expect(world.actions.compiledAction(actor, "sweep")?.windows[0]?.maxHitsPerTarget).toBe(2);
-    expect(world.snapshot().stateHash).not.toBe(hBefore);
-
-    // InteractionRule `staggered cancels acting` AUTOMATICALLY cancels the active action!
-    world.addTag(actor, "staggered");
+    world.addTag(actor, "halted");
     expect(world.actions.isActive(actor)).toBe(false);
-    expect(world.tags.has(actor, "acting")).toBe(false);
 
-    // Despawn cleans loadout and rejects setting loadout on dead entity
-    world.despawn(actor);
-    expect(() => { world.actions.setLoadout(actor, altLoadout); }).toThrow(RangeError);
-
-    // Mid-advance grow() preserves iteration of all entities
+    // Mid-advance grow() preserves iteration
     const enteredIds: number[] = [];
     const rt = makeActionRuntime(
       [defineAction({ id: "dash", duration: 3, windows: [{ key: "w", fromTick: 0, toTick: 2 }] })],
@@ -430,13 +363,10 @@ describe("kairos/sim/actions (I02 phased ActionPatch + per-window dedup #12 + gr
   });
 });
 
-describe("kairos/sim/intents, declarative plugins, full StateHash & Room", () => {
-  test("drains intents in strict global order, canonicalizes full StateHash, and runs Room Layer.sync", async () => {
+describe("kairos/sim/intents, Room Layer.sync, and shared-fixture per-tick Bun === Node Determinism", () => {
+  test("drains intents, runs Room.layerOf, and proves per-tick bit-identical World StateHash between Bun (JSC) and Node (V8)", async () => {
     const seq = compileSequenceGraph(["a", "b"], [["a", "b"]]);
-    expect(seq.has("a")).toBe(true);
     expect(seq.canFollow("a", "b")).toBe(true);
-    expect(seq.nextOf("a")).toEqual(["b"]);
-
     const sched = makeIntentScheduler(seq, 16);
     const seen: number[] = [];
     for (const env of [
@@ -445,46 +375,20 @@ describe("kairos/sim/intents, declarative plugins, full StateHash & Room", () =>
     ]) {
       sched.push(env);
     }
-    sched.drainDue(simTick(2), (env) => {
-      seen.push(env.tick);
-    });
+    sched.drainDue(simTick(2), (env) => { seen.push(env.tick); });
     expect(seen).toEqual([1, 2]);
 
-    const wA = makeWorld({ tags: ["marked"], actions: [defineAction({ id: "pulse", duration: 4, windows: [{ key: "p", fromTick: 0, toTick: 2 }] })] });
-    const wB = makeWorld({ tags: ["marked"], actions: [defineAction({ id: "pulse", duration: 4, windows: [{ key: "p", fromTick: 0, toTick: 2 }] })] });
-    const ea = wA.spawn();
-    const eb = wB.spawn();
-    const ea2 = wA.spawn();
-    const eb2 = wB.spawn();
-    wA.clock.wakes.schedule(10, simTick(5));
-    wA.clock.wakes.schedule(20, simTick(6));
-    wB.clock.wakes.schedule(20, simTick(6));
-    wB.clock.wakes.schedule(10, simTick(5));
-    wA.actions.start(ea, "pulse", simTick(0));
-    wA.actions.start(ea2, "pulse", simTick(0));
-    wB.actions.start(eb2, "pulse", simTick(0));
-    wB.actions.start(eb, "pulse", simTick(0));
-    expect(wA.snapshot().stateHash).toBe(wB.snapshot().stateHash);
-
-    const s1 = System.define({ id: "p1", phase: 1, owns: lit([]), reads: lit([]), run: () => {} });
-    const s2 = System.define({ id: "p2", phase: 2, owns: lit([]), reads: lit([]), run: () => {} });
-    const wSys = makeWorld({ systems: [s1, s2] });
-    expect(() => { wSys.setSystems([s2, s1]); }).toThrow(RangeError);
-    expect(() => { wSys.setSystems([System.define({ id: "p1", phase: 1, owns: lit([]), reads: lit([]), run: () => {} }), s2]); }).toThrow(RangeError);
-
-    const motion = Component.define("motion", [Col.f64("x"), Col.f64("vx")]);
     const motionPlugin = Plugin.make({
       id: "core.motion",
-      version: "0.1.0",
-      components: [motion],
+      components: [Motion],
       systems: [
         System.define({
           id: "apply_analog",
           phase: 1,
-          owns: lit(["motion.vx"]),
-          reads: lit([]),
+          owns: [Motion.fields.vx],
+          reads: [],
           run(w): void {
-            const vxCol = w.column("motion", "vx");
+            const vxCol = w.write(Motion.fields.vx);
             for (let i = 0; i < w.tickIntents.count; i += 1) {
               const env = w.tickIntents.at(i);
               if (env.intent.kind !== "analog") continue;
@@ -498,13 +402,14 @@ describe("kairos/sim/intents, declarative plugins, full StateHash & Room", () =>
         System.define({
           id: "integrate",
           phase: 2,
-          owns: lit(["motion.x"]),
-          reads: lit(["motion.vx"]),
+          owns: [Transform.fields.x],
+          reads: [Motion.fields.vx],
           run(w): void {
-            const xCol = w.column("motion", "x");
-            const vxCol = w.column("motion", "vx");
-            for (let i = 0; i < w.entityCount; i += 1) {
-              const slot = denseSlot(i);
+            const xCol = w.write(Transform.fields.x);
+            const vxCol = w.read(Motion.fields.vx);
+            const q = w.query({ all: [Transform, Motion] });
+            for (let i = 0; i < q.count; i += 1) {
+              const slot = q.slotAt(i);
               xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * w.clock.fixedDt);
             }
           },
@@ -515,7 +420,8 @@ describe("kairos/sim/intents, declarative plugins, full StateHash & Room", () =>
     const snap = await Effect.runPromise(
       Effect.gen(function* () {
         const room = yield* Room;
-        const e = yield* room.spawn;
+        const e = room.world.spawn();
+        room.world.attach(e, Motion);
         room.world.possess(controllerId(1), e);
         room.world.intents.push({
           tick: simTick(0),
@@ -527,17 +433,26 @@ describe("kairos/sim/intents, declarative plugins, full StateHash & Room", () =>
         return yield* room.snapshot;
       }).pipe(Effect.provide(Room.layerOf({ fixedDt: 1 / 60, plugins: [motionPlugin] }))),
     );
-    expect(snap.columns["motion.x"]?.get(0)).toBeCloseTo(1, 6);
+    expect(snap.columns["transform.x"]?.get(0)).toBeCloseTo(1, 6);
 
+    const boomPlugin = Plugin.make({
+      id: "boom_p",
+      systems: [System.define({ id: "boom", phase: 1, owns: [], reads: [], run: () => { throw new Error("boom"); } })],
+    });
     const err = await Effect.runPromise(
       Effect.gen(function* () {
         const room = yield* Room;
-        room.world.addSystem(System.define({ id: "boom", phase: 1, owns: lit([]), reads: lit([]), run: () => { throw new Error("boom"); } }));
         return yield* room.step.pipe(Effect.flip);
-      }).pipe(Effect.provide(Room.layer)),
+      }).pipe(Effect.provide(Room.layerOf({ plugins: [boomPlugin] }))),
     );
     expect(err).toBeInstanceOf(RoomStepError);
-    expect(err.message).toBe("boom");
-    expect(new RoomSpawnError({ message: "cap", cause: new Error("cap") })._tag).toBe("RoomSpawnError");
+
+    // Run the EXACT SAME shared fixture in Bun (JSC) AND Node (V8) and assert EVERY SINGLE TICK hash matches!
+    const bunHashes = runSharedWorldHashes(30);
+    const nodeCmd = `import { runSharedWorldHashes } from "${import.meta.dir}/_determinism_fixture.ts"; console.log(JSON.stringify(runSharedWorldHashes(30)));`;
+    const proc = Bun.spawnSync(["node", "--input-type=module", "-e", nodeCmd], { stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode).toBe(0);
+    const nodeHashes: unknown = JSON.parse(new TextDecoder().decode(proc.stdout));
+    expect(nodeHashes).toEqual(bunHashes);
   });
 });

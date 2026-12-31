@@ -1,25 +1,32 @@
-// Internal SoA ActionRuntime active pool & per-window target hit deduplication.
+// Internal SoA ActionRuntime active pool & per-window target emission limiter (strictly <= 5 params, zero cycle!).
 
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
-import type { CompiledAction, CompiledLoadout } from "./_action_patch.ts";
+import type { ActiveWindow, CompiledAction, CompiledProfile } from "./_action_patch.ts";
 import { growF64, growU32 } from "./_storage.ts";
-import type { WindowHooks } from "./actions.ts";
 
-export interface HitDedupPool {
-  record(entity: EntityId, winIdx: number, target: EntityId, maxHits: number): boolean;
+export interface WindowHooks {
+  onActionStart(entity: EntityId, action: CompiledAction, tick: SimTick): void;
+  onActionEnd(entity: EntityId, action: CompiledAction, tick: SimTick): void;
+  onEnter(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
+  onActive(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
+  onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
+}
+
+export interface TargetLimitPool {
+  record(entity: EntityId, winIdx: number, target: EntityId, maxCount: number): boolean;
   clearWindow(entity: EntityId, winIdx: number): void;
   clearEntity(entity: EntityId): void;
   hashState(h: number): number;
 }
 
-export function makeHitDedupPool(initialCap = 64): HitDedupPool {
+export function makeTargetLimitPool(initialCap = 64): TargetLimitPool {
   let cap = Math.max(16, initialCap);
   let count = 0;
   let entities: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
   let winIdxArr: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
   let targets: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
-  let hits: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+  let counts: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
 
   function swapRemove(i: number): void {
     const last = count - 1;
@@ -27,19 +34,19 @@ export function makeHitDedupPool(initialCap = 64): HitDedupPool {
       entities[i] = entities[last] ?? 0;
       winIdxArr[i] = winIdxArr[last] ?? 0;
       targets[i] = targets[last] ?? 0;
-      hits[i] = hits[last] ?? 0;
+      counts[i] = counts[last] ?? 0;
     }
     count -= 1;
   }
 
   return {
-    record(entity, winIdx, target, maxHits): boolean {
-      if (!Number.isInteger(maxHits) || maxHits <= 0) return false;
+    record(entity, winIdx, target, maxCount): boolean {
+      if (!Number.isInteger(maxCount) || maxCount <= 0) return false;
       for (let i = 0; i < count; i += 1) {
         if (entities[i] === entity && winIdxArr[i] === winIdx && targets[i] === target) {
-          const cur = hits[i] ?? 0;
-          if (cur >= maxHits) return false;
-          hits[i] = cur + 1;
+          const cur = counts[i] ?? 0;
+          if (cur >= maxCount) return false;
+          counts[i] = cur + 1;
           return true;
         }
       }
@@ -48,12 +55,12 @@ export function makeHitDedupPool(initialCap = 64): HitDedupPool {
         entities = growU32(entities, cap);
         winIdxArr = growU32(winIdxArr, cap);
         targets = growU32(targets, cap);
-        hits = growU32(hits, cap);
+        counts = growU32(counts, cap);
       }
       entities[count] = entity;
       winIdxArr[count] = winIdx;
       targets[count] = target;
-      hits[count] = 1;
+      counts[count] = 1;
       count += 1;
       return true;
     },
@@ -82,7 +89,7 @@ export function makeHitDedupPool(initialCap = 64): HitDedupPool {
         acc = fnvMixU32(acc, entities[i] ?? 0);
         acc = fnvMixU32(acc, winIdxArr[i] ?? 0);
         acc = fnvMixU32(acc, targets[i] ?? 0);
-        acc = fnvMixU32(acc, hits[i] ?? 0);
+        acc = fnvMixU32(acc, counts[i] ?? 0);
       }
       return acc;
     },
@@ -103,9 +110,11 @@ export interface ActivePool {
   iterEntities: Uint32Array<ArrayBuffer>;
   iterGens: Uint32Array<ArrayBuffer>;
   readonly slotByEntity: Map<number, number>;
+  readonly dedup: TargetLimitPool;
+  readonly hooks: WindowHooks;
 }
 
-export function makeActivePool(cap: number): ActivePool {
+export function makeActivePool(cap: number, hooks: WindowHooks): ActivePool {
   return {
     capacity: cap,
     count: 0,
@@ -120,6 +129,8 @@ export function makeActivePool(cap: number): ActivePool {
     iterEntities: new Uint32Array(cap),
     iterGens: new Uint32Array(cap),
     slotByEntity: new Map<number, number>(),
+    dedup: makeTargetLimitPool(cap),
+    hooks,
   };
 }
 
@@ -138,7 +149,7 @@ export function growActivePool(p: ActivePool): void {
   p.capacity = next;
 }
 
-function swapRemovePoolSlot(p: ActivePool, entity: EntityId, slot: number): void {
+function swapRemoveSlot(p: ActivePool, entity: EntityId, slot: number): void {
   const last = p.count - 1;
   if (slot !== last) {
     const moved = p.entityArr[last] ?? 0;
@@ -158,14 +169,14 @@ function swapRemovePoolSlot(p: ActivePool, entity: EntityId, slot: number): void
   p.count -= 1;
 }
 
-export function detachPoolAction(p: ActivePool, dedup: HitDedupPool, hooks: WindowHooks, entity: EntityId, tick: SimTick): void {
+export function detachPoolAction(p: ActivePool, entity: EntityId, tick: SimTick): void {
   const slot = p.slotByEntity.get(entity);
   if (slot === undefined) return;
   const action = p.actionRefs[slot];
   const entered = p.enteredMaskArr[slot] ?? 0;
   const exited = p.exitedMaskArr[slot] ?? 0;
-  swapRemovePoolSlot(p, entity, slot);
-  dedup.clearEntity(entity);
+  swapRemoveSlot(p, entity, slot);
+  p.dedup.clearEntity(entity);
 
   if (action === undefined) return;
   let pending = (entered & ~exited) >>> 0;
@@ -174,96 +185,73 @@ export function detachPoolAction(p: ActivePool, dedup: HitDedupPool, hooks: Wind
     if ((pending & bit) === 0) continue;
     pending = (pending & ~bit) >>> 0;
     const w = action.windows[i];
-    if (w !== undefined) hooks.onExit(entity, action.id, w, i, tick);
+    if (w !== undefined) p.hooks.onExit(entity, action.id, w, i, tick);
   }
-  // Only revoke action-level leases if onExit did NOT re-entrantly start a replacement action!
-  if (!p.slotByEntity.has(entity)) {
-    hooks.onActionEnd(entity, action, tick);
-  }
+  if (!p.slotByEntity.has(entity)) p.hooks.onActionEnd(entity, action, tick);
 }
 
-function isSameGen(p: ActivePool, entity: EntityId, expectedGen: number): number | undefined {
+function sameGenSlot(p: ActivePool, entity: EntityId, expectedGen: number): number | undefined {
   const slot = p.slotByEntity.get(entity);
   return slot !== undefined && p.genArr[slot] === expectedGen ? slot : undefined;
 }
 
-function maybeEnterWindow(
-  p: ActivePool,
-  dedup: HitDedupPool,
-  hooks: WindowHooks,
-  entity: EntityId,
-  expectedGen: number,
-  action: CompiledAction,
-  w: NonNullable<CompiledAction["windows"][number]>,
-  bit: number,
-  i: number,
-  local: number,
-  tick: SimTick,
-  slot: number,
-): number | undefined {
-  if (local < w.fromTick || ((p.enteredMaskArr[slot] ?? 0) & bit) !== 0) return slot;
-  p.enteredMaskArr[slot] = ((p.enteredMaskArr[slot] ?? 0) | bit) >>> 0;
-  dedup.clearWindow(entity, i);
-  hooks.onEnter(entity, action.id, w, i, tick);
-  return isSameGen(p, entity, expectedGen);
+interface StepTarget {
+  readonly entity: EntityId;
+  readonly expectedGen: number;
+  readonly action: CompiledAction;
+  readonly local: number;
+  readonly tick: SimTick;
 }
 
-function stepSingleWindow(
-  p: ActivePool,
-  dedup: HitDedupPool,
-  hooks: WindowHooks,
-  entity: EntityId,
-  expectedGen: number,
-  action: CompiledAction,
-  local: number,
-  tick: SimTick,
-  i: number,
-): boolean {
-  const w = action.windows[i];
+function hasBit(arr: Uint32Array, slot: number, bit: number): boolean {
+  return ((arr[slot] ?? 0) & bit) !== 0;
+}
+
+function setBit(arr: Uint32Array, slot: number, bit: number): void {
+  arr[slot] = ((arr[slot] ?? 0) | bit) >>> 0;
+}
+
+function stepWindow(p: ActivePool, t: StepTarget, i: number): boolean {
+  const w = t.action.windows[i];
   if (w === undefined) return true;
   const bit = (1 << i) >>> 0;
-  let slot = isSameGen(p, entity, expectedGen);
+  let slot = sameGenSlot(p, t.entity, t.expectedGen);
   if (slot === undefined) return false;
 
-  slot = maybeEnterWindow(p, dedup, hooks, entity, expectedGen, action, w, bit, i, local, tick, slot);
-  if (slot === undefined) return false;
-
-  const isOpen = ((p.enteredMaskArr[slot] ?? 0) & bit) !== 0 && ((p.exitedMaskArr[slot] ?? 0) & bit) === 0;
-  if (!isOpen) return true;
-
-  // For zero-length windows (fromTick === toTick), stay open during tick === toTick so systems can record hits & see grantTags, exiting at local > toTick!
-  const exitThreshold = w.fromTick === w.toTick ? w.toTick + 1 : w.toTick;
-  if (local < exitThreshold) {
-    hooks.onActive(entity, action.id, w, i, tick);
-    slot = isSameGen(p, entity, expectedGen);
+  if (t.local >= w.fromTick && !hasBit(p.enteredMaskArr, slot, bit)) {
+    setBit(p.enteredMaskArr, slot, bit);
+    p.dedup.clearWindow(t.entity, i);
+    p.hooks.onEnter(t.entity, t.action.id, w, i, t.tick);
+    slot = sameGenSlot(p, t.entity, t.expectedGen);
     if (slot === undefined) return false;
   }
-  if (local >= exitThreshold) {
-    p.exitedMaskArr[slot] = ((p.exitedMaskArr[slot] ?? 0) | bit) >>> 0;
-    dedup.clearWindow(entity, i);
-    hooks.onExit(entity, action.id, w, i, tick);
-    return isSameGen(p, entity, expectedGen) !== undefined;
+  if (!hasBit(p.enteredMaskArr, slot, bit) || hasBit(p.exitedMaskArr, slot, bit)) return true;
+
+  const exitAt = w.fromTick === w.toTick ? w.toTick + 1 : w.toTick;
+  if (t.local < exitAt) {
+    p.hooks.onActive(t.entity, t.action.id, w, i, t.tick);
+    return sameGenSlot(p, t.entity, t.expectedGen) !== undefined;
   }
-  return true;
+  setBit(p.exitedMaskArr, slot, bit);
+  p.dedup.clearWindow(t.entity, i);
+  p.hooks.onExit(t.entity, t.action.id, w, i, t.tick);
+  return sameGenSlot(p, t.entity, t.expectedGen) !== undefined;
 }
 
-function advanceEntityWindows(
-  p: ActivePool,
-  dedup: HitDedupPool,
-  hooks: WindowHooks,
-  entity: EntityId,
-  expectedGen: number,
-  action: CompiledAction,
-  local: number,
-  tick: SimTick,
-): boolean {
-  for (let i = 0; i < action.windows.length; i += 1) {
-    if (!stepSingleWindow(p, dedup, hooks, entity, expectedGen, action, local, tick, i)) return false;
-  }
-  return true;
+function advanceOneEntity(p: ActivePool, entity: EntityId, expectedGen: number, tick: SimTick): void {
+  const slot = sameGenSlot(p, entity, expectedGen);
+  if (slot === undefined) return;
+  const action = p.actionRefs[slot];
+  if (action === undefined) return;
+  const local = tick - (p.startTickArr[slot] ?? 0);
+  const duration = p.durationArr[slot] ?? 0;
+  const target: StepTarget = { entity, expectedGen, action, local, tick };
+  let alive = true;
+  for (let i = 0; i < action.windows.length && alive; i += 1) alive = stepWindow(p, target, i);
+  if (alive && local >= duration) detachPoolAction(p, entity, tick);
 }
 
-export function advanceActivePool(p: ActivePool, dedup: HitDedupPool, hooks: WindowHooks, tick: SimTick): void {
+export function advanceActivePool(p: ActivePool, tick: SimTick): void {
   const iterCount = p.count;
   if (iterCount === 0) return;
   for (let i = 0; i < iterCount; i += 1) {
@@ -271,47 +259,35 @@ export function advanceActivePool(p: ActivePool, dedup: HitDedupPool, hooks: Win
     p.iterGens[i] = p.genArr[i] ?? 0;
   }
   for (let idx = 0; idx < iterCount; idx += 1) {
-    const raw = p.iterEntities[idx] ?? 0;
-    const expectedGen = p.iterGens[idx] ?? 0;
-    const slot = isSameGen(p, entityId(raw), expectedGen);
-    if (slot === undefined) continue;
-    const action = p.actionRefs[slot];
-    if (action === undefined) continue;
-    const entity = entityId(raw);
-    const local = tick - (p.startTickArr[slot] ?? 0);
-    const duration = p.durationArr[slot] ?? 0;
-    if (advanceEntityWindows(p, dedup, hooks, entity, expectedGen, action, local, tick) && local >= duration) {
-      detachPoolAction(p, dedup, hooks, entity, tick);
-    }
+    advanceOneEntity(p, entityId(p.iterEntities[idx] ?? 0), p.iterGens[idx] ?? 0, tick);
   }
+}
+
+function hashEntitySlot(p: ActivePool, id: number, h: number, scratch: DataView): number {
+  const slot = p.slotByEntity.get(id);
+  if (slot === undefined) return fnvMixU32(h, 0);
+  let acc = fnvMixU32(h, id);
+  acc = fnvMixString(acc, p.actionRefs[slot]?.id ?? "");
+  acc = fnvMixF64(acc, p.startTickArr[slot] ?? 0, scratch);
+  acc = fnvMixU32(acc, p.durationArr[slot] ?? 0);
+  acc = fnvMixU32(acc, p.enteredMaskArr[slot] ?? 0);
+  return fnvMixU32(acc, p.exitedMaskArr[slot] ?? 0);
 }
 
 export function hashActivePool(
   p: ActivePool,
-  dedup: HitDedupPool,
-  entityLoadouts: ReadonlyMap<number, CompiledLoadout>,
-  h: number,
+  profiles: ReadonlyMap<number, CompiledProfile>,
   worldEntities: Uint32Array,
-  worldEntityCount: number,
+  h: number,
   scratch: DataView,
 ): number {
   let acc = fnvMixU32(h, p.count);
-  for (let i = 0; i < worldEntityCount; i += 1) {
+  for (let i = 0; i < worldEntities.length; i += 1) {
     const id = worldEntities[i] ?? 0;
-    const slot = p.slotByEntity.get(id);
-    if (slot === undefined) {
-      acc = fnvMixU32(acc, 0);
-    } else {
-      acc = fnvMixU32(acc, id);
-      acc = fnvMixString(acc, p.actionRefs[slot]?.id ?? "");
-      acc = fnvMixF64(acc, p.startTickArr[slot] ?? 0, scratch);
-      acc = fnvMixU32(acc, p.durationArr[slot] ?? 0);
-      acc = fnvMixU32(acc, p.enteredMaskArr[slot] ?? 0);
-      acc = fnvMixU32(acc, p.exitedMaskArr[slot] ?? 0);
-    }
-    const loadout = entityLoadouts.get(id);
-    acc = fnvMixU32(acc, loadout?.appliedPatchIds.length ?? 0);
-    for (const pid of loadout?.appliedPatchIds ?? []) acc = fnvMixString(acc, pid);
+    if (id === 0) break;
+    acc = hashEntitySlot(p, id, acc, scratch);
+    const profile = profiles.get(id);
+    acc = fnvMixU32(acc, profile === undefined ? 0 : profile.contentHash);
   }
-  return dedup.hashState(acc);
+  return p.dedup.hashState(acc);
 }

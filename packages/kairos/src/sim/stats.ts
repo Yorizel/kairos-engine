@@ -1,13 +1,21 @@
-// kairos/sim/stats — StatGraph DAG (_dag + reachability), discriminated StatModifier, O(V+E+|mods|) store + explain.
+// kairos/sim/stats — StatGraph DAG (_dag + reachability), discriminated StatModifier, O(V+E+|mods|) store + explain + full hashState.
 
 import type { EntityId } from "../protocol/ids.ts";
+import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import { compileDag } from "./_dag.ts";
 import {
   runStatPipeline,
   type CompiledConversion,
+  type CompiledModifier,
   type EntityStats,
+  type StatExplainEntry,
+  type StatExplainKind,
+  type StatGraph,
+  type StatModifier,
   type StatScratch,
 } from "./_stats_eval.ts";
+
+export type { StatExplainEntry, StatExplainKind, StatGraph, StatModifier };
 
 export interface StatDef {
   readonly name: string;
@@ -26,43 +34,6 @@ export interface Conversion {
   readonly ratio: number;
 }
 
-export type StatModifier =
-  | {
-      readonly source: string;
-      readonly stat: string;
-      readonly kind: "flat" | "inc" | "more" | "override" | "clampMin" | "clampMax";
-      readonly value: number;
-    }
-  | {
-      readonly source: string;
-      readonly stat: string;
-      readonly kind: "convert" | "gain";
-      readonly value: number;
-      readonly convertTo: string;
-    };
-
-export type StatExplainKind =
-  | StatModifier["kind"]
-  | "base"
-  | "local"
-  | "convertIn"
-  | "convertOut"
-  | "gainIn";
-
-export interface StatExplainEntry {
-  readonly source: string;
-  readonly kind: StatExplainKind;
-  readonly delta: number;
-}
-
-export interface StatGraph {
-  readonly names: ReadonlyArray<string>;
-  readonly order: ReadonlyArray<string>;
-  readonly orderIndices: Uint32Array<ArrayBuffer>;
-  indexOf(name: string): number;
-  isReachable(fromIdx: number, toIdx: number): boolean;
-}
-
 export interface StatStore {
   readonly graph: StatGraph;
   ensure(entity: EntityId): void;
@@ -77,6 +48,7 @@ export interface StatStore {
   get(entity: EntityId, stat: string): number;
   getByIndex(entity: EntityId, statIndex: number): number;
   explain(entity: EntityId, stat: string, topN: number): ReadonlyArray<StatExplainEntry>;
+  hashState(h: number, entities: Uint32Array, count: number, scratch: DataView): number;
 }
 
 export function compileStatGraph(stats: ReadonlyArray<StatDef>, edges: ReadonlyArray<StatEdge>): StatGraph {
@@ -133,11 +105,7 @@ function removeSourceMods(state: EntityStats, statCount: number, source: string)
   return removed;
 }
 
-function addValidatedModifier(
-  graph: StatGraph,
-  state: EntityStats,
-  modifier: StatModifier,
-): void {
+function addValidatedModifier(graph: StatGraph, state: EntityStats, modifier: StatModifier): void {
   if (modifier.source.trim().length === 0 || !Number.isFinite(modifier.value)) throw new RangeError("Invalid StatModifier");
   const statIdx = graph.indexOf(modifier.stat);
   let toIdx = statIdx;
@@ -173,6 +141,50 @@ function addValidatedConversion(
   for (const state of entities.values()) state.dirty = true;
 }
 
+function hashModList(h: number, mods: ReadonlyArray<CompiledModifier> | undefined, scratch: DataView): number {
+  let acc = fnvMixU32(h, mods?.length ?? 0);
+  if (mods === undefined) return acc;
+  for (const m of mods) {
+    acc = fnvMixString(acc, m.source);
+    acc = fnvMixString(acc, m.kind);
+    acc = fnvMixU32(acc, m.toIdx);
+    acc = fnvMixF64(acc, m.value, scratch);
+  }
+  return acc;
+}
+
+function hashEntityStats(h: number, state: EntityStats | undefined, scratch: DataView): number {
+  if (state === undefined) return fnvMixU32(h, 0);
+  let acc = fnvMixU32(h, 1);
+  for (let s = 0; s < state.base.length; s += 1) {
+    acc = fnvMixF64(acc, state.base[s] ?? 0, scratch);
+    acc = fnvMixF64(acc, state.local[s] ?? 0, scratch);
+    acc = hashModList(acc, state.modsByStat[s], scratch);
+  }
+  return acc;
+}
+
+function hashStatState(
+  convsByStat: ReadonlyArray<ReadonlyArray<CompiledConversion>>,
+  entities: ReadonlyMap<number, EntityStats>,
+  entityIds: Uint32Array,
+  count: number,
+  scratch: DataView,
+): number {
+  let acc = fnvMixU32(0x811c9dc5, convsByStat.length);
+  for (const convList of convsByStat) {
+    acc = fnvMixU32(acc, convList.length);
+    for (const c of convList) {
+      acc = fnvMixString(acc, c.source);
+      acc = fnvMixU32(acc, c.fromIdx);
+      acc = fnvMixU32(acc, c.toIdx);
+      acc = fnvMixF64(acc, c.ratio, scratch);
+    }
+  }
+  for (let i = 0; i < count; i += 1) acc = hashEntityStats(acc, entities.get(entityIds[i] ?? 0), scratch);
+  return acc;
+}
+
 export function makeStatStore(
   graph: StatGraph,
   defaults: ReadonlyArray<StatDef>,
@@ -196,6 +208,10 @@ export function makeStatStore(
       entities.set(entity, existing);
     }
     return existing;
+  }
+
+  function evalState(state: EntityStats, traceTarget = -1, traceOut?: StatExplainEntry[]): void {
+    runStatPipeline({ graph, state, convsByStat, sc, traceTarget, traceOut });
   }
 
   return {
@@ -233,32 +249,32 @@ export function makeStatStore(
     },
     evaluate(entity): void {
       const state = stateOf(entity);
-      if (state.dirty) runStatPipeline(graph, state, convsByStat, sc, -1, undefined);
+      if (state.dirty) evalState(state);
     },
     evaluateAll(entityIds, count): void {
       if (statCount === 0) return;
       for (let i = 0; i < count; i += 1) {
         const state = entities.get(entityIds[i] ?? 0);
-        if (state !== undefined && state.dirty) runStatPipeline(graph, state, convsByStat, sc, -1, undefined);
+        if (state !== undefined && state.dirty) evalState(state);
       }
     },
     get(entity, stat): number {
       const state = stateOf(entity);
-      if (state.dirty) runStatPipeline(graph, state, convsByStat, sc, -1, undefined);
+      if (state.dirty) evalState(state);
       return state.values[graph.indexOf(stat)] ?? 0;
     },
     getByIndex(entity, statIndex): number {
       const state = entities.get(entity);
       if (state === undefined) return 0;
-      if (state.dirty) runStatPipeline(graph, state, convsByStat, sc, -1, undefined);
+      if (state.dirty) evalState(state);
       return state.values[statIndex] ?? 0;
     },
     explain(entity, stat, topN): ReadonlyArray<StatExplainEntry> {
       if (!Number.isInteger(topN) || topN < 0) throw new RangeError(`Invalid explain topN: ${String(topN)}`);
-      const idx = graph.indexOf(stat);
       const entries: StatExplainEntry[] = [];
-      runStatPipeline(graph, stateOf(entity), convsByStat, sc, idx, entries);
+      evalState(stateOf(entity), graph.indexOf(stat), entries);
       return entries.toSorted(compareExplain).slice(0, topN);
     },
+    hashState: (h, entityIds, count, scratch) => fnvMixU32(h, hashStatState(convsByStat, entities, entityIds, count, scratch)),
   };
 }

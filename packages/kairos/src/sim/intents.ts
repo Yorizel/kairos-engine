@@ -1,4 +1,4 @@
-// kairos/sim/intents — Single globally-ordered IntentQueue (tick, controller, seq), SequenceGraph (_dag), O(1) Possession.
+// kairos/sim/intents — Single globally-ordered IntentQueue (tick, controller, seq), SequenceGraph (_dag), O(1) Possession, full StateHash.
 
 import { Graph } from "effect";
 import {
@@ -9,7 +9,7 @@ import {
   type SimTick,
 } from "../protocol/ids.ts";
 import { compareIntentEnvelope, type IntentEnvelope } from "../protocol/intent.ts";
-import { fnvMixU32 } from "../protocol/snapshot.ts";
+import { fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53 } from "../protocol/snapshot.ts";
 import { compileDag } from "./_dag.ts";
 
 export interface SequenceGraph {
@@ -35,6 +35,7 @@ export interface IntentScheduler {
   push(envelope: IntentEnvelope): void;
   drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): number;
   clear(): void;
+  hashState(h: number, scratch: DataView): number;
 }
 
 function sortEnvelopesInPlace(items: IntentEnvelope[]): void {
@@ -121,6 +122,27 @@ export function makePossession(): Possession {
   };
 }
 
+function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number {
+  let acc = fnvMixU53(h, env.tick);
+  acc = fnvMixU32(acc, env.controller);
+  acc = fnvMixU32(acc, env.seq);
+  const intent = env.intent;
+  switch (intent.kind) {
+    case "discrete":
+      acc = fnvMixString(fnvMixU32(acc, 1), intent.actionId);
+      return fnvMixU32(acc, intent.pressed ? 1 : 0);
+    case "analog":
+      acc = fnvMixString(fnvMixU32(acc, 2), intent.axisId);
+      acc = fnvMixF64(acc, intent.x, scratch);
+      acc = fnvMixF64(acc, intent.y, scratch);
+      return fnvMixF64(acc, intent.magnitude, scratch);
+    case "lineDrag":
+      acc = fnvMixString(fnvMixString(fnvMixU32(acc, 3), intent.dragId), intent.phase);
+      acc = fnvMixF64(fnvMixF64(fnvMixF64(acc, intent.start.x, scratch), intent.start.y, scratch), intent.start.z, scratch);
+      return fnvMixF64(fnvMixF64(fnvMixF64(acc, intent.end.x, scratch), intent.end.y, scratch), intent.end.z, scratch);
+  }
+}
+
 function compactHead(items: IntentEnvelope[], count: number): void {
   const remaining = items.length - count;
   for (let i = 0; i < remaining; i += 1) {
@@ -165,6 +187,13 @@ export function makeIntentScheduler(sequences: SequenceGraph, capacity = 512): I
     },
     clear(): void {
       items.length = 0;
+    },
+    hashState(h: number, scratch: DataView): number {
+      let acc = possession.hashState(h);
+      const sorted = items.toSorted(compareIntentEnvelope);
+      acc = fnvMixU32(acc, sorted.length);
+      for (const env of sorted) acc = hashEnvelope(acc, env, scratch);
+      return acc;
     },
   };
 }

@@ -39,6 +39,7 @@ export interface RefTagSet {
   add(entity: EntityId, tag: string): TagLease;
   acquireBit(entity: EntityId, bit: number): number;
   releaseBit(entity: EntityId, bit: number, generation: number): void;
+  isGenerationCurrent(entity: EntityId, bit: number, generation: number): boolean;
   count(entity: EntityId, tag: string): number;
   has(entity: EntityId, tag: string): boolean;
   matches(entity: EntityId, query: TagQuery): boolean;
@@ -203,6 +204,10 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
         state.counts[bit] = current - 1;
         rebuildBits(graph, state);
       }
+    },
+    isGenerationCurrent(entity, bit, generation): boolean {
+      const state = entities.get(entity);
+      return state !== undefined && (state.counts[bit] ?? 0) > 0 && (state.generations[bit] ?? 0) === generation;
     },
     add(entity, tag): TagLease {
       const bit = graph.bitOf(tag);

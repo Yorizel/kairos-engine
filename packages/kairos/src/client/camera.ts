@@ -2,7 +2,6 @@
 
 import type { PerspectiveCamera } from "three";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { CameraOrigin } from "./renderer.ts";
 
 export interface CameraPose {
   readonly position: Vec3;
@@ -186,10 +185,10 @@ export function makeCameraStack(initialPose: CameraPose): CameraStack {
   };
 }
 
-export function syncThreeCamera(pose: CameraPose, origin: CameraOrigin, camera: PerspectiveCamera): void {
-  camera.position.set(origin.toLocalX(pose.position.x), origin.toLocalY(pose.position.y), origin.toLocalZ(pose.position.z));
+export function syncThreeCamera(pose: CameraPose, camera: PerspectiveCamera): void {
+  camera.position.set(pose.position.x, pose.position.y, pose.position.z);
   camera.up.set(pose.up.x, pose.up.y, pose.up.z);
-  camera.lookAt(origin.toLocalX(pose.target.x), origin.toLocalY(pose.target.y), origin.toLocalZ(pose.target.z));
+  camera.lookAt(pose.target.x, pose.target.y, pose.target.z);
   if (camera.fov !== pose.fovDeg) {
     camera.fov = pose.fovDeg;
     camera.updateProjectionMatrix();

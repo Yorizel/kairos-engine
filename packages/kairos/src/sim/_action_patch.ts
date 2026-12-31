@@ -1,8 +1,8 @@
-// Phased ActionPatch structural compiler (0: Base -> 10: Delivery -> 20: Volume -> 30: Contact -> 40: Effects).
-// Compiled ONCE at loadout equip/swap — zero `if` branches in the 60 Hz tick!
+// Internal phased ActionPatch profile compiler (0: Base -> 10: Delivery -> 20: Volume -> 30: Contact -> 40: Effects).
+// 100% genre-agnostic, compiled once at profile swap — zero branches in tick!
 
+import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
-import type { ActionDef, ActiveWindow, ActiveWindowSpec } from "./actions.ts";
 import type { StatModifier } from "./stats.ts";
 
 export const PATCH_PHASE_BASE = 0;
@@ -14,8 +14,8 @@ export const PATCH_PHASE_EFFECTS = 40;
 export type ActionDelivery =
   | { readonly kind: "direct" }
   | {
-      readonly kind: "spawn_proxy";
-      readonly proxyId: string;
+      readonly kind: "spawn_entity";
+      readonly templateId: string;
       readonly count: number;
       readonly lifetimeTicks: number;
     };
@@ -27,20 +27,53 @@ export interface ContactHook {
   readonly tag?: string;
 }
 
+export interface ActiveWindow {
+  readonly key: string;
+  readonly fromTick: number;
+  readonly toTick: number;
+  readonly grantTags: ReadonlyArray<string>;
+  readonly limitPerTarget: number;
+}
+
+export interface ActiveWindowSpec {
+  readonly key: string;
+  readonly fromTick: number;
+  readonly toTick: number;
+  readonly grantTags?: ReadonlyArray<string>;
+  readonly limitPerTarget?: number;
+}
+
+export interface ActionDef {
+  readonly id: string;
+  readonly duration: number;
+  readonly lockTicks: number;
+  readonly windows: ReadonlyArray<ActiveWindow>;
+  readonly delivery: ActionDelivery;
+  readonly volume: VolumeShape | undefined;
+  readonly cardinality: number;
+  readonly magnitudeScale: number;
+  readonly resourceScale: number;
+  readonly contactHooks: ReadonlyArray<ContactHook>;
+  readonly grantTags: ReadonlyArray<string>;
+  readonly blockedByTags: ReadonlyArray<string>;
+  readonly statModifiers: ReadonlyArray<StatModifier>;
+  readonly slotCapacity: number;
+}
+
 export interface ActionPatch {
   readonly id: string;
   readonly actionId: string;
   readonly phase: number;
   readonly durationDelta?: number;
-  readonly cooldownDelta?: number;
+  readonly lockDelta?: number;
   readonly setSlotCapacity?: number;
   readonly setDelivery?: ActionDelivery;
   readonly setVolume?: VolumeShape;
   readonly volumeScale?: number;
   readonly cardinalityDelta?: number;
-  readonly maxHitsPerTarget?: number;
-  readonly powerScaleMul?: number;
-  readonly costScaleMul?: number;
+  readonly limitPerTarget?: number;
+  readonly magnitudeScaleMul?: number;
+  readonly resourceScaleMul?: number;
   readonly replaceWindows?: ReadonlyArray<ActiveWindowSpec>;
   readonly addContactHooks?: ReadonlyArray<ContactHook>;
   readonly addGrantTags?: ReadonlyArray<string>;
@@ -51,13 +84,13 @@ export interface ActionPatch {
 export interface CompiledAction {
   readonly id: string;
   readonly duration: number;
-  readonly cooldownTicks: number;
+  readonly lockTicks: number;
   readonly windows: ReadonlyArray<ActiveWindow>;
   readonly delivery: ActionDelivery;
   readonly volume: VolumeShape | undefined;
   readonly cardinality: number;
-  readonly powerScale: number;
-  readonly costScale: number;
+  readonly magnitudeScale: number;
+  readonly resourceScale: number;
   readonly contactHooks: ReadonlyArray<ContactHook>;
   readonly grantTags: ReadonlyArray<string>;
   readonly blockedByTags: ReadonlyArray<string>;
@@ -65,24 +98,25 @@ export interface CompiledAction {
   readonly slotCapacity: number;
 }
 
-export interface CompiledLoadout {
+export interface CompiledProfile {
   readonly actions: ReadonlyArray<CompiledAction>;
   readonly passiveModifiers: ReadonlyArray<StatModifier>;
   readonly passiveTags: ReadonlyArray<string>;
   readonly appliedPatchIds: ReadonlyArray<string>;
   readonly slotCapacity: number;
+  readonly contentHash: number;
   has(id: string): boolean;
   action(id: string): CompiledAction;
 }
 
 function validateDelivery(delivery: ActionDelivery): void {
   if (delivery.kind === "direct") return;
-  if (delivery.proxyId.trim().length === 0) throw new RangeError("Invalid ActionDelivery proxyId");
+  if (delivery.templateId.trim().length === 0) throw new RangeError("Invalid ActionDelivery templateId");
   if (!Number.isInteger(delivery.count) || delivery.count <= 0) {
-    throw new RangeError(`Invalid proxy count: ${String(delivery.count)}`);
+    throw new RangeError(`Invalid spawn count: ${String(delivery.count)}`);
   }
   if (!Number.isInteger(delivery.lifetimeTicks) || delivery.lifetimeTicks <= 0) {
-    throw new RangeError(`Invalid proxy lifetimeTicks: ${String(delivery.lifetimeTicks)}`);
+    throw new RangeError(`Invalid lifetimeTicks: ${String(delivery.lifetimeTicks)}`);
   }
 }
 
@@ -114,17 +148,9 @@ function checkOptInt(val: number | undefined, min: number | undefined, label: st
 
 function checkOptFinite(val: number | undefined, min: number, exclusive: boolean, label: string): void {
   if (val === undefined) return;
-  const bad = !Number.isFinite(val) || (exclusive ? val <= min : val < min);
-  if (bad) throw new RangeError(`Invalid ${label}: ${String(val)}`);
-}
-
-function validatePatchNumeric(patch: ActionPatch): void {
-  checkOptInt(patch.durationDelta, undefined, "durationDelta");
-  checkOptInt(patch.cooldownDelta, undefined, "cooldownDelta");
-  checkOptInt(patch.maxHitsPerTarget, 1, "maxHitsPerTarget");
-  checkOptFinite(patch.volumeScale, 0, true, "volumeScale");
-  checkOptFinite(patch.powerScaleMul, 0, true, "powerScaleMul");
-  checkOptFinite(patch.costScaleMul, 0, false, "costScaleMul");
+  if (!Number.isFinite(val) || (exclusive ? val <= min : val < min)) {
+    throw new RangeError(`Invalid ${label}: ${String(val)}`);
+  }
 }
 
 function validateReplaceWindows(windows: ReadonlyArray<ActiveWindowSpec>, patchId: string): void {
@@ -134,12 +160,13 @@ function validateReplaceWindows(windows: ReadonlyArray<ActiveWindowSpec>, patchI
     if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0 || w.toTick < w.fromTick) {
       throw new RangeError(`Invalid window bounds on patch "${patchId}"`);
     }
-    const maxHits = w.maxHitsPerTarget ?? 1;
-    if (!Number.isInteger(maxHits) || maxHits <= 0) throw new RangeError(`Invalid maxHitsPerTarget on patch "${patchId}"`);
+    const lim = w.limitPerTarget ?? 1;
+    if (!Number.isInteger(lim) || lim <= 0) throw new RangeError(`Invalid limitPerTarget on patch "${patchId}"`);
   }
 }
 
-function validateModifiers(mods: ReadonlyArray<StatModifier>, patchId: string): void {
+function validatePatchModifiers(mods: ReadonlyArray<StatModifier> | undefined, patchId: string): void {
+  if (mods === undefined) return;
   for (const mod of mods) {
     if (mod.source.trim().length === 0 || !Number.isFinite(mod.value)) {
       throw new RangeError(`Invalid StatModifier on patch "${patchId}"`);
@@ -156,7 +183,7 @@ function validatePatchLists(patch: ActionPatch): void {
       throw new RangeError(`Invalid ContactHook on patch "${patch.id}"`);
     }
   }
-  if (patch.addStatModifiers !== undefined) validateModifiers(patch.addStatModifiers, patch.id);
+  validatePatchModifiers(patch.addStatModifiers, patch.id);
   for (const tag of [...(patch.addGrantTags ?? []), ...(patch.addBlockedByTags ?? [])]) {
     if (tag.trim().length === 0) throw new RangeError(`Blank tag on patch "${patch.id}"`);
   }
@@ -167,9 +194,14 @@ export function validateActionPatch(patch: ActionPatch): ActionPatch {
     throw new RangeError("Invalid ActionPatch id or actionId");
   }
   if (!Number.isInteger(patch.phase)) throw new RangeError(`Invalid ActionPatch phase: ${String(patch.phase)}`);
-  validatePatchNumeric(patch);
+  checkOptInt(patch.durationDelta, undefined, "durationDelta");
+  checkOptInt(patch.lockDelta, undefined, "lockDelta");
   checkOptInt(patch.cardinalityDelta, undefined, "cardinalityDelta");
   checkOptInt(patch.setSlotCapacity, 0, "setSlotCapacity");
+  checkOptInt(patch.limitPerTarget, 1, "limitPerTarget");
+  checkOptFinite(patch.volumeScale, 0, true, "volumeScale");
+  checkOptFinite(patch.magnitudeScaleMul, 0, true, "magnitudeScaleMul");
+  checkOptFinite(patch.resourceScaleMul, 0, false, "resourceScaleMul");
   if (patch.setDelivery !== undefined) validateDelivery(patch.setDelivery);
   if (patch.setVolume !== undefined && !isValidVolumeShape(patch.setVolume)) {
     throw new RangeError(`Invalid setVolume on patch "${patch.id}"`);
@@ -179,15 +211,15 @@ export function validateActionPatch(patch: ActionPatch): ActionPatch {
   return patch;
 }
 
-interface MutableActionBuild {
+interface MutableBuild {
   duration: number;
-  cooldownTicks: number;
+  lockTicks: number;
   windows: ActiveWindow[];
   delivery: ActionDelivery;
   volume: VolumeShape | undefined;
   cardinality: number;
-  powerScale: number;
-  costScale: number;
+  magnitudeScale: number;
+  resourceScale: number;
   slotCapacity: number;
   readonly contactHooks: ContactHook[];
   readonly grantTags: string[];
@@ -202,23 +234,20 @@ function appendUnique(target: string[], items: ReadonlyArray<string> | undefined
   }
 }
 
-function applyWindowPatch(b: MutableActionBuild, p: ActionPatch): void {
+function applyWindowAndTagPatch(b: MutableBuild, p: ActionPatch, actionId: string): void {
   if (p.replaceWindows !== undefined) {
     b.windows = p.replaceWindows.map((w) => ({
       key: w.key,
       fromTick: w.fromTick,
       toTick: w.toTick,
       grantTags: w.grantTags ?? [],
-      maxHitsPerTarget: w.maxHitsPerTarget ?? 1,
+      limitPerTarget: w.limitPerTarget ?? 1,
     }));
   }
-  if (p.maxHitsPerTarget !== undefined) {
-    const cap = p.maxHitsPerTarget;
-    b.windows = b.windows.map((w) => ({ ...w, maxHitsPerTarget: cap }));
+  if (p.limitPerTarget !== undefined) {
+    const cap = p.limitPerTarget;
+    b.windows = b.windows.map((w) => ({ ...w, limitPerTarget: cap }));
   }
-}
-
-function applyPatchTagsAndCheck(b: MutableActionBuild, p: ActionPatch, actionId: string): void {
   if (p.addContactHooks !== undefined) b.contactHooks.push(...p.addContactHooks);
   if (p.actionId !== "*") {
     appendUnique(b.grantTags, p.addGrantTags);
@@ -228,79 +257,131 @@ function applyPatchTagsAndCheck(b: MutableActionBuild, p: ActionPatch, actionId:
   if (b.volume !== undefined && !isValidVolumeShape(b.volume)) {
     throw new RangeError(`Action "${actionId}" volume overflowed finite bounds`);
   }
-  if (!Number.isFinite(b.powerScale) || !Number.isFinite(b.costScale)) {
+  if (!Number.isFinite(b.magnitudeScale) || !Number.isFinite(b.resourceScale)) {
     throw new RangeError(`Action "${actionId}" scale overflowed finite bounds`);
   }
 }
 
-function applyOnePatch(b: MutableActionBuild, p: ActionPatch, actionId: string): void {
+function applyOnePatch(b: MutableBuild, p: ActionPatch, actionId: string): void {
   if (p.durationDelta !== undefined) b.duration += p.durationDelta;
   if (b.duration <= 0) throw new RangeError(`Action "${actionId}" duration must remain > 0`);
-  if (p.cooldownDelta !== undefined) b.cooldownTicks = Math.max(0, b.cooldownTicks + p.cooldownDelta);
+  if (p.lockDelta !== undefined) b.lockTicks = Math.max(0, b.lockTicks + p.lockDelta);
   if (p.setSlotCapacity !== undefined) b.slotCapacity = p.setSlotCapacity;
   if (p.setDelivery !== undefined) b.delivery = p.setDelivery;
   if (p.setVolume !== undefined) b.volume = p.setVolume;
   if (p.volumeScale !== undefined && b.volume !== undefined) b.volume = scaleShape(b.volume, p.volumeScale);
   if (p.cardinalityDelta !== undefined) b.cardinality = Math.max(1, b.cardinality + p.cardinalityDelta);
-  if (p.powerScaleMul !== undefined) b.powerScale *= p.powerScaleMul;
-  if (p.costScaleMul !== undefined) b.costScale *= p.costScaleMul;
-  applyWindowPatch(b, p);
-  applyPatchTagsAndCheck(b, p, actionId);
+  if (p.magnitudeScaleMul !== undefined) b.magnitudeScale *= p.magnitudeScaleMul;
+  if (p.resourceScaleMul !== undefined) b.resourceScale *= p.resourceScaleMul;
+  applyWindowAndTagPatch(b, p, actionId);
 }
 
 function compileSingleAction(base: ActionDef, ordered: ReadonlyArray<ActionPatch>): CompiledAction {
-  const b: MutableActionBuild = {
+  const b: MutableBuild = {
     duration: base.duration,
-    cooldownTicks: base.cooldownTicks,
+    lockTicks: base.lockTicks,
     windows: base.windows.slice(),
     delivery: base.delivery,
     volume: base.volume,
     cardinality: base.cardinality,
-    powerScale: base.powerScale,
-    costScale: base.costScale,
+    magnitudeScale: base.magnitudeScale,
+    resourceScale: base.resourceScale,
     slotCapacity: base.slotCapacity,
     contactHooks: base.contactHooks.slice(),
     grantTags: base.grantTags.slice(),
     blockedByTags: base.blockedByTags.slice(),
     statModifiers: base.statModifiers.slice(),
   };
-
   for (const patch of ordered) {
     if (patch.actionId === "*" || patch.actionId === base.id) applyOnePatch(b, patch, base.id);
   }
-
-  const clampedWindows = b.windows.map((w) => {
+  const windows = b.windows.map((w) => {
     const toTick = Math.min(w.toTick, b.duration);
     return { ...w, fromTick: Math.min(w.fromTick, toTick), toTick };
   });
-
-  return {
-    id: base.id,
-    duration: b.duration,
-    cooldownTicks: b.cooldownTicks,
-    windows: clampedWindows,
-    delivery: b.delivery,
-    volume: b.volume,
-    cardinality: b.cardinality,
-    powerScale: b.powerScale,
-    costScale: b.costScale,
-    contactHooks: b.contactHooks,
-    grantTags: b.grantTags,
-    blockedByTags: b.blockedByTags,
-    statModifiers: b.statModifiers,
-    slotCapacity: b.slotCapacity,
-  };
+  return { ...b, id: base.id, windows };
 }
 
-export function compileLoadout(
+function hashVolumeShape(h: number, shape: VolumeShape | undefined, sc: DataView): number {
+  if (shape === undefined) return fnvMixU32(h, 0);
+  const acc = fnvMixString(fnvMixU32(h, 1), shape.shape);
+  switch (shape.shape) {
+    case "sphere":
+      return fnvMixF64(acc, shape.radius, sc);
+    case "cylinder":
+      return fnvMixF64(fnvMixF64(acc, shape.radius, sc), shape.halfHeight, sc);
+    case "annulus":
+      return fnvMixF64(fnvMixF64(fnvMixF64(acc, shape.innerRadius, sc), shape.outerRadius, sc), shape.halfHeight, sc);
+    case "obb":
+      return fnvMixF64(fnvMixF64(fnvMixF64(acc, shape.halfX, sc), shape.halfY, sc), shape.halfZ, sc);
+    case "corridor":
+      return fnvMixF64(fnvMixF64(fnvMixF64(acc, shape.length, sc), shape.halfWidth, sc), shape.halfHeight, sc);
+    case "cone":
+      return fnvMixF64(fnvMixF64(fnvMixF64(acc, shape.radius, sc), shape.halfAngleRad, sc), shape.halfHeight, sc);
+    case "capsule":
+      return fnvMixF64(fnvMixF64(fnvMixF64(acc, shape.halfHeight, sc), shape.radius, sc), shape.pitch, sc);
+  }
+}
+
+function hashStatMods(h: number, mods: ReadonlyArray<StatModifier>, sc: DataView): number {
+  let acc = fnvMixU32(h, mods.length);
+  for (const m of mods) {
+    acc = fnvMixF64(fnvMixString(fnvMixString(fnvMixString(acc, m.source), m.stat), m.kind), m.value, sc);
+    if (m.kind === "convert" || m.kind === "gain") acc = fnvMixString(acc, m.convertTo);
+  }
+  return acc;
+}
+
+function hashStrList(h: number, list: ReadonlyArray<string>): number {
+  let acc = fnvMixU32(h, list.length);
+  for (const s of list) acc = fnvMixString(acc, s);
+  return acc;
+}
+
+function hashCompiledAction(h: number, a: CompiledAction, sc: DataView): number {
+  let acc = fnvMixU32(fnvMixU32(fnvMixString(h, a.id), a.duration), a.lockTicks);
+  acc = fnvMixU32(fnvMixF64(fnvMixF64(fnvMixU32(acc, a.cardinality), a.magnitudeScale, sc), a.resourceScale, sc), a.slotCapacity);
+  acc = a.delivery.kind === "direct"
+    ? fnvMixU32(acc, 0)
+    : fnvMixU32(fnvMixU32(fnvMixString(fnvMixU32(acc, 1), a.delivery.templateId), a.delivery.count), a.delivery.lifetimeTicks);
+  acc = hashVolumeShape(acc, a.volume, sc);
+  acc = fnvMixU32(acc, a.windows.length);
+  for (const w of a.windows) {
+    acc = hashStrList(fnvMixU32(fnvMixU32(fnvMixU32(fnvMixString(acc, w.key), w.fromTick), w.toTick), w.limitPerTarget), w.grantTags);
+  }
+  acc = fnvMixU32(acc, a.contactHooks.length);
+  for (const hook of a.contactHooks) {
+    acc = fnvMixString(fnvMixF64(fnvMixString(fnvMixString(acc, hook.id), hook.key), hook.magnitude, sc), hook.tag ?? "");
+  }
+  acc = hashStrList(hashStrList(acc, a.grantTags), a.blockedByTags);
+  return hashStatMods(acc, a.statModifiers, sc);
+}
+
+function computeProfileHash(
+  actions: ReadonlyArray<CompiledAction>,
+  passiveModifiers: ReadonlyArray<StatModifier>,
+  passiveTags: ReadonlyArray<string>,
+  appliedPatchIds: ReadonlyArray<string>,
+  slotCapacity: number,
+): number {
+  const sc = new DataView(new ArrayBuffer(8));
+  let acc = fnvMixU32(FNV_OFFSET_BASIS, slotCapacity);
+  acc = hashStrList(hashStrList(acc, appliedPatchIds), passiveTags);
+  acc = hashStatMods(acc, passiveModifiers, sc);
+  acc = fnvMixU32(acc, actions.length);
+  for (const a of actions) acc = hashCompiledAction(acc, a, sc);
+  return acc >>> 0;
+}
+
+export function compileProfile(
   baseActions: ReadonlyArray<ActionDef>,
   patches: ReadonlyArray<ActionPatch>,
-): CompiledLoadout {
-  const seenPatchIds = new Set<string>();
+): CompiledProfile {
+  const seenIds = new Set<string>();
   const ordered = patches
     .map((patch, order) => {
-      if (seenPatchIds.has(patch.id)) throw new RangeError(`Duplicate ActionPatch id "${patch.id}"`);
-      seenPatchIds.add(patch.id);
+      if (seenIds.has(patch.id)) throw new RangeError(`Duplicate ActionPatch id "${patch.id}"`);
+      seenIds.add(patch.id);
       return { patch: validateActionPatch(patch), order };
     })
     .toSorted((a, b) => (a.patch.phase === b.patch.phase ? a.order - b.order : a.patch.phase - b.patch.phase))
@@ -328,12 +409,15 @@ export function compileLoadout(
     }
   }
 
+  const contentHash = computeProfileHash(actions, passiveModifiers, passiveTags, appliedPatchIds, slotCapacity);
+
   return {
     actions,
     passiveModifiers,
     passiveTags,
     appliedPatchIds,
     slotCapacity,
+    contentHash,
     has: (id) => byId.has(id),
     action(id: string): CompiledAction {
       const found = byId.get(id);
