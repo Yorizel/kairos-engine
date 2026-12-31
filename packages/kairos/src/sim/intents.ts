@@ -60,27 +60,22 @@ export function compileSequenceGraph(
   const nextByIndex: string[][] = Array.from({ length: nodes.length }, () => []);
   for (const [from, to] of edges) {
     const fromIdx = dag.indexByName.get(from);
-    if (fromIdx !== undefined) {
-      const list = nextByIndex[fromIdx];
-      if (list !== undefined && !list.includes(to)) list.push(to);
-    }
+    const list = fromIdx === undefined ? undefined : nextByIndex[fromIdx];
+    if (list !== undefined && !list.includes(to)) list.push(to);
   }
   const empty: ReadonlyArray<string> = [];
 
   return {
     nodes,
     order: dag.order,
-    has(node: string): boolean {
-      return dag.indexByName.has(node);
-    },
+    has: (node) => dag.indexByName.has(node),
     canFollow(from: string, to: string): boolean {
       const fromIdx = dag.indexByName.get(from);
       const toIdx = dag.indexByName.get(to);
       if (fromIdx === undefined || toIdx === undefined) return false;
       const fromNode = dag.nodeIndices[fromIdx];
       const toNode = dag.nodeIndices[toIdx];
-      if (fromNode === undefined || toNode === undefined) return false;
-      return Graph.hasEdge(dag.graph, fromNode, toNode);
+      return fromNode !== undefined && toNode !== undefined && Graph.hasEdge(dag.graph, fromNode, toNode);
     },
     nextOf(from: string): ReadonlyArray<string> {
       const fromIdx = dag.indexByName.get(from);
@@ -115,7 +110,7 @@ export function makePossession(): Possession {
       return controller === undefined ? 0 : controllerId(controller);
     },
     hashState(h: number): number {
-      const controllers = Array.from(controllerToEntity.keys()).sort((a, b) => a - b);
+      const controllers = Array.from(controllerToEntity.keys()).toSorted((a, b) => a - b);
       let acc = fnvMixU32(h, controllers.length);
       for (const c of controllers) {
         acc = fnvMixU32(acc, c);
@@ -124,6 +119,15 @@ export function makePossession(): Possession {
       return acc;
     },
   };
+}
+
+function compactHead(items: IntentEnvelope[], count: number): void {
+  const remaining = items.length - count;
+  for (let i = 0; i < remaining; i += 1) {
+    const moved = items[count + i];
+    if (moved !== undefined) items[i] = moved;
+  }
+  items.length = remaining;
 }
 
 export function makeIntentScheduler(sequences: SequenceGraph, capacity = 512): IntentScheduler {
@@ -140,9 +144,7 @@ export function makeIntentScheduler(sequences: SequenceGraph, capacity = 512): I
     sequences,
     possession,
     push(envelope: IntentEnvelope): void {
-      if (items.length >= capacity) {
-        throw new RangeError(`IntentScheduler capacity exceeded: ${String(capacity)}`);
-      }
+      if (items.length >= capacity) throw new RangeError(`IntentScheduler capacity exceeded: ${String(capacity)}`);
       items.push(envelope);
     },
     drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): number {
@@ -157,14 +159,7 @@ export function makeIntentScheduler(sequences: SequenceGraph, capacity = 512): I
           visit(item);
         }
       } finally {
-        if (dueCount > 0) {
-          const remaining = items.length - dueCount;
-          for (let i = 0; i < remaining; i += 1) {
-            const moved = items[dueCount + i];
-            if (moved !== undefined) items[i] = moved;
-          }
-          items.length = remaining;
-        }
+        if (dueCount > 0) compactHead(items, dueCount);
       }
       return dueCount;
     },

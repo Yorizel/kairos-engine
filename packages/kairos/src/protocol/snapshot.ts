@@ -104,7 +104,7 @@ export function hashSnapshotViews(
     h = fnvMixU32(h, entities.get(i) >>> 0);
   }
 
-  const names = Object.keys(columns).sort();
+  const names = Object.keys(columns).toSorted();
   for (const name of names) {
     const view = columns[name];
     if (view === undefined) {

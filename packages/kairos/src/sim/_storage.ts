@@ -75,48 +75,45 @@ export function growNumericArray(source: NumericTypedArray, nextLength: number):
   return out;
 }
 
-function validateColumnValue(kind: ColumnKind, value: number): number {
-  const normalized = Object.is(value, -0) ? 0 : value;
-  if (!Number.isFinite(normalized)) {
-    throw new RangeError(`Non-finite column write: ${String(value)}`);
+function checkIntRange(value: number, min: number, max: number, label: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${label} column value out of range: ${String(value)}`);
   }
+  return value;
+}
+
+function checkEntityValue(n: number, raw: number): number {
+  if (n !== 0 && !isEntityId(n)) throw new RangeError(`Invalid entity column value: ${String(raw)}`);
+  return n === 0 ? 0 : entityId(n);
+}
+
+function checkF32Value(n: number, raw: number): number {
+  if (!Number.isFinite(Math.fround(n))) throw new RangeError(`f32 column value overflow: ${String(raw)}`);
+  return n;
+}
+
+function validateColumnValue(kind: ColumnKind, value: number): number {
+  const n = Object.is(value, -0) ? 0 : value;
+  if (!Number.isFinite(n)) throw new RangeError(`Non-finite column write: ${String(value)}`);
   switch (kind) {
     case "f32":
-      if (!Number.isFinite(Math.fround(normalized))) {
-        throw new RangeError(`f32 column value overflow: ${String(value)}`);
-      }
-      return normalized;
+      return checkF32Value(n, value);
     case "f64":
     case "vec3":
-      return normalized;
+      return n;
     case "i32":
-      if (!Number.isInteger(normalized) || normalized < -0x8000_0000 || normalized > 0x7fff_ffff) {
-        throw new RangeError(`i32 column value out of range: ${String(value)}`);
-      }
-      return normalized;
+      return checkIntRange(n, -0x8000_0000, 0x7fff_ffff, "i32");
     case "u32":
     case "tag":
     case "bitset64":
-      if (!Number.isInteger(normalized) || normalized < 0 || normalized > 0xffff_ffff) {
-        throw new RangeError(`${kind} column value out of range: ${String(value)}`);
-      }
-      return normalized;
+      return checkIntRange(n, 0, 0xffff_ffff, kind);
     case "u16":
-      if (!Number.isInteger(normalized) || normalized < 0 || normalized > 0xffff) {
-        throw new RangeError(`u16 column value out of range: ${String(value)}`);
-      }
-      return normalized;
+      return checkIntRange(n, 0, 0xffff, "u16");
     case "u8":
     case "sparse":
-      if (!Number.isInteger(normalized) || normalized < 0 || normalized > 0xff) {
-        throw new RangeError(`${kind} column value out of range: ${String(value)}`);
-      }
-      return normalized;
+      return checkIntRange(n, 0, 0xff, kind);
     case "entity":
-      if (normalized !== 0 && !isEntityId(normalized)) {
-        throw new RangeError(`Invalid entity column value: ${String(value)}`);
-      }
-      return normalized === 0 ? 0 : entityId(normalized);
+      return checkEntityValue(n, value);
   }
 }
 

@@ -33,8 +33,8 @@ interface LintRule {
   create(context: RuleContext): RuleVisitor;
 }
 
-const SIM_PATH_RE = /(^|\/)src\/sim\//;
-const ENGINE_CORE_PATH_RE = /(^|\/)packages\/kairos\/src\/(sim|protocol)\//;
+const SIM_PATH_RE = /(^|\/)src\/sim\//u;
+const ENGINE_CORE_PATH_RE = /(^|\/)packages\/kairos\/src\/(sim|protocol)\//u;
 const GLOBAL_ROOTS = new Set<string>(["globalThis", "self", "window"]);
 
 const isSimSource = (f: string): boolean => SIM_PATH_RE.test(f.replaceAll("\\", "/"));
@@ -42,8 +42,8 @@ const isEngineCore = (f: string): boolean => ENGINE_CORE_PATH_RE.test(f.replaceA
 
 function propName(node: AstNode | undefined, computed: boolean | undefined): string | undefined {
   if (!node) return undefined;
-  if (!computed && node.type === "Identifier" && typeof node.name === "string") return node.name;
-  if (computed && node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (computed !== true && node.type === "Identifier" && typeof node.name === "string") return node.name;
+  if (computed === true && node.type === "Literal" && typeof node.value === "string") return node.value;
   return undefined;
 }
 
@@ -108,7 +108,7 @@ export const noNondeterministicSim: LintRule = {
       VariableDeclarator(node): void {
         if (node.id?.type !== "ObjectPattern" || !node.init) return;
         const src = unwrapGlobal(node.init);
-        const banned = src !== undefined ? NONDET_PROPS[src] : undefined;
+        const banned = src === undefined ? undefined : NONDET_PROPS[src];
         if (!banned) return;
         for (const prop of node.id.properties ?? []) {
           const name = propName(prop.key, prop.computed);
@@ -188,7 +188,7 @@ export const noModuleStateInSim: LintRule = {
         }
       },
       PropertyDefinition(node): void {
-        if (node.static && !node.readonly) {
+        if (node.static === true && node.readonly !== true) {
           context.report({ node, message: "Mutable static class field is forbidden in sim/." });
         }
       },
@@ -210,7 +210,7 @@ export const noNonfiniteInSim: LintRule = {
       Identifier(node): void {
         if (typeof node.name !== "string" || !NONFINITE_IDS.has(node.name)) return;
         const p = node.parent;
-        if (p && !p.computed && ((p.type === "MemberExpression" && p.property === node) || (p.type === "Property" && p.key === node))) {
+        if (p && p.computed !== true && ((p.type === "MemberExpression" && p.property === node) || (p.type === "Property" && p.key === node))) {
           return;
         }
         context.report({ node, message: `Non-finite value '${node.name}' is forbidden in sim/.` });
@@ -244,21 +244,23 @@ export const noNonfiniteInSim: LintRule = {
 
 const HOT_LOOP_NAMES = new Set(["tick", "step", "onFrame", "run"]);
 
-function fnName(node: AstNode): string | undefined {
-  if (node.id?.type === "Identifier" && typeof node.id.name === "string") return node.id.name;
-  const p = node.parent;
-  if (!p) return undefined;
+function fnNameFromParent(p: AstNode): string | undefined {
   if (p.type === "MethodDefinition" || p.type === "Property" || p.type === "PropertyDefinition") {
     return propName(p.key, p.computed);
   }
-  if (p.type === "VariableDeclarator" && p.id?.type === "Identifier" && typeof p.id.name === "string") {
-    return p.id.name;
+  if (p.type === "VariableDeclarator") {
+    return p.id?.type === "Identifier" && typeof p.id.name === "string" ? p.id.name : undefined;
   }
   if (p.type === "AssignmentExpression") {
     if (p.left?.type === "Identifier" && typeof p.left.name === "string") return p.left.name;
     if (p.left?.type === "MemberExpression") return propName(p.left.property, p.left.computed);
   }
   return undefined;
+}
+
+function fnName(node: AstNode): string | undefined {
+  if (node.id?.type === "Identifier" && typeof node.id.name === "string") return node.id.name;
+  return node.parent ? fnNameFromParent(node.parent) : undefined;
 }
 
 export const noEffectInHotLoop: LintRule = {
@@ -298,10 +300,10 @@ const GENRE_EXACT = new Set(["on_hit", "on_cast", "onhit", "oncast"]);
 function findJargon(raw: string): string | undefined {
   if (GENRE_EXACT.has(raw.toLowerCase())) return raw;
   const tokens = raw
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replaceAll(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .replaceAll(/([A-Z]+)([A-Z][a-z])/gu, "$1_$2")
     .toLowerCase()
-    .split(/[^a-z0-9]+/);
+    .split(/[^a-z0-9]+/u);
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i];
     if (t === undefined || t.length === 0) continue;

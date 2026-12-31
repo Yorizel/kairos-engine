@@ -92,7 +92,7 @@ export function makeWakeHeap(capacity: number): WakeHeap {
   function less(i: number, j: number): boolean {
     const ti = ticks[i] ?? 0;
     const tj = ticks[j] ?? 0;
-    return ti !== tj ? ti < tj : (ids[i] ?? 0) < (ids[j] ?? 0);
+    return ti === tj ? (ids[i] ?? 0) < (ids[j] ?? 0) : ti < tj;
   }
 
   function siftUp(index: number): void {
@@ -230,7 +230,7 @@ export function makeSimClock(options: SimClockOptions): SimClock {
       acc = fnvMixF64(acc, options.fixedDt, scratch);
       acc = fnvMixF64(acc, scale, scratch);
       acc = wakes.hashState(acc, scratch);
-      const names = Array.from(streams.keys()).sort();
+      const names = Array.from(streams.keys()).toSorted();
       acc = fnvMixU32(acc, names.length);
       for (const name of names) {
         const s = streams.get(name);

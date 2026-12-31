@@ -7,21 +7,25 @@
       "packages/*"
     ],
     "catalog": {
+      "@effect/tsgo": "0.81.1",
       "effect": "4.2.1",
       "oxlint": "1.100.0",
+      "oxlint-tsgolint": "7.1.2000",
       "tsrs": "7.1.0",
       "@types/bun": "1.5.0"
     }
   },
   "scripts": {
-    "typecheck": "tsrs --noEmit && tsrs -p packages/kairos/tsconfig.core.json --noEmit",
-    "lint": "oxlint",
+    "typecheck": "effect-tsgo tsrs --noEmit && effect-tsgo tsrs -p packages/kairos/tsconfig.core.json --noEmit",
+    "lint": "effect-tsgo oxlint --type-aware --deny-warnings",
     "check": "bun run typecheck && bun run lint",
     "test": "bun test"
   },
   "devDependencies": {
+    "@effect/tsgo": "catalog:",
     "@types/bun": "catalog:",
     "oxlint": "catalog:",
+    "oxlint-tsgolint": "catalog:",
     "tsrs": "catalog:"
   }
 }

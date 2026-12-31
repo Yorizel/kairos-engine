@@ -1,4 +1,4 @@
-// kairos/sim/plugin — Declarative Plugin data spec consumed directly by makeWorld({ plugins }).
+// kairos/sim/plugin — Declarative PluginDef data spec consumed directly by makeWorld({ plugins }).
 
 import type { ActionDef } from "./actions.ts";
 import type { ComponentDef } from "./columns.ts";
@@ -6,7 +6,7 @@ import type { Conversion, StatDef, StatEdge } from "./stats.ts";
 import type { InteractionRule } from "./tags.ts";
 import type { SystemDef } from "./world.ts";
 
-export interface Plugin {
+export interface PluginDef {
   readonly id: string;
   readonly version: string;
   readonly tags?: ReadonlyArray<string>;
@@ -23,7 +23,7 @@ export interface Plugin {
 }
 
 export const Plugin = {
-  make(spec: Plugin): Plugin {
+  make(spec: PluginDef): PluginDef {
     if (spec.id.trim().length === 0 || spec.id !== spec.id.trim()) {
       throw new RangeError(`Invalid plugin id: "${spec.id}"`);
     }

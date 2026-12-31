@@ -1,8 +1,44 @@
-// kairos/sim/actions — ActionTable, ActionPatch, ActiveWindow (with declarative grantTags), zero-alloc SoA ActionRuntime.
+// kairos/sim/actions — Phased ActionPatch loadouts, ActionDef (grantTags/cooldownTicks), ActiveWindow (maxHitsPerTarget dedup #12), SoA ActionRuntime.
 
-import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
-import { fnvMixF64, fnvMixU32 } from "../protocol/snapshot.ts";
-import { growF64, growU32 } from "./_storage.ts";
+import type { EntityId, SimTick } from "../protocol/ids.ts";
+import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
+import {
+  compileLoadout,
+  PATCH_PHASE_BASE,
+  PATCH_PHASE_CONTACT,
+  PATCH_PHASE_DELIVERY,
+  PATCH_PHASE_EFFECTS,
+  PATCH_PHASE_VOLUME,
+  validateActionPatch,
+  type ActionDelivery,
+  type ActionPatch,
+  type CompiledAction,
+  type CompiledLoadout,
+  type ContactHook,
+} from "./_action_patch.ts";
+import {
+  advanceActivePool,
+  detachPoolAction,
+  growActivePool,
+  hashActivePool,
+  makeActivePool,
+  makeHitDedupPool,
+} from "./_action_pool.ts";
+import type { StatModifier } from "./stats.ts";
+
+export {
+  compileLoadout,
+  PATCH_PHASE_BASE,
+  PATCH_PHASE_CONTACT,
+  PATCH_PHASE_DELIVERY,
+  PATCH_PHASE_EFFECTS,
+  PATCH_PHASE_VOLUME,
+  type ActionDelivery,
+  type ActionPatch,
+  type CompiledAction,
+  type CompiledLoadout,
+  type ContactHook,
+};
 
 export const MAX_ACTION_WINDOWS = 32;
 
@@ -11,6 +47,7 @@ export interface ActiveWindow {
   readonly fromTick: number;
   readonly toTick: number;
   readonly grantTags: ReadonlyArray<string>;
+  readonly maxHitsPerTarget: number;
 }
 
 export interface ActiveWindowSpec {
@@ -18,332 +55,212 @@ export interface ActiveWindowSpec {
   readonly fromTick: number;
   readonly toTick: number;
   readonly grantTags?: ReadonlyArray<string>;
+  readonly maxHitsPerTarget?: number;
+}
+
+export interface ActionSpec {
+  readonly id: string;
+  readonly duration: number;
+  readonly windows: ReadonlyArray<ActiveWindowSpec>;
+  readonly cooldownTicks?: number;
+  readonly delivery?: ActionDelivery;
+  readonly volume?: VolumeShape;
+  readonly cardinality?: number;
+  readonly powerScale?: number;
+  readonly costScale?: number;
+  readonly contactHooks?: ReadonlyArray<ContactHook>;
+  readonly grantTags?: ReadonlyArray<string>;
+  readonly blockedByTags?: ReadonlyArray<string>;
+  readonly statModifiers?: ReadonlyArray<StatModifier>;
+  readonly slotCapacity?: number;
 }
 
 export interface ActionDef {
   readonly id: string;
   readonly duration: number;
+  readonly cooldownTicks: number;
   readonly windows: ReadonlyArray<ActiveWindow>;
+  readonly delivery: ActionDelivery;
+  readonly volume: VolumeShape | undefined;
+  readonly cardinality: number;
+  readonly powerScale: number;
+  readonly costScale: number;
+  readonly contactHooks: ReadonlyArray<ContactHook>;
+  readonly grantTags: ReadonlyArray<string>;
   readonly blockedByTags: ReadonlyArray<string>;
-}
-
-export interface ActionPatch {
-  readonly id: string;
-  readonly actionId: string;
-  readonly durationDelta: number;
-}
-
-export interface ActionTable {
-  readonly actions: ReadonlyArray<ActionDef>;
-  indexOf(id: string): number;
-  has(id: string): boolean;
-  action(id: string): ActionDef;
+  readonly statModifiers: ReadonlyArray<StatModifier>;
+  readonly slotCapacity: number;
 }
 
 export interface WindowHooks {
+  onActionStart(entity: EntityId, action: CompiledAction, tick: SimTick): void;
+  onActionEnd(entity: EntityId, action: CompiledAction, tick: SimTick): void;
   onEnter(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
   onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
 }
 
 export interface ActionRuntime {
-  readonly table: ActionTable;
+  readonly defaultLoadout: CompiledLoadout;
+  setLoadout(entity: EntityId, loadout: CompiledLoadout | undefined): void;
+  loadoutOf(entity: EntityId): CompiledLoadout;
+  compiledAction(entity: EntityId, actionId: string): CompiledAction | undefined;
   start(entity: EntityId, actionId: string, tick: SimTick): void;
   cancel(entity: EntityId, tick: SimTick): void;
   advance(tick: SimTick): void;
   isActive(entity: EntityId): boolean;
   activeAction(entity: EntityId): string | undefined;
+  recordWindowHit(entity: EntityId, windowIndex: number, target: EntityId): boolean;
   hashState(h: number, entities: Uint32Array, entityCount: number, scratch: DataView): number;
 }
 
-export function defineAction(
-  id: string,
-  duration: number,
-  windows: ReadonlyArray<ActiveWindowSpec>,
-  blockedByTags: ReadonlyArray<string> = [],
-): ActionDef {
-  if (id.trim().length === 0) {
-    throw new RangeError(`Invalid action id: "${id}"`);
-  }
-  if (!Number.isInteger(duration) || duration <= 0) {
-    throw new RangeError(`Invalid action duration: ${String(duration)}`);
-  }
+function validateWindows(windows: ReadonlyArray<ActiveWindowSpec>, duration: number, id: string): ActiveWindow[] {
   if (windows.length > MAX_ACTION_WINDOWS) {
     throw new RangeError(`Action "${id}" exceeds max ${String(MAX_ACTION_WINDOWS)} windows`);
   }
-  const compiled: ActiveWindow[] = [];
+  const out: ActiveWindow[] = [];
   for (const w of windows) {
     if (w.key.trim().length === 0) throw new RangeError("Invalid ActiveWindow key");
-    if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0) {
+    if (!Number.isInteger(w.fromTick) || !Number.isInteger(w.toTick) || w.fromTick < 0 || w.toTick < w.fromTick || w.toTick > duration) {
       throw new RangeError(`Invalid ActiveWindow bounds on "${w.key}"`);
     }
-    if (w.toTick < w.fromTick || w.toTick > duration) {
-      throw new RangeError(`ActiveWindow "${w.key}" exceeds action duration`);
-    }
-    compiled.push({
-      key: w.key,
-      fromTick: w.fromTick,
-      toTick: w.toTick,
-      grantTags: w.grantTags ?? [],
-    });
+    const maxHits = w.maxHitsPerTarget ?? 1;
+    if (!Number.isInteger(maxHits) || maxHits <= 0) throw new RangeError(`Invalid maxHitsPerTarget on "${w.key}"`);
+    out.push({ key: w.key, fromTick: w.fromTick, toTick: w.toTick, grantTags: w.grantTags ?? [], maxHitsPerTarget: maxHits });
   }
-  return { id, duration, windows: compiled, blockedByTags };
+  return out;
 }
 
-export function definePatch(id: string, actionId: string, durationDelta: number): ActionPatch {
-  if (id.trim().length === 0 || actionId.trim().length === 0) {
-    throw new RangeError("Invalid ActionPatch id");
+function validateActionNumericBounds(spec: ActionSpec): void {
+  if (spec.cardinality !== undefined && (!Number.isInteger(spec.cardinality) || spec.cardinality <= 0)) {
+    throw new RangeError(`Invalid cardinality on "${spec.id}"`);
   }
-  if (!Number.isInteger(durationDelta)) {
-    throw new RangeError(`Invalid ActionPatch durationDelta: ${String(durationDelta)}`);
+  if (spec.powerScale !== undefined && (!Number.isFinite(spec.powerScale) || spec.powerScale <= 0)) {
+    throw new RangeError(`Invalid powerScale on "${spec.id}"`);
   }
-  return { id, actionId, durationDelta };
+  if (spec.costScale !== undefined && (!Number.isFinite(spec.costScale) || spec.costScale < 0)) {
+    throw new RangeError(`Invalid costScale on "${spec.id}"`);
+  }
+  if (spec.slotCapacity !== undefined && (!Number.isInteger(spec.slotCapacity) || spec.slotCapacity < 0)) {
+    throw new RangeError(`Invalid slotCapacity on "${spec.id}"`);
+  }
 }
 
-export function applyActionPatches(action: ActionDef, patches: ReadonlyArray<ActionPatch>): ActionDef {
-  let duration = action.duration;
-  for (const patch of patches) {
-    if (patch.actionId === action.id) duration += patch.durationDelta;
+function validateActionHeader(spec: ActionSpec): number {
+  if (spec.id.trim().length === 0) throw new RangeError(`Invalid action id: "${spec.id}"`);
+  if (!Number.isInteger(spec.duration) || spec.duration <= 0) {
+    throw new RangeError(`Invalid action duration: ${String(spec.duration)}`);
   }
-  if (duration <= 0) {
-    throw new RangeError(`Patched action "${action.id}" duration must remain > 0 (got ${String(duration)})`);
+  const cd = spec.cooldownTicks ?? 0;
+  if (!Number.isInteger(cd) || cd < 0) throw new RangeError(`Invalid cooldownTicks: ${String(cd)}`);
+  if (spec.volume !== undefined && !isValidVolumeShape(spec.volume)) {
+    throw new RangeError(`Invalid action volume on "${spec.id}"`);
   }
-  const clampedWindows: ActiveWindow[] = [];
-  for (const w of action.windows) {
-    const toTick = Math.min(w.toTick, duration);
-    clampedWindows.push({
-      key: w.key,
-      fromTick: Math.min(w.fromTick, toTick),
-      toTick,
-      grantTags: w.grantTags,
-    });
-  }
-  return { id: action.id, duration, windows: clampedWindows, blockedByTags: action.blockedByTags };
+  validateActionNumericBounds(spec);
+  return cd;
 }
 
-export function compileActionTable(actions: ReadonlyArray<ActionDef>): ActionTable {
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < actions.length; i += 1) {
-    const action = actions[i];
-    if (action === undefined) throw new RangeError("Invalid ActionDef");
-    if (indexById.has(action.id)) throw new RangeError(`Duplicate action "${action.id}"`);
-    indexById.set(action.id, i);
-  }
+export function defineAction(spec: ActionSpec): ActionDef {
+  const cooldownTicks = validateActionHeader(spec);
   return {
-    actions,
-    has(id: string): boolean {
-      return indexById.has(id);
-    },
-    indexOf(id: string): number {
-      const idx = indexById.get(id);
-      if (idx === undefined) throw new RangeError(`Unknown action "${id}"`);
-      return idx;
-    },
-    action(id: string): ActionDef {
-      const idx = indexById.get(id);
-      const found = idx === undefined ? undefined : actions[idx];
-      if (found === undefined) throw new RangeError(`Unknown action "${id}"`);
-      return found;
-    },
+    id: spec.id,
+    duration: spec.duration,
+    cooldownTicks,
+    windows: validateWindows(spec.windows, spec.duration, spec.id),
+    delivery: spec.delivery ?? { kind: "direct" },
+    volume: spec.volume,
+    cardinality: spec.cardinality ?? 1,
+    powerScale: spec.powerScale ?? 1,
+    costScale: spec.costScale ?? 1,
+    contactHooks: spec.contactHooks ?? [],
+    grantTags: spec.grantTags ?? [],
+    blockedByTags: spec.blockedByTags ?? [],
+    statModifiers: spec.statModifiers ?? [],
+    slotCapacity: spec.slotCapacity ?? 4,
   };
 }
 
+export function definePatch(patch: ActionPatch): ActionPatch {
+  return validateActionPatch(patch);
+}
+
 export function makeActionRuntime(
-  table: ActionTable,
+  baseActions: ReadonlyArray<ActionDef>,
   hooks: WindowHooks,
   initialCapacity = 64,
   isAlive?: (entity: EntityId) => boolean,
 ): ActionRuntime {
-  let capacity = Math.max(16, initialCapacity);
-  let count = 0;
-  let nextGen = 1;
+  const cap = Math.max(16, initialCapacity);
+  const defaultLoadout = compileLoadout(baseActions, []);
+  const entityLoadouts = new Map<number, CompiledLoadout>();
+  const dedup = makeHitDedupPool(cap);
+  const pool = makeActivePool(cap);
 
-  let entityArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-  let actionIdxArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-  let startTickArr: Float64Array<ArrayBuffer> = new Float64Array(capacity);
-  let durationArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-  let enteredMaskArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-  let exitedMaskArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-  let genArr: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-
-  let iterEntities: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-  let iterGens: Uint32Array<ArrayBuffer> = new Uint32Array(capacity);
-
-  const slotByEntity = new Map<number, number>();
-
-  function grow(): void {
-    const next = capacity * 2;
-    entityArr = growU32(entityArr, next);
-    actionIdxArr = growU32(actionIdxArr, next);
-    startTickArr = growF64(startTickArr, next);
-    durationArr = growU32(durationArr, next);
-    enteredMaskArr = growU32(enteredMaskArr, next);
-    exitedMaskArr = growU32(exitedMaskArr, next);
-    genArr = growU32(genArr, next);
-    // Preserve snapshot buffers if grow() happens mid-advance()!
-    iterEntities = growU32(iterEntities, next);
-    iterGens = growU32(iterGens, next);
-    capacity = next;
-  }
-
-  function removeSlot(slot: number): void {
-    const id = entityArr[slot] ?? 0;
-    const last = count - 1;
-    if (slot !== last) {
-      const movedId = entityArr[last] ?? 0;
-      entityArr[slot] = movedId;
-      actionIdxArr[slot] = actionIdxArr[last] ?? 0;
-      startTickArr[slot] = startTickArr[last] ?? 0;
-      durationArr[slot] = durationArr[last] ?? 0;
-      enteredMaskArr[slot] = enteredMaskArr[last] ?? 0;
-      exitedMaskArr[slot] = exitedMaskArr[last] ?? 0;
-      genArr[slot] = genArr[last] ?? 0;
-      slotByEntity.set(movedId, slot);
-    }
-    entityArr[last] = 0;
-    genArr[last] = 0;
-    slotByEntity.delete(id);
-    count -= 1;
-  }
-
-  function detachAndClose(entity: EntityId, tick: SimTick): void {
-    const slot = slotByEntity.get(entity);
-    if (slot === undefined) return;
-    const actionIdx = actionIdxArr[slot] ?? 0;
-    const enteredMask = enteredMaskArr[slot] ?? 0;
-    const exitedMask = exitedMaskArr[slot] ?? 0;
-    removeSlot(slot);
-
-    const action = table.actions[actionIdx];
-    if (action === undefined) return;
-    let pendingMask = (enteredMask & ~exitedMask) >>> 0;
-    if (pendingMask === 0) return;
-    for (let i = 0; i < action.windows.length; i += 1) {
-      const bit = (1 << i) >>> 0;
-      if ((pendingMask & bit) !== 0) {
-        pendingMask = (pendingMask & ~bit) >>> 0;
-        const w = action.windows[i];
-        if (w !== undefined) {
-          hooks.onExit(entity, action.id, w, i, tick);
-        }
-      }
-    }
+  function resolveAction(entity: EntityId, actionId: string): CompiledAction | undefined {
+    const loadout = entityLoadouts.get(entity) ?? defaultLoadout;
+    return loadout.has(actionId) ? loadout.action(actionId) : undefined;
   }
 
   return {
-    table,
-    start(entity: EntityId, actionId: string, tick: SimTick): void {
+    defaultLoadout,
+    setLoadout(entity, loadout): void {
+      if (loadout === undefined) {
+        entityLoadouts.delete(entity);
+        return;
+      }
+      if (isAlive !== undefined && !isAlive(entity)) {
+        throw new RangeError(`Cannot set loadout on dead entity ${String(entity)}`);
+      }
+      entityLoadouts.set(entity, loadout);
+    },
+    loadoutOf: (entity) => entityLoadouts.get(entity) ?? defaultLoadout,
+    compiledAction: resolveAction,
+    start(entity, actionId, tick): void {
       if (isAlive !== undefined && !isAlive(entity)) {
         throw new RangeError(`Cannot start action "${actionId}" on dead entity ${String(entity)}`);
       }
-      // Validate actionId BEFORE detaching any live action so unknown actionId never corrupts state!
-      const actionIdx = table.indexOf(actionId);
-      const action = table.actions[actionIdx];
+      const action = resolveAction(entity, actionId);
       if (action === undefined) throw new RangeError(`Unknown action "${actionId}"`);
-
       let guard = 0;
-      while (slotByEntity.has(entity)) {
+      while (pool.slotByEntity.has(entity)) {
         guard += 1;
-        if (guard > 16) {
-          throw new RangeError(`Re-entrant ActionRuntime.start() loop detected on entity ${String(entity)}`);
-        }
-        detachAndClose(entity, tick);
+        if (guard > 16) throw new RangeError(`Re-entrant ActionRuntime.start() loop on entity ${String(entity)}`);
+        detachPoolAction(pool, dedup, hooks, entity, tick);
       }
-      if (count >= capacity) grow();
-      const slot = count;
-      const gen = nextGen;
-      nextGen = nextGen === 0xffff_ffff ? 1 : nextGen + 1;
-      entityArr[slot] = entity;
-      actionIdxArr[slot] = actionIdx;
-      startTickArr[slot] = tick;
-      durationArr[slot] = action.duration;
-      enteredMaskArr[slot] = 0;
-      exitedMaskArr[slot] = 0;
-      genArr[slot] = gen;
-      slotByEntity.set(entity, slot);
-      count += 1;
+      if (pool.count >= pool.capacity) growActivePool(pool);
+      const slot = pool.count;
+      const gen = pool.nextGen;
+      pool.nextGen = pool.nextGen === 0xffff_ffff ? 1 : pool.nextGen + 1;
+      pool.entityArr[slot] = entity;
+      pool.startTickArr[slot] = tick;
+      pool.durationArr[slot] = action.duration;
+      pool.enteredMaskArr[slot] = 0;
+      pool.exitedMaskArr[slot] = 0;
+      pool.genArr[slot] = gen;
+      pool.actionRefs[slot] = action;
+      pool.slotByEntity.set(entity, slot);
+      pool.count += 1;
+      hooks.onActionStart(entity, action, tick);
     },
-    cancel(entity: EntityId, tick: SimTick): void {
-      detachAndClose(entity, tick);
+    cancel(entity, tick): void {
+      detachPoolAction(pool, dedup, hooks, entity, tick);
     },
-    advance(tick: SimTick): void {
-      const iterCount = count;
-      if (iterCount === 0) return;
-      for (let i = 0; i < iterCount; i += 1) {
-        iterEntities[i] = entityArr[i] ?? 0;
-        iterGens[i] = genArr[i] ?? 0;
-      }
-
-      for (let idx = 0; idx < iterCount; idx += 1) {
-        const rawEntity = iterEntities[idx] ?? 0;
-        const expectedGen = iterGens[idx] ?? 0;
-        let slot = slotByEntity.get(rawEntity);
-        if (slot === undefined || genArr[slot] !== expectedGen) continue;
-        const entity = entityId(rawEntity);
-        const action = table.actions[actionIdxArr[slot] ?? 0];
-        if (action === undefined) continue;
-        const local = tick - (startTickArr[slot] ?? 0);
-        const duration = durationArr[slot] ?? 0;
-
-        let invalidated = false;
-        for (let i = 0; i < action.windows.length; i += 1) {
-          const w = action.windows[i];
-          if (w === undefined) continue;
-          const bit = (1 << i) >>> 0;
-          if (local >= w.fromTick && ((enteredMaskArr[slot] ?? 0) & bit) === 0) {
-            enteredMaskArr[slot] = ((enteredMaskArr[slot] ?? 0) | bit) >>> 0;
-            hooks.onEnter(entity, action.id, w, i, tick);
-            slot = slotByEntity.get(rawEntity);
-            if (slot === undefined || genArr[slot] !== expectedGen) {
-              invalidated = true;
-              break;
-            }
-          }
-          if (
-            local >= w.toTick &&
-            ((enteredMaskArr[slot] ?? 0) & bit) !== 0 &&
-            ((exitedMaskArr[slot] ?? 0) & bit) === 0
-          ) {
-            exitedMaskArr[slot] = ((exitedMaskArr[slot] ?? 0) | bit) >>> 0;
-            hooks.onExit(entity, action.id, w, i, tick);
-            slot = slotByEntity.get(rawEntity);
-            if (slot === undefined || genArr[slot] !== expectedGen) {
-              invalidated = true;
-              break;
-            }
-          }
-        }
-
-        if (!invalidated && local >= duration) {
-          slot = slotByEntity.get(rawEntity);
-          if (slot !== undefined && genArr[slot] === expectedGen) {
-            detachAndClose(entity, tick);
-          }
-        }
-      }
+    advance(tick): void {
+      advanceActivePool(pool, dedup, hooks, tick);
     },
-    isActive(entity: EntityId): boolean {
-      return slotByEntity.has(entity);
+    isActive: (entity) => pool.slotByEntity.has(entity),
+    activeAction(entity): string | undefined {
+      const slot = pool.slotByEntity.get(entity);
+      return slot === undefined ? undefined : pool.actionRefs[slot]?.id;
     },
-    activeAction(entity: EntityId): string | undefined {
-      const slot = slotByEntity.get(entity);
-      return slot === undefined ? undefined : table.actions[actionIdxArr[slot] ?? 0]?.id;
+    recordWindowHit(entity, windowIndex, target): boolean {
+      const slot = pool.slotByEntity.get(entity);
+      if (slot === undefined) return false;
+      const win = pool.actionRefs[slot]?.windows[windowIndex];
+      if (win === undefined) return false;
+      const bit = (1 << windowIndex) >>> 0;
+      const isOpen = ((pool.enteredMaskArr[slot] ?? 0) & bit) !== 0 && ((pool.exitedMaskArr[slot] ?? 0) & bit) === 0;
+      return isOpen && dedup.record(entity, windowIndex, target, win.maxHitsPerTarget);
     },
-    hashState(h: number, worldEntities: Uint32Array, worldEntityCount: number, scratch: DataView): number {
-      let acc = fnvMixU32(h, count);
-      for (let i = 0; i < worldEntityCount; i += 1) {
-        const id = worldEntities[i] ?? 0;
-        const slot = slotByEntity.get(id);
-        if (slot === undefined) {
-          acc = fnvMixU32(acc, 0);
-          continue;
-        }
-        acc = fnvMixU32(acc, id);
-        acc = fnvMixU32(acc, (actionIdxArr[slot] ?? 0) + 1);
-        acc = fnvMixF64(acc, startTickArr[slot] ?? 0, scratch);
-        acc = fnvMixU32(acc, enteredMaskArr[slot] ?? 0);
-        acc = fnvMixU32(acc, exitedMaskArr[slot] ?? 0);
-      }
-      return acc;
-    },
+    hashState: (h, entities, count, scratch) => hashActivePool(pool, dedup, entityLoadouts, h, entities, count, scratch),
   };
 }

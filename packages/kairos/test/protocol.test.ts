@@ -187,7 +187,7 @@ describe("kairos/protocol/intent and cue", () => {
         phase: "move",
       },
     };
-    expect([a, b, c].sort(compareIntentEnvelope)).toEqual([c, b, a]);
+    expect([a, b, c].toSorted(compareIntentEnvelope)).toEqual([c, b, a]);
   });
 
   test("constructs CueBindings and declarative CueEmission payloads directly", () => {

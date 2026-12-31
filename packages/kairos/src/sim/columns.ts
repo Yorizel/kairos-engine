@@ -146,15 +146,11 @@ export const Component = {
       name,
       columns,
       get jsonSchema(): JsonSchema.Document<"draft-2020-12"> {
-        if (cachedJsonSchema === undefined) {
-          cachedJsonSchema = Schema.toJsonSchemaDocument(getSchema());
-        }
+        cachedJsonSchema ??= Schema.toJsonSchemaDocument(getSchema());
         return cachedJsonSchema;
       },
       get arbitrary(): Arbitrary.Arbitrary<Readonly<Record<string, unknown>>> {
-        if (cachedArbitrary === undefined) {
-          cachedArbitrary = Arbitrary.schema(getSchema());
-        }
+        cachedArbitrary ??= Arbitrary.schema(getSchema());
         return cachedArbitrary;
       },
     };

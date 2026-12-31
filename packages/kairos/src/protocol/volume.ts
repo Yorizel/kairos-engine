@@ -53,41 +53,32 @@ export type SpatialVolume =
       { readonly shape: "corridor" }
     >);
 
-function isNonNegativeFinite(value: number): boolean {
-  return Number.isFinite(value) && value >= 0;
+const isNonNeg = (value: number): boolean => Number.isFinite(value) && value >= 0;
+
+function validAnnulus(s: Extract<VolumeShape, { readonly shape: "annulus" }>): boolean {
+  return isNonNeg(s.innerRadius) && isNonNeg(s.outerRadius) && s.innerRadius <= s.outerRadius && isNonNeg(s.halfHeight);
+}
+
+function validCone(s: Extract<VolumeShape, { readonly shape: "cone" }>): boolean {
+  return isNonNeg(s.radius) && isNonNeg(s.halfHeight) && Number.isFinite(s.halfAngleRad) && s.halfAngleRad >= 0 && s.halfAngleRad <= Math.PI;
 }
 
 export function isValidVolumeShape(shape: VolumeShape): boolean {
   switch (shape.shape) {
     case "sphere":
-      return isNonNegativeFinite(shape.radius);
+      return isNonNeg(shape.radius);
     case "capsule":
-      return isNonNegativeFinite(shape.halfHeight) && isNonNegativeFinite(shape.radius) && Number.isFinite(shape.pitch);
+      return isNonNeg(shape.halfHeight) && isNonNeg(shape.radius) && Number.isFinite(shape.pitch);
     case "obb":
-      return isNonNegativeFinite(shape.halfX) && isNonNegativeFinite(shape.halfY) && isNonNegativeFinite(shape.halfZ);
+      return isNonNeg(shape.halfX) && isNonNeg(shape.halfY) && isNonNeg(shape.halfZ);
     case "cylinder":
-      return isNonNegativeFinite(shape.radius) && isNonNegativeFinite(shape.halfHeight);
+      return isNonNeg(shape.radius) && isNonNeg(shape.halfHeight);
     case "annulus":
-      return (
-        isNonNegativeFinite(shape.innerRadius) &&
-        isNonNegativeFinite(shape.outerRadius) &&
-        shape.innerRadius <= shape.outerRadius &&
-        isNonNegativeFinite(shape.halfHeight)
-      );
+      return validAnnulus(shape);
     case "cone":
-      return (
-        isNonNegativeFinite(shape.radius) &&
-        isNonNegativeFinite(shape.halfHeight) &&
-        Number.isFinite(shape.halfAngleRad) &&
-        shape.halfAngleRad >= 0 &&
-        shape.halfAngleRad <= Math.PI
-      );
+      return validCone(shape);
     case "corridor":
-      return (
-        isNonNegativeFinite(shape.length) &&
-        isNonNegativeFinite(shape.halfWidth) &&
-        isNonNegativeFinite(shape.halfHeight)
-      );
+      return isNonNeg(shape.length) && isNonNeg(shape.halfWidth) && isNonNeg(shape.halfHeight);
   }
 }
 
@@ -103,16 +94,16 @@ export function isValidAnchor(anchor: VolumeAnchor): boolean {
 }
 
 export function isValidVolume(volume: SpatialVolume): boolean {
-  if (!isValidAnchor(volume.anchor) || !isValidVolumeShape(volume)) {
-    return false;
-  }
+  if (!isValidAnchor(volume.anchor) || !isValidVolumeShape(volume)) return false;
   switch (volume.shape) {
     case "capsule":
     case "obb":
     case "cone":
     case "corridor":
       return Number.isFinite(volume.yaw);
-    default:
+    case "sphere":
+    case "cylinder":
+    case "annulus":
       return true;
   }
 }
@@ -139,70 +130,113 @@ export function volumeBoundingRadius(volume: VolumeShape): number {
   }
 }
 
-// Fast hot-loop containment check with ALL trig hoisted outside the entity loop — zero trig per entity across all 7 shapes!
+export interface VolumeTrig {
+  readonly cosYaw: number;
+  readonly sinYaw: number;
+  readonly cosHalfAngle: number;
+  readonly sinPitch: number;
+  readonly cosPitch: number;
+}
+
+export function prepareVolumeTrig(shape: VolumeShape, yaw: number): VolumeTrig {
+  return {
+    cosYaw: Math.cos(yaw),
+    sinYaw: Math.sin(yaw),
+    cosHalfAngle: shape.shape === "cone" ? Math.cos(shape.halfAngleRad) : 0,
+    sinPitch: shape.shape === "capsule" ? Math.sin(shape.pitch) : 0,
+    cosPitch: shape.shape === "capsule" ? Math.cos(shape.pitch) : 1,
+  };
+}
+
+function coneContains(
+  shape: Extract<VolumeShape, { readonly shape: "cone" }>,
+  dx: number,
+  dy: number,
+  dz: number,
+  trig: VolumeTrig,
+): boolean {
+  if (Math.abs(dy) > shape.halfHeight) return false;
+  const distSq = dx * dx + dz * dz;
+  if (distSq > shape.radius * shape.radius) return false;
+  if (distSq === 0 || shape.halfAngleRad >= Math.PI) return true;
+  return (dx * trig.sinYaw + dz * trig.cosYaw) / Math.sqrt(distSq) >= trig.cosHalfAngle;
+}
+
+function capsuleContains(
+  shape: Extract<VolumeShape, { readonly shape: "capsule" }>,
+  dx: number,
+  dy: number,
+  dz: number,
+  trig: VolumeTrig,
+): boolean {
+  const ax = trig.sinYaw * trig.sinPitch;
+  const ay = trig.cosPitch;
+  const az = trig.cosYaw * trig.sinPitch;
+  const clamped = Math.max(-shape.halfHeight, Math.min(shape.halfHeight, dx * ax + dy * ay + dz * az));
+  const rx = dx - ax * clamped;
+  const ry = dy - ay * clamped;
+  const rz = dz - az * clamped;
+  return rx * rx + ry * ry + rz * rz <= shape.radius * shape.radius;
+}
+
+function obbContains(
+  shape: Extract<VolumeShape, { readonly shape: "obb" }>,
+  dx: number,
+  dy: number,
+  dz: number,
+  trig: VolumeTrig,
+): boolean {
+  if (Math.abs(dy) > shape.halfY) return false;
+  const lx = dx * trig.cosYaw - dz * trig.sinYaw;
+  const lz = dx * trig.sinYaw + dz * trig.cosYaw;
+  return Math.abs(lx) <= shape.halfX && Math.abs(lz) <= shape.halfZ;
+}
+
+function corridorContains(
+  shape: Extract<VolumeShape, { readonly shape: "corridor" }>,
+  dx: number,
+  dy: number,
+  dz: number,
+  trig: VolumeTrig,
+): boolean {
+  if (Math.abs(dy) > shape.halfHeight) return false;
+  const forward = dx * trig.sinYaw + dz * trig.cosYaw;
+  const lateral = dx * trig.cosYaw - dz * trig.sinYaw;
+  return forward >= 0 && forward <= shape.length && Math.abs(lateral) <= shape.halfWidth;
+}
+
 export function volumeContainsPointPrecomputed(
   shape: VolumeShape,
-  originX: number,
-  originY: number,
-  originZ: number,
-  cosYaw: number,
-  sinYaw: number,
-  cosHalfAngle: number,
-  sinPitch: number,
-  cosPitch: number,
+  ox: number,
+  oy: number,
+  oz: number,
+  trig: VolumeTrig,
   px: number,
   py: number,
   pz: number,
 ): boolean {
-  const dx = px - originX;
-  const dy = py - originY;
-  const dz = pz - originZ;
+  const dx = px - ox;
+  const dy = py - oy;
+  const dz = pz - oz;
 
   switch (shape.shape) {
     case "sphere":
       return dx * dx + dy * dy + dz * dz <= shape.radius * shape.radius;
-
     case "cylinder":
       return Math.abs(dy) <= shape.halfHeight && dx * dx + dz * dz <= shape.radius * shape.radius;
-
     case "annulus": {
       if (Math.abs(dy) > shape.halfHeight) return false;
       const distSq = dx * dx + dz * dz;
       return distSq >= shape.innerRadius * shape.innerRadius && distSq <= shape.outerRadius * shape.outerRadius;
     }
-
-    case "obb": {
-      if (Math.abs(dy) > shape.halfY) return false;
-      const lx = dx * cosYaw - dz * sinYaw;
-      const lz = dx * sinYaw + dz * cosYaw;
-      return Math.abs(lx) <= shape.halfX && Math.abs(lz) <= shape.halfZ;
-    }
-
-    case "corridor": {
-      if (Math.abs(dy) > shape.halfHeight) return false;
-      const forward = dx * sinYaw + dz * cosYaw;
-      const lateral = dx * cosYaw - dz * sinYaw;
-      return forward >= 0 && forward <= shape.length && Math.abs(lateral) <= shape.halfWidth;
-    }
-
-    case "cone": {
-      if (Math.abs(dy) > shape.halfHeight) return false;
-      const distSq = dx * dx + dz * dz;
-      if (distSq > shape.radius * shape.radius) return false;
-      if (distSq === 0 || shape.halfAngleRad >= Math.PI) return true;
-      return (dx * sinYaw + dz * cosYaw) / Math.sqrt(distSq) >= cosHalfAngle;
-    }
-
-    case "capsule": {
-      const ax = sinYaw * sinPitch;
-      const ay = cosPitch;
-      const az = cosYaw * sinPitch;
-      const clamped = Math.max(-shape.halfHeight, Math.min(shape.halfHeight, dx * ax + dy * ay + dz * az));
-      const rx = dx - ax * clamped;
-      const ry = dy - ay * clamped;
-      const rz = dz - az * clamped;
-      return rx * rx + ry * ry + rz * rz <= shape.radius * shape.radius;
-    }
+    case "obb":
+      return obbContains(shape, dx, dy, dz, trig);
+    case "corridor":
+      return corridorContains(shape, dx, dy, dz, trig);
+    case "cone":
+      return coneContains(shape, dx, dy, dz, trig);
+    case "capsule":
+      return capsuleContains(shape, dx, dy, dz, trig);
   }
 }
 
@@ -215,25 +249,7 @@ export function volumeContainsPoint(
   py: number,
   pz: number,
 ): boolean {
-  if (!isValidVolume(volume)) {
-    return false;
-  }
+  if (!isValidVolume(volume)) return false;
   const yaw = "yaw" in volume ? volume.yaw : 0;
-  const cosHalfAngle = volume.shape === "cone" ? Math.cos(volume.halfAngleRad) : 0;
-  const sinPitch = volume.shape === "capsule" ? Math.sin(volume.pitch) : 0;
-  const cosPitch = volume.shape === "capsule" ? Math.cos(volume.pitch) : 1;
-  return volumeContainsPointPrecomputed(
-    volume,
-    originX,
-    originY,
-    originZ,
-    Math.cos(yaw),
-    Math.sin(yaw),
-    cosHalfAngle,
-    sinPitch,
-    cosPitch,
-    px,
-    py,
-    pz,
-  );
+  return volumeContainsPointPrecomputed(volume, originX, originY, originZ, prepareVolumeTrig(volume, yaw), px, py, pz);
 }

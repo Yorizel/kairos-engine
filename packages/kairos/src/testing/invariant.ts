@@ -1,6 +1,6 @@
 // kairos/testing/invariant — finite column assertions and real Arbitrary.checkEffect property runner.
 
-import { Arbitrary, Effect } from "effect";
+import { Arbitrary, type Effect } from "effect";
 import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
 import type { World } from "../sim/world.ts";
 

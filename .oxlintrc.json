@@ -1,22 +1,63 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "import", "oxc"],
+  "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
   "jsPlugins": [
     {
       "name": "kairos",
       "specifier": "./packages/oxlint/src/plugin.ts"
     }
   ],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error",
+    "perf": "error",
+    "pedantic": "error"
+  },
   "ignorePatterns": ["node_modules", "dist"],
   "rules": {
     "typescript/consistent-type-assertions": ["error", { "assertionStyle": "never" }],
     "typescript/no-non-null-assertion": "error",
     "typescript/no-explicit-any": "error",
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/consistent-type-imports": ["error", { "prefer": "type-imports" }],
+    "typescript/prefer-readonly-parameter-types": "off",
+    "typescript/consistent-return": "off",
     "import/no-cycle": "error",
+    "import/max-dependencies": ["error", { "max": 18, "ignoreTypeImports": true }],
+    "max-lines": ["error", { "max": 400, "skipBlankLines": true, "skipComments": true }],
+    "max-lines-per-function": ["error", { "max": 100, "skipBlankLines": true, "skipComments": true }],
+    "max-depth": ["error", 3],
+    "complexity": ["error", 15],
+    "no-underscore-dangle": ["error", { "allow": ["_tag"] }],
+    "no-inline-comments": "off",
+    "max-classes-per-file": "off",
+    "no-bitwise": "off",
+    "no-continue": "off",
+    "no-plusplus": "off",
+    "radix": "off",
+    "unicorn/prefer-spread": "off",
+    "unicorn/no-new-array": "off",
+    "unicorn/no-useless-undefined": "off",
+    "unicorn/prefer-code-point": "off",
+    "unicorn/prefer-math-trunc": "off",
+    "unicorn/prefer-number-properties": "off",
+    "oxc/no-accumulating-spread": "error",
     "kairos/no-nondeterministic-sim": "error",
     "kairos/no-module-state-in-sim": "error",
     "kairos/no-nonfinite-in-sim": "error",
     "kairos/no-effect-in-hot-loop": "error",
     "kairos/no-domain-jargon": "error"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["**/*.test.ts"],
+      "rules": {
+        "max-lines": "off",
+        "max-lines-per-function": "off",
+        "max-depth": "off",
+        "complexity": "off",
+        "import/max-dependencies": "off"
+      }
+    }
+  ]
 }

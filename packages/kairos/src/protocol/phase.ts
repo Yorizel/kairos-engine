@@ -61,31 +61,29 @@ export function phaseMaskIntersects(a: PhaseMask, b: PhaseMask): boolean {
   return false;
 }
 
+const wordAt = (arr: ReadonlyArray<number> | undefined, i: number): number => arr?.[i] ?? 0;
+
+function unionOverflow(
+  ao: ReadonlyArray<number> | undefined,
+  bo: ReadonlyArray<number> | undefined,
+): number[] | undefined {
+  let trimmedLen = Math.max(ao?.length ?? 0, bo?.length ?? 0);
+  while (trimmedLen > 0 && ((wordAt(ao, trimmedLen - 1) | wordAt(bo, trimmedLen - 1)) >>> 0) === 0) {
+    trimmedLen -= 1;
+  }
+  if (trimmedLen === 0) return undefined;
+  const overflow = new Array<number>(trimmedLen).fill(0);
+  for (let i = 0; i < trimmedLen; i += 1) {
+    overflow[i] = (wordAt(ao, i) | wordAt(bo, i)) >>> 0;
+  }
+  return overflow;
+}
+
 export function phaseMaskUnion(a: PhaseMask, b: PhaseMask): PhaseMask {
   const lo = (a.lo | b.lo) >>> 0;
   const hi = (a.hi | b.hi) >>> 0;
-  const ao = a.overflow;
-  const bo = b.overflow;
-  if (ao === undefined && bo === undefined) {
-    return { lo, hi };
-  }
-  const maxLen = Math.max(ao?.length ?? 0, bo?.length ?? 0);
-  let trimmedLen = maxLen;
-  while (trimmedLen > 0) {
-    const word = ((ao?.[trimmedLen - 1] ?? 0) | (bo?.[trimmedLen - 1] ?? 0)) >>> 0;
-    if (word !== 0) {
-      break;
-    }
-    trimmedLen -= 1;
-  }
-  if (trimmedLen === 0) {
-    return { lo, hi };
-  }
-  const overflow = new Array<number>(trimmedLen).fill(0);
-  for (let i = 0; i < trimmedLen; i += 1) {
-    overflow[i] = ((ao?.[i] ?? 0) | (bo?.[i] ?? 0)) >>> 0;
-  }
-  return { lo, hi, overflow };
+  const overflow = unionOverflow(a.overflow, b.overflow);
+  return overflow === undefined ? { lo, hi } : { lo, hi, overflow };
 }
 
 export function phaseMaskEquals(a: PhaseMask, b: PhaseMask): boolean {

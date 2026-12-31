@@ -1,19 +1,25 @@
-// kairos/sim/room — Room Effect v4.2.1 Context.Service (Layer.sync + Schema.Defect causes) over 1 synchronous World.
+// kairos/sim/room — Room Effect v4.2.1 Context.Service (Layer.sync + branded Schema.TaggedError) over 1 synchronous World.
 
 import { Context, Effect, Layer, Predicate, Schema } from "effect";
 import type { EntityId } from "../protocol/ids.ts";
 import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
 import { makeWorld, type World, type WorldOptions } from "./world.ts";
 
-export class RoomStepError extends Schema.TaggedError<RoomStepError>()("RoomStepError", {
-  message: Schema.String,
-  cause: Schema.Defect(),
-}) {}
+export class RoomStepError extends Schema.TaggedError<RoomStepError, { readonly brand: unique symbol }>()(
+  "RoomStepError",
+  {
+    message: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {}
 
-export class RoomSpawnError extends Schema.TaggedError<RoomSpawnError>()("RoomSpawnError", {
-  message: Schema.String,
-  cause: Schema.Defect(),
-}) {}
+export class RoomSpawnError extends Schema.TaggedError<RoomSpawnError, { readonly brand: unique symbol }>()(
+  "RoomSpawnError",
+  {
+    message: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {}
 
 export interface RoomService {
   readonly world: World;

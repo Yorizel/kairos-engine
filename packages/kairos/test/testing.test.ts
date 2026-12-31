@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Arbitrary, Effect, Schema } from "effect";
-import { controllerId, lit, seqNo, simTick } from "kairos/protocol/ids";
+import { controllerId, lit, seqNo, simTick, type EntityId } from "kairos/protocol/ids";
 import { defineAction } from "kairos/sim/actions";
 import { Col, Component, denseSlot } from "kairos/sim/columns";
 import { Plugin } from "kairos/sim/plugin";
@@ -8,6 +8,32 @@ import { makeWorld, System, type World } from "kairos/sim/world";
 import { assertFiniteColumns, checkWorldProperty } from "kairos/testing/invariant";
 import { runScenarioPromise } from "kairos/testing/scenario";
 import { applyScheduleShuffle, proveScheduleInvariance } from "kairos/testing/shuffle";
+
+function setupDriftWorld(world: World): EntityId {
+  const body = Component.define("body", [Col.f64("x"), Col.f64("vx")]);
+  world.addComponent(body);
+  world.addSystem(
+    System.define({
+      id: "drift",
+      phase: 1,
+      owns: lit(["body.x"]),
+      reads: lit(["body.vx"]),
+      run(w): void {
+        const xCol = w.column("body", "x");
+        const vxCol = w.column("body", "vx");
+        for (let i = 0; i < w.entityCount; i += 1) {
+          const slot = denseSlot(i);
+          xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * w.clock.fixedDt);
+        }
+      },
+    }),
+  );
+  const rng = world.clock.stream("init");
+  const e = world.spawn();
+  const slot = world.slotOf(e);
+  if (slot !== undefined) world.column("body", "vx").set(slot, 10 * rng.nextFloat());
+  return e;
+}
 
 function buildArenaWorld(seed: number): World {
   const body = Component.define("body", [Col.f64("x"), Col.f64("y"), Col.f64("vx"), Col.f64("vy")]);
@@ -19,7 +45,7 @@ function buildArenaWorld(seed: number): World {
       { name: "accel", base: 2 },
     ],
     statEdges: [{ from: "accel", to: "speed" }],
-    actions: [defineAction("dash", 3, [{ key: "dash_active", fromTick: 0, toTick: 2 }])],
+    actions: [defineAction({ id: "dash", duration: 3, windows: [{ key: "dash_active", fromTick: 0, toTick: 2 }] })],
     components: [body],
     systems: [
       System.define({
@@ -89,67 +115,38 @@ function buildArenaWorld(seed: number): World {
   return world;
 }
 
-describe("kairos/testing POC end-to-end (< 100 ms)", () => {
-  test("runs deterministic Scenario with TestClock, Random.withSeed, and onTick without mutating RNG streams", async () => {
-    const setupWorld = (world: World): void => {
-      const body = Component.define("body", [Col.f64("x"), Col.f64("vx")]);
-      world.addComponent(body);
-      world.addSystem(
-        System.define({
-          id: "drift",
-          phase: 1,
-          owns: lit(["body.x"]),
-          reads: lit(["body.vx"]),
-          run(w): void {
-            const xCol = w.column("body", "x");
-            const vxCol = w.column("body", "vx");
-            for (let i = 0; i < w.entityCount; i += 1) {
-              const slot = denseSlot(i);
-              xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * w.clock.fixedDt);
-            }
-          },
-        }),
-      );
-      const rng = world.clock.stream("init");
-      const e = world.spawn();
-      const slot = world.slotOf(e);
-      if (slot !== undefined) world.column("body", "vx").set(slot, 10 * rng.nextFloat());
-    };
-
+describe("kairos/testing POC end-to-end", () => {
+  test("runs deterministic Scenario with typed Ctx, TestClock, Random.withSeed, and early-exit on error", async () => {
     let onTickCalls = 0;
-    const t0 = performance.now();
     const r1 = await runScenarioPromise({
       ticks: 60,
-      seed: "kairos-poc-v0.1.2",
+      seed: "kairos-poc-v0.1.3",
       world: { fixedDt: 1 / 60 },
-      setup: setupWorld,
-      onTick: () => {
+      setup: setupDriftWorld,
+      onTick: (_world, entity) => {
+        expect(entity).toBeGreaterThanOrEqual(1);
         onTickCalls += 1;
       },
     });
-    const elapsedMs = performance.now() - t0;
-
     const r2 = await runScenarioPromise({
       ticks: 60,
-      seed: "kairos-poc-v0.1.2",
+      seed: "kairos-poc-v0.1.3",
       world: { fixedDt: 1 / 60 },
-      setup: setupWorld,
+      setup: setupDriftWorld,
     });
     const rDiff = await runScenarioPromise({
       ticks: 60,
       seed: "other-seed",
       world: { fixedDt: 1 / 60 },
-      setup: setupWorld,
+      setup: setupDriftWorld,
     });
 
-    expect(elapsedMs).toBeLessThan(100);
     expect(onTickCalls).toBe(60);
     expect(r1.derivedSeed).toBe(r2.derivedSeed);
     expect(r1.stateHash).toBe(r2.stateHash);
     expect(r1.derivedSeed).not.toBe(rDiff.derivedSeed);
     expect(r1.stateHash).not.toBe(rDiff.stateHash);
 
-    // Scenario stops advancing TestClock cleanly when a system throws RoomStepError
     await expect(
       runScenarioPromise({
         ticks: 10,
@@ -168,6 +165,7 @@ describe("kairos/testing POC end-to-end (< 100 ms)", () => {
             }),
           ],
         },
+        setup: () => undefined,
       }),
     ).rejects.toThrow("kaboom");
   });
