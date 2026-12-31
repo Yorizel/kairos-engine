@@ -115,16 +115,3 @@ export function detHypot2(a: number, b: number): number {
   const s2 = ay / max;
   return max * Math.sqrt(s1 * s1 + s2 * s2);
 }
-
-export function detHypot3(a: number, b: number, c: number): number {
-  const ax = Math.abs(a);
-  const ay = Math.abs(b);
-  const az = Math.abs(c);
-  const max = Math.max(ax, ay, az);
-  if (max === 0) return 0;
-  if (!Number.isFinite(max)) return max;
-  const s1 = ax / max;
-  const s2 = ay / max;
-  const s3 = az / max;
-  return max * Math.sqrt(s1 * s1 + s2 * s2 + s3 * s3);
-}

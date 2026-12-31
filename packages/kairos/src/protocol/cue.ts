@@ -15,7 +15,6 @@ export interface CueBinding {
 export interface ContactConfirmed {
   readonly source: EntityId;
   readonly target?: EntityId;
-  readonly targets?: ReadonlyArray<EntityId>;
   readonly point: Vec3;
   readonly normal: Vec3;
   readonly key: string;

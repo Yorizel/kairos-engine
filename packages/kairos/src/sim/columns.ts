@@ -2,7 +2,7 @@
 
 import { lit } from "../protocol/ids.ts";
 
-export const COLUMN_KINDS = lit(["f32", "f64", "i32", "u32", "u16", "u8", "entity", "vec3"]);
+const COLUMN_KINDS = lit(["f32", "f64", "i32", "u32", "u16", "u8", "entity", "vec3"]);
 export type ColumnKind = (typeof COLUMN_KINDS)[number];
 
 export interface ColKindSpec<K extends ColumnKind = ColumnKind> {
@@ -50,12 +50,12 @@ export interface ComponentDef<Name extends string = string, Shape extends Compon
 declare const DenseSlotBrand: unique symbol;
 export type DenseSlot = number & { readonly [DenseSlotBrand]: "DenseSlot" };
 
-export function isDenseSlot(value: number): value is DenseSlot {
-  return Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+function isDenseSlot(value: number): value is DenseSlot {
+  return (value >>> 0) === value;
 }
 
 export function denseSlot(value: number): DenseSlot {
-  const normalized = Object.is(value, -0) ? 0 : value;
+  const normalized = value === 0 ? 0 : value;
   if (!isDenseSlot(normalized)) throw new RangeError(`Invalid DenseSlot: ${String(value)}`);
   return normalized;
 }
@@ -133,4 +133,14 @@ export const Transform = Component.define("transform", {
   y: Col.f64,
   z: Col.f64,
   yaw: Col.f64,
+});
+
+// Pure ECS visual identity & socket attachment components (zero `three`, 100% deterministic in StateHash & Prefab!).
+export const Visual = Component.define("visual", {
+  asset: Col.u16,
+});
+
+export const Attached = Component.define("attached", {
+  parent: Col.entity,
+  socket: Col.u8,
 });

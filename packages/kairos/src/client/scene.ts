@@ -1,26 +1,38 @@
-// kairos/client/scene — Genre-agnostic VisualPool (authored-rest generic parameter springs, ref-counted shared material restore, Sockets, u32 VisibilityMask),
-// VolumeOverlay (MeshBasicMaterial with fog: false so lighting/fog never distort overlay colors, +Z aligned), and declarative CuePresenter.
+// kairos/client/scene — First-party ECS 3D projector (`makeStage` reading Visual + Transform + Attached, replacing VisualPool),
+// declarative `CuePresenter` (focusEntity filter + `{ kind: "call", run }`), and cached-geometry `VolumeOverlay` (`MeshBasicMaterial({ fog: false })`, `setPose`, `setOpacity`).
 
+import { Predicate } from "effect";
 import {
+  AnimationMixer,
+  Box3,
   BoxGeometry,
   CapsuleGeometry,
   CircleGeometry,
+  Color,
   CylinderGeometry,
   DoubleSide,
+  Group,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
+  PointLight,
   RingGeometry,
+  SkinnedMesh,
   SphereGeometry,
+  Vector3,
+  type AnimationAction,
+  type AnimationClip,
   type BufferGeometry,
+  type Material,
   type Object3D,
   type Scene,
 } from "three/webgpu";
-import type { EntityId, SocketId } from "../protocol/ids.ts";
-import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
-import type { VolumeShape } from "../protocol/volume.ts";
+import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
+import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
+import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
 import type { CueQueue } from "../sim/_cues.ts";
-import type { CameraStack } from "./camera.ts";
+import { Attached, Transform, Visual } from "../sim/columns.ts";
+import type { World } from "../sim/world.ts";
+import type { CameraStack, SpringSpec } from "./camera.ts";
 import type { FxClock } from "./fx-clock.ts";
 
 export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
@@ -32,121 +44,194 @@ export interface VisualPose {
   readonly yaw: number;
 }
 
+export interface VisualAsset {
+  readonly id: string;
+  readonly url?: string;
+  readonly height?: number;
+  readonly clips?: Readonly<Record<string, string>>;
+  readonly sockets?: ReadonlyArray<string>;
+  readonly light?: { readonly color: number; readonly intensity: number; readonly range: number; readonly y: number };
+}
+
+export interface LoadedModel {
+  readonly scene: Object3D;
+  readonly animations: ReadonlyArray<AnimationClip>;
+}
+
+export interface StageOptions {
+  readonly scene: Scene;
+  readonly assets: ReadonlyArray<VisualAsset>;
+  readonly builders?: Readonly<Record<string, () => Object3D>>;
+  readonly load?: (url: string) => Promise<LoadedModel>;
+  readonly onLoadError?: (url: string, error: unknown) => void;
+  readonly clipOf?: (world: World, entity: EntityId) => string;
+}
+
+export interface Stage {
+  bind(world: World): void;
+  root(entity: EntityId): Object3D | undefined;
+  readonly size: number;
+  capture(): void;
+  project(alpha: number, dtOf?: (entity: EntityId) => number): void;
+  registerSubMesh(entity: EntityId, subMesh: Object3D, zoneBit: number): void;
+  setVisibilityMask(entity: EntityId, maskU32: number): void;
+  refreshMaterials(entity: EntityId): void;
+  setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay?: number): void;
+  stepPresentation(fxClock: FxClock): void;
+  dispose(): void;
+}
+
 interface ParamSpring {
   value: number;
   rest: number;
   decay: number;
 }
 
+interface EmissiveMaterial {
+  readonly emissive: Color;
+  emissiveIntensity: number;
+}
+
 interface SharedMaterialTrack {
+  readonly baseR: number;
+  readonly baseG: number;
+  readonly baseB: number;
+  readonly baseIsBlack: boolean;
   readonly baseIntensity: number;
   readonly deltas: Map<number, number>;
 }
 
-interface VisualEntry {
+interface StageEntry {
   readonly entity: EntityId;
-  readonly root: Object3D;
-  readonly sockets: Map<string, Object3D>;
+  readonly asset: number;
+  readonly root: Group;
+  readonly own: Set<{ dispose(): void }>;
+  readonly prev: { x: number; y: number; z: number; yaw: number };
   readonly subMeshes: Array<{ readonly obj: Object3D; readonly bit: number }>;
   readonly springs: Map<VisualParam, ParamSpring>;
-  readonly restScaleX: number;
-  readonly restScaleY: number;
-  readonly restScaleZ: number;
-  materials: ReadonlyArray<MeshStandardMaterial> | undefined;
+  readonly actions: Map<string, AnimationAction>;
+  mixer: AnimationMixer | undefined;
+  clip: string;
+  parent: number;
   baseY: number;
+  materials: ReadonlyArray<EmissiveMaterial>;
 }
 
-export interface VisualPool {
-  attach(entity: EntityId, root: Object3D): void;
-  detach(entity: EntityId): void;
-  get(entity: EntityId): Object3D | undefined;
-  setTransform(entity: EntityId, pose: VisualPose): void;
-  syncFromSnapshot(snapshot: ReadonlySnapshot): void;
-  registerSocket(entity: EntityId, socket: SocketId, anchor: Object3D): void;
-  attachToSocket(entity: EntityId, socket: SocketId, child: Object3D): void;
-  registerSubMesh(entity: EntityId, subMesh: Object3D, zoneBit: number): void;
-  setVisibilityMask(entity: EntityId, maskU32: number): void;
-  refreshMaterials(entity: EntityId): void;
-  setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay?: number): void;
-  stepPresentation(fxClock: FxClock, frameDtSec: number): void;
-  dispose(): void;
+const VISUAL_QUERY = { all: [Visual, Transform] };
+
+function isEmissiveMaterial(mat: unknown): mat is EmissiveMaterial {
+  return Predicate.isObject(mat) && mat.emissive instanceof Color && typeof mat.emissiveIntensity === "number";
 }
 
-function collectStandardMaterials(root: Object3D): MeshStandardMaterial[] {
-  const seen = new Set<MeshStandardMaterial>();
+function collectEmissiveMaterials(root: Object3D): EmissiveMaterial[] {
+  const seen = new Set<EmissiveMaterial>();
   root.traverse((node) => {
-    if (node instanceof Mesh && node.material instanceof MeshStandardMaterial) seen.add(node.material);
+    if (!(node instanceof Mesh)) return;
+    const mat: unknown = node.material;
+    if (Array.isArray(mat)) {
+      for (const item of mat) {
+        if (isEmissiveMaterial(item)) seen.add(item);
+      }
+    } else if (isEmissiveMaterial(mat)) {
+      seen.add(mat);
+    }
   });
   return Array.from(seen);
 }
 
+function cloneMaterialInstance(mat: Material, own: Set<{ dispose(): void }>): Material {
+  const cloned = mat.clone();
+  own.add(cloned);
+  return cloned;
+}
+
+function cloneEntryMaterials(obj: Object3D, own: Set<{ dispose(): void }>): void {
+  obj.traverse((node) => {
+    if (node instanceof SkinnedMesh) own.add(node.skeleton);
+    if (!(node instanceof Mesh)) return;
+    const mat = node.material;
+    if (Array.isArray(mat)) {
+      node.material = mat.map((item) => cloneMaterialInstance(item, own));
+    } else {
+      node.material = cloneMaterialInstance(mat, own);
+    }
+  });
+}
+
+function collectOwnedResources(obj: Object3D, own: Set<{ dispose(): void }>): void {
+  obj.traverse((node) => {
+    if (!(node instanceof Mesh)) return;
+    own.add(node.geometry);
+    const mat = node.material;
+    if (Array.isArray(mat)) {
+      for (const item of mat) own.add(item);
+    } else {
+      own.add(mat);
+    }
+  });
+}
+
+function createSharedMaterialTrack(mat: EmissiveMaterial): SharedMaterialTrack {
+  const { r: baseR, g: baseG, b: baseB } = mat.emissive;
+  return {
+    baseR,
+    baseG,
+    baseB,
+    baseIsBlack: baseR <= 0 && baseG <= 0 && baseB <= 0,
+    baseIntensity: mat.emissiveIntensity,
+    deltas: new Map<number, number>(),
+  };
+}
+
 function setMaterialEmissiveDelta(
-  sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>,
-  mat: MeshStandardMaterial,
+  sharedMats: WeakMap<EmissiveMaterial, SharedMaterialTrack>,
+  mat: EmissiveMaterial,
   entity: EntityId,
   delta: number,
 ): void {
-  let track = sharedMats.get(mat);
-  if (track === undefined) {
-    track = { baseIntensity: mat.emissiveIntensity, deltas: new Map<number, number>() };
-    sharedMats.set(mat, track);
-  }
-  if (delta === 0) track.deltas.delete(entity);
+  const existing = sharedMats.get(mat);
+  if (existing === undefined && delta <= 0) return;
+  const track = existing ?? createSharedMaterialTrack(mat);
+  sharedMats.set(mat, track);
+  if (delta <= 0) track.deltas.delete(entity);
   else track.deltas.set(entity, delta);
 
-  let maxDelta = 0;
-  for (const d of track.deltas.values()) {
-    if (d > maxDelta) maxDelta = d;
+  if (track.deltas.size === 0) {
+    mat.emissive.setRGB(track.baseR, track.baseG, track.baseB);
+    mat.emissiveIntensity = track.baseIntensity;
+    sharedMats.delete(mat);
+    return;
   }
-  mat.emissiveIntensity = track.baseIntensity + maxDelta;
-  if (track.deltas.size === 0) sharedMats.delete(mat);
+  const maxDelta = Array.from(track.deltas.values()).reduce((best, d) => (d > best ? d : best), 0);
+  if (track.baseIsBlack) {
+    mat.emissive.setRGB(1, 1, 1);
+    mat.emissiveIntensity = maxDelta;
+  } else {
+    mat.emissiveIntensity = track.baseIntensity + maxDelta;
+  }
 }
 
 function applyParamValue(
-  sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>,
-  entry: VisualEntry,
+  sharedMats: WeakMap<EmissiveMaterial, SharedMaterialTrack>,
+  entry: StageEntry,
   param: VisualParam,
   value: number,
 ): void {
   switch (param) {
-    case "scaleX":
-      entry.root.scale.x = value;
-      return;
-    case "scaleY":
-      entry.root.scale.y = value;
-      return;
-    case "scaleZ":
-      entry.root.scale.z = value;
-      return;
-    case "offsetY":
-      entry.root.position.y = entry.baseY + value;
-      return;
+    case "scaleX": entry.root.scale.x = value; return;
+    case "scaleY": entry.root.scale.y = value; return;
+    case "scaleZ": entry.root.scale.z = value; return;
+    case "offsetY": entry.root.position.y = entry.baseY + value; return;
     case "emissive":
-      entry.materials ??= collectStandardMaterials(entry.root);
       for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, value);
   }
 }
 
-function restForEntryParam(entry: VisualEntry, param: VisualParam): number {
-  switch (param) {
-    case "scaleX":
-      return entry.restScaleX;
-    case "scaleY":
-      return entry.restScaleY;
-    case "scaleZ":
-      return entry.restScaleZ;
-    case "offsetY":
-    case "emissive":
-      return 0;
-  }
+function restForParam(param: VisualParam): number {
+  return param === "scaleX" || param === "scaleY" || param === "scaleZ" ? 1 : 0;
 }
 
-function restoreAllSprings(sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>, entry: VisualEntry): void {
-  for (const [param, sp] of entry.springs) applyParamValue(sharedMats, entry, param, sp.rest);
-  entry.springs.clear();
-}
-
-function stepEntrySprings(sharedMats: WeakMap<MeshStandardMaterial, SharedMaterialTrack>, entry: VisualEntry, dt: number): void {
+function stepEntrySprings(sharedMats: WeakMap<EmissiveMaterial, SharedMaterialTrack>, entry: StageEntry, dt: number): void {
   for (const [param, sp] of entry.springs) {
     sp.value = sp.rest + (sp.value - sp.rest) * Math.exp(-sp.decay * dt);
     if (Math.abs(sp.value - sp.rest) < 1e-3) {
@@ -158,76 +243,247 @@ function stepEntrySprings(sharedMats: WeakMap<MeshStandardMaterial, SharedMateri
   }
 }
 
-export function makeVisualPool(scene: Scene): VisualPool {
-  const entries = new Map<number, VisualEntry>();
-  const sharedMats = new WeakMap<MeshStandardMaterial, SharedMaterialTrack>();
+function normalizeHeight(model: Object3D, height: number): void {
+  // Refresh world/skeleton matrices first so SkeletonUtils.clone bindMatrixInverse is up to date!
+  model.updateMatrixWorld(true);
+  const box = new Box3().setFromObject(model);
+  const size = box.getSize(new Vector3());
+  const center = box.getCenter(new Vector3());
+  const s = height / Math.max(0.01, size.y);
+  model.scale.multiplyScalar(s);
+  model.position.set(-center.x * s, -box.min.y * s, -center.z * s);
+}
+
+const lerpYaw = (a: number, b: number, t: number): number => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * t;
+
+function playClip(entry: StageEntry, key: string): void {
+  const next = entry.actions.get(key);
+  if (next === undefined || entry.clip === key) return;
+  entry.actions.get(entry.clip)?.fadeOut(0.12);
+  next.reset().fadeIn(0.12).play();
+  entry.clip = key;
+}
+
+function tryReadAttached(world: World): { readonly parent: ReturnType<World["read"]>; readonly socket: ReturnType<World["read"]> } | undefined {
+  try {
+    return { parent: world.read(Attached.fields.parent), socket: world.read(Attached.fields.socket) };
+  } catch {
+    return undefined;
+  }
+}
+
+export function makeStage(options: StageOptions): Stage {
+  const entries = new Map<EntityId, StageEntry>();
+  const cache = new Map<string, Promise<LoadedModel>>();
+  const sharedMats = new WeakMap<EmissiveMaterial, SharedMaterialTrack>();
+  const ref: { world?: World } = {};
+
+  const loadOnce = (url: string): Promise<LoadedModel> => {
+    const existing = cache.get(url);
+    if (existing !== undefined) return existing;
+    if (options.load === undefined) throw new RangeError(`StageOptions.load is required to load GLB "${url}"`);
+    const pending = options.load(url).catch((err: unknown) => {
+      cache.delete(url);
+      throw err;
+    });
+    cache.set(url, pending);
+    return pending;
+  };
+
+  function rescanMaterials(entry: StageEntry): void {
+    for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, 0);
+    entry.materials = collectEmissiveMaterials(entry.root);
+    const activeEmissive = entry.springs.get("emissive");
+    if (activeEmissive !== undefined) {
+      for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, activeEmissive.value);
+    }
+  }
+
+  function dropEntry(id: EntityId, entry: StageEntry): void {
+    for (const [param, sp] of entry.springs) applyParamValue(sharedMats, entry, param, sp.rest);
+    entry.springs.clear();
+    entry.mixer?.stopAllAction();
+    entry.root.removeFromParent();
+    // Only dispose per-entity owned resources; shared cached GLB geometries remain alive!
+    for (const d of entry.own) d.dispose();
+    entries.delete(id);
+  }
+
+  async function fillGlb(entry: StageEntry, assetDef: VisualAsset, alive: () => boolean): Promise<void> {
+    if (assetDef.url === undefined) return;
+    try {
+      const [model, ...clips] = await Promise.all([
+        loadOnce(assetDef.url),
+        ...Object.entries(assetDef.clips ?? {}).map(async ([key, url]) => ({ key, loaded: await loadOnce(url) })),
+      ]);
+      if (!alive()) return;
+      const obj = cloneSkinned(model.scene);
+      if (assetDef.height !== undefined) normalizeHeight(obj, assetDef.height);
+      cloneEntryMaterials(obj, entry.own);
+      entry.root.add(obj);
+      rescanMaterials(entry);
+      if (clips.length === 0) return;
+      entry.mixer = new AnimationMixer(obj);
+      for (const { key, loaded } of clips) {
+        const first = loaded.animations[0];
+        if (first !== undefined) entry.actions.set(key, entry.mixer.clipAction(first));
+      }
+    } catch (error: unknown) {
+      options.onLoadError?.(assetDef.url, error);
+    }
+  }
+
+  function spawnEntry(id: EntityId, assetIndex: number): StageEntry {
+    const assetDef = options.assets[assetIndex - 1];
+    const root = new Group();
+    const entry: StageEntry = {
+      entity: id,
+      asset: assetIndex,
+      root,
+      own: new Set(),
+      prev: { x: 0, y: 0, z: 0, yaw: 0 },
+      subMeshes: [],
+      springs: new Map(),
+      actions: new Map(),
+      mixer: undefined,
+      clip: "",
+      parent: 0,
+      baseY: 0,
+      materials: [],
+    };
+    entries.set(id, entry);
+    options.scene.add(root);
+    if (assetDef === undefined) return entry;
+    const built = assetDef.url === undefined ? options.builders?.[assetDef.id]?.() : undefined;
+    if (built !== undefined) {
+      collectOwnedResources(built, entry.own);
+      root.add(built);
+    }
+    if (assetDef.light !== undefined) {
+      const light = new PointLight(assetDef.light.color, assetDef.light.intensity, assetDef.light.range);
+      light.position.y = assetDef.light.y;
+      root.add(light);
+    }
+    entry.materials = collectEmissiveMaterials(root);
+    void fillGlb(entry, assetDef, () => entries.get(id) === entry);
+    return entry;
+  }
+
+  function attachEntryToSocket(entry: StageEntry, parentId: number, socketRow: number): boolean {
+    if (!isEntityId(parentId)) return false;
+    const parentEntry = entries.get(entityId(parentId));
+    if (parentEntry === undefined) return false;
+    const socketName = options.assets[parentEntry.asset - 1]?.sockets?.[socketRow];
+    const anchor = socketName === undefined ? undefined : parentEntry.root.getObjectByName(socketName);
+    if (anchor === undefined) return false;
+    if (entry.root.parent !== anchor) {
+      anchor.add(entry.root);
+      entry.baseY = 0;
+      const oy = entry.springs.get("offsetY")?.value ?? 0;
+      entry.root.position.set(0, oy, 0);
+      entry.root.rotation.set(0, 0, 0);
+    }
+    entry.parent = parentId;
+    return true;
+  }
+
+  interface ProjectContext {
+    readonly world: World;
+    readonly asset: ReturnType<World["read"]>;
+    readonly x: ReturnType<World["read"]>;
+    readonly y: ReturnType<World["read"]>;
+    readonly z: ReturnType<World["read"]>;
+    readonly yaw: ReturnType<World["read"]>;
+    readonly attached: { readonly parent: ReturnType<World["read"]>; readonly socket: ReturnType<World["read"]> } | undefined;
+    readonly alpha: number;
+    readonly dtOf: ((entity: EntityId) => number) | undefined;
+  }
+
+  function projectOne(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number): void {
+    const assetIdx = ctx.asset.get(slot);
+    if (assetIdx === 0) return;
+    const existing = entries.get(id);
+    const entry = existing ?? spawnEntry(id, assetIdx);
+    if (existing === undefined) {
+      entry.prev.x = ctx.x.get(slot);
+      entry.prev.y = ctx.y.get(slot);
+      entry.prev.z = ctx.z.get(slot);
+      entry.prev.yaw = ctx.yaw.get(slot);
+    }
+    const didAttach =
+      ctx.attached !== undefined &&
+      ctx.world.has(id, Attached) &&
+      attachEntryToSocket(entry, ctx.attached.parent.get(slot), ctx.attached.socket.get(slot));
+    if (!didAttach) {
+      if (entry.parent !== 0) {
+        options.scene.add(entry.root);
+        entry.parent = 0;
+      }
+      const p = entry.prev;
+      const iy = p.y + (ctx.y.get(slot) - p.y) * ctx.alpha;
+      entry.baseY = iy;
+      const oy = entry.springs.get("offsetY")?.value ?? 0;
+      entry.root.position.set(p.x + (ctx.x.get(slot) - p.x) * ctx.alpha, iy + oy, p.z + (ctx.z.get(slot) - p.z) * ctx.alpha);
+      entry.root.rotation.y = lerpYaw(p.yaw, ctx.yaw.get(slot), ctx.alpha);
+    }
+    if (options.clipOf !== undefined && entry.mixer !== undefined) playClip(entry, options.clipOf(ctx.world, id));
+    if (ctx.dtOf !== undefined && entry.mixer !== undefined) entry.mixer.update(ctx.dtOf(id));
+  }
 
   return {
-    attach(entity: EntityId, root: Object3D): void {
-      this.detach(entity);
-      scene.add(root);
-      entries.set(entity, {
-        entity,
-        root,
-        sockets: new Map(),
-        subMeshes: [],
-        springs: new Map(),
-        restScaleX: root.scale.x,
-        restScaleY: root.scale.y,
-        restScaleZ: root.scale.z,
-        materials: undefined,
-        baseY: root.position.y,
-      });
+    bind(nextWorld: World): void {
+      for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
+      ref.world = nextWorld;
     },
-    detach(entity: EntityId): void {
-      const existing = entries.get(entity);
-      if (existing === undefined) return;
-      restoreAllSprings(sharedMats, existing);
-      scene.remove(existing.root);
-      entries.delete(entity);
-    },
-    get: (entity) => entries.get(entity)?.root,
-    setTransform(entity, pose): void {
-      const entry = entries.get(entity);
-      if (entry === undefined) return;
-      entry.baseY = pose.y;
-      const oy = entry.springs.get("offsetY")?.value ?? 0;
-      entry.root.position.set(pose.x, pose.y + oy, pose.z);
-      entry.root.rotation.y = pose.yaw;
-    },
-    syncFromSnapshot(snapshot): void {
-      const xs = snapshot.columns["transform.x"];
-      const ys = snapshot.columns["transform.y"];
-      const zs = snapshot.columns["transform.z"];
-      const yaws = snapshot.columns["transform.yaw"];
-      if (xs === undefined || ys === undefined || zs === undefined || yaws === undefined) return;
-      for (let i = 0; i < snapshot.entityCount; i += 1) {
-        const entry = entries.get(snapshot.entities.get(i));
+    root: (id) => entries.get(id)?.root,
+    get size(): number { return entries.size; },
+    capture(): void {
+      const w = ref.world;
+      if (w === undefined) return;
+      const x = w.read(Transform.fields.x);
+      const y = w.read(Transform.fields.y);
+      const z = w.read(Transform.fields.z);
+      const yaw = w.read(Transform.fields.yaw);
+      const q = w.query(VISUAL_QUERY);
+      for (let i = 0; i < q.count; i += 1) {
+        const entry = entries.get(q.entityAt(i));
         if (entry === undefined) continue;
-        const y = ys.get(i);
-        entry.baseY = y;
-        const oy = entry.springs.get("offsetY")?.value ?? 0;
-        entry.root.position.set(xs.get(i), y + oy, zs.get(i));
-        entry.root.rotation.y = yaws.get(i);
+        const s = q.slotAt(i);
+        entry.prev.x = x.get(s);
+        entry.prev.y = y.get(s);
+        entry.prev.z = z.get(s);
+        entry.prev.yaw = yaw.get(s);
       }
     },
-    registerSocket(entity, socket, anchor): void {
-      const entry = entries.get(entity);
-      if (entry === undefined) throw new RangeError(`Unknown visual entity: ${String(entity)}`);
-      entry.sockets.set(socket, anchor);
-    },
-    attachToSocket(entity, socket, child): void {
-      const anchor = entries.get(entity)?.sockets.get(socket);
-      if (anchor === undefined) throw new RangeError(`Unknown socket "${socket}" on visual entity ${String(entity)}`);
-      anchor.add(child);
+    project(alpha: number, dtOf?: (entity: EntityId) => number): void {
+      const w = ref.world;
+      if (w === undefined) return;
+      const ctx: ProjectContext = {
+        world: w,
+        asset: w.read(Visual.fields.asset),
+        x: w.read(Transform.fields.x),
+        y: w.read(Transform.fields.y),
+        z: w.read(Transform.fields.z),
+        yaw: w.read(Transform.fields.yaw),
+        attached: tryReadAttached(w),
+        alpha,
+        dtOf,
+      };
+      for (const [id, entry] of Array.from(entries)) {
+        const s = w.slotOf(id);
+        if (s === undefined || !w.has(id, Visual) || ctx.asset.get(s) !== entry.asset) dropEntry(id, entry);
+      }
+      const q = w.query(VISUAL_QUERY);
+      for (let i = 0; i < q.count; i += 1) projectOne(ctx, q.entityAt(i), q.slotAt(i));
     },
     registerSubMesh(entity, subMesh, zoneBit): void {
       const entry = entries.get(entity);
-      if (entry === undefined) throw new RangeError(`Unknown visual entity: ${String(entity)}`);
+      if (entry === undefined) throw new RangeError(`Unknown stage entity: ${String(entity)}`);
       if (!Number.isInteger(zoneBit) || zoneBit < 0 || zoneBit > 31) {
         throw new RangeError(`Invalid visibility zoneBit: ${String(zoneBit)}`);
       }
       entry.subMeshes.push({ obj: subMesh, bit: zoneBit });
+      rescanMaterials(entry);
     },
     setVisibilityMask(entity, maskU32): void {
       const entry = entries.get(entity);
@@ -236,15 +492,7 @@ export function makeVisualPool(scene: Scene): VisualPool {
     },
     refreshMaterials(entity): void {
       const entry = entries.get(entity);
-      if (entry === undefined) return;
-      if (entry.materials !== undefined) {
-        for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, 0);
-      }
-      entry.materials = collectStandardMaterials(entry.root);
-      const activeEmissive = entry.springs.get("emissive");
-      if (activeEmissive !== undefined) {
-        for (const mat of entry.materials) setMaterialEmissiveDelta(sharedMats, mat, entry.entity, activeEmissive.value);
-      }
+      if (entry !== undefined) rescanMaterials(entry);
     },
     setParamSpring(entity, param, peak, decay = 16): void {
       if (!Number.isFinite(peak) || !Number.isFinite(decay) || decay < 0) {
@@ -252,15 +500,18 @@ export function makeVisualPool(scene: Scene): VisualPool {
       }
       const entry = entries.get(entity);
       if (entry === undefined) return;
-      const rest = restForEntryParam(entry, param);
+      const rest = restForParam(param);
       entry.springs.set(param, { value: peak, rest, decay });
       applyParamValue(sharedMats, entry, param, peak);
     },
-    stepPresentation(fxClock: FxClock, frameDtSec: number): void {
-      for (const entry of entries.values()) stepEntrySprings(sharedMats, entry, fxClock.entityDt(entry.entity, frameDtSec));
+    stepPresentation(fxClock: FxClock): void {
+      for (const entry of entries.values()) {
+        if (entry.springs.size === 0) continue;
+        stepEntrySprings(sharedMats, entry, fxClock.entityDt(entry.entity));
+      }
     },
     dispose(): void {
-      for (const entry of Array.from(entries.values())) this.detach(entry.entity);
+      for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
       entries.clear();
     },
   };
@@ -269,57 +520,83 @@ export function makeVisualPool(scene: Scene): VisualPool {
 export type CueVisualAction =
   | { readonly kind: "paramSpring"; readonly on: "source" | "target"; readonly param: VisualParam; readonly peak: number; readonly decay?: number }
   | { readonly kind: "timeScale"; readonly on: "global" | "source" | "target"; readonly scale: number; readonly durationSec: number }
-  | { readonly kind: "cameraWave"; readonly amplitude: number; readonly frequencyHz: number; readonly decay: number };
+  | { readonly kind: "cameraWave"; readonly amplitude: number; readonly frequencyHz: number; readonly decay: number; readonly onlyFocus?: boolean }
+  | { readonly kind: "cameraSpring"; readonly spec: SpringSpec; readonly onlyFocus?: boolean }
+  | { readonly kind: "call"; readonly run: (cues: CueQueue, index: number) => void };
 
 export interface CuePresenterTargets {
-  readonly visuals: VisualPool;
+  readonly stage?: Stage;
   readonly fxClock?: FxClock;
   readonly camera?: CameraStack;
+  readonly focusEntity?: () => EntityId | 0;
 }
 
 export interface CuePresenter {
-  present(cues: CueQueue, snapshot: ReadonlySnapshot): number;
+  present(cues: CueQueue): number;
+}
+
+function matchesFocus(source: EntityId, target: EntityId | 0, onlyFocus: boolean | undefined, focusEntity: (() => EntityId | 0) | undefined): boolean {
+  if (onlyFocus !== true || focusEntity === undefined) return true;
+  const focused = focusEntity();
+  return focused !== 0 && (source === focused || target === focused);
+}
+
+function runCameraCueAction(
+  action: Extract<CueVisualAction, { readonly kind: "cameraWave" | "cameraSpring" }>,
+  source: EntityId,
+  target: EntityId | 0,
+  targets: CuePresenterTargets,
+): boolean {
+  if (targets.camera === undefined || !matchesFocus(source, target, action.onlyFocus, targets.focusEntity)) return false;
+  if (action.kind === "cameraWave") targets.camera.addWave(action);
+  else targets.camera.addSpringOffset(action.spec);
+  return true;
 }
 
 function runCueVisualAction(
   action: CueVisualAction,
-  source: EntityId,
-  target: EntityId | 0,
+  cues: CueQueue,
+  index: number,
   targets: CuePresenterTargets,
-): void {
-  if (action.kind === "paramSpring") {
-    const entity = action.on === "source" ? source : target;
-    if (entity !== 0) targets.visuals.setParamSpring(entity, action.param, action.peak, action.decay);
-  } else if (action.kind === "timeScale" && targets.fxClock !== undefined) {
-    if (action.on === "global") targets.fxClock.setGlobalScale(action.scale, action.durationSec);
-    else {
-      const entity = action.on === "source" ? source : target;
-      if (entity !== 0) targets.fxClock.setEntityScale(entity, action.scale, action.durationSec);
-    }
-  } else if (action.kind === "cameraWave" && targets.camera !== undefined) {
-    targets.camera.addWave({ amplitude: action.amplitude, frequencyHz: action.frequencyHz, decay: action.decay });
+): boolean {
+  if (action.kind === "call") {
+    action.run(cues, index);
+    return true;
   }
+  const source = cues.sourceAt(index);
+  const target = cues.targetAt(index);
+  if (action.kind === "cameraWave" || action.kind === "cameraSpring") return runCameraCueAction(action, source, target, targets);
+  if (action.kind === "timeScale" && action.on === "global") {
+    targets.fxClock?.setGlobalScale(action.scale, action.durationSec);
+    return targets.fxClock !== undefined;
+  }
+  const entity = action.on === "source" ? source : target;
+  if (entity === 0) return false;
+  if (action.kind === "paramSpring") {
+    if (targets.stage === undefined) return false;
+    targets.stage.setParamSpring(entity, action.param, action.peak, action.decay);
+    return true;
+  }
+  targets.fxClock?.setEntityScale(entity, action.scale, action.durationSec);
+  return targets.fxClock !== undefined;
 }
 
 export function makeCuePresenter(
   table: Readonly<Record<string, ReadonlyArray<CueVisualAction>>>,
   targets: CuePresenterTargets,
 ): CuePresenter {
+  const actionsByCue = new Map(Object.entries(table));
   return {
-    present(cues: CueQueue, snapshot: ReadonlySnapshot): number {
-      targets.visuals.syncFromSnapshot(snapshot);
-      let applied = 0;
+    present(cues: CueQueue): number {
+      const applied = { count: 0 };
       for (let i = 0; i < cues.count; i += 1) {
-        const actions = table[cues.cueIdAt(i)];
+        const actions = actionsByCue.get(cues.cueIdAt(i));
         if (actions === undefined) continue;
-        const source = cues.sourceAt(i);
-        const target = cues.targetAt(i);
         for (const action of actions) {
-          runCueVisualAction(action, source, target, targets);
-          applied += 1;
+          if (runCueVisualAction(action, cues, i, targets)) applied.count += 1;
         }
       }
-      return applied;
+      return applied.count;
     },
   };
 }
@@ -342,36 +619,53 @@ export type OverlayScale = number | { readonly x: number; readonly y: number; re
 export interface VolumeOverlay {
   show(spec: VolumeOverlaySpec): void;
   setPose(id: string, pose: VisualPose, scale?: OverlayScale): void;
+  setOpacity(id: string, opacity: number): void;
   hide(id: string): void;
   clear(): void;
+  dispose(): void;
   readonly activeCount: number;
 }
 
+function shapeCacheKey(shape: VolumeShape): string {
+  switch (shape.shape) {
+    case "sphere": return `sphere:${String(shape.radius)}`;
+    case "cylinder": return `cyl:${String(shape.radius)}:${String(shape.halfHeight)}`;
+    case "annulus": return `ann:${String(shape.innerRadius)}:${String(shape.outerRadius)}:${String(shape.halfHeight)}`;
+    case "obb": return `obb:${String(shape.halfX)}:${String(shape.halfY)}:${String(shape.halfZ)}`;
+    case "corridor": return `cor:${String(shape.length)}:${String(shape.halfWidth)}:${String(shape.halfHeight)}`;
+    case "cone": return `cone:${String(shape.radius)}:${String(shape.halfAngleRad)}:${String(shape.halfHeight)}`;
+    case "capsule": return `cap:${String(shape.radius)}:${String(shape.halfHeight)}:${String(shape.pitch)}`;
+  }
+}
+
+const clampDim = (v: number): number => Math.min(1e15, Math.max(1e-4, v));
+
 function geometryForShape(shape: VolumeShape): BufferGeometry {
   switch (shape.shape) {
-    case "sphere":
-      return new SphereGeometry(shape.radius, 24, 16);
-    case "cylinder":
-      return new CylinderGeometry(shape.radius, shape.radius, shape.halfHeight * 2, 24);
+    case "sphere": return new SphereGeometry(clampDim(shape.radius), 24, 16);
+    case "cylinder": return new CylinderGeometry(clampDim(shape.radius), clampDim(shape.radius), clampDim(shape.halfHeight) * 2, 24);
     case "annulus": {
-      const g = new RingGeometry(shape.innerRadius, shape.outerRadius, 32);
+      const inner = clampDim(shape.innerRadius);
+      const outer = Math.max(inner + 1e-4, clampDim(shape.outerRadius));
+      const g = new RingGeometry(inner, outer, 32);
       g.rotateX(-Math.PI / 2);
       return g;
     }
-    case "obb":
-      return new BoxGeometry(shape.halfX * 2, shape.halfY * 2, shape.halfZ * 2);
+    case "obb": return new BoxGeometry(clampDim(shape.halfX) * 2, clampDim(shape.halfY) * 2, clampDim(shape.halfZ) * 2);
     case "corridor": {
-      const g = new BoxGeometry(shape.halfWidth * 2, shape.halfHeight * 2, shape.length);
-      g.translate(0, 0, shape.length / 2);
+      const len = clampDim(shape.length);
+      const g = new BoxGeometry(clampDim(shape.halfWidth) * 2, clampDim(shape.halfHeight) * 2, len);
+      g.translate(0, 0, len / 2);
       return g;
     }
     case "cone": {
-      const g = new CircleGeometry(shape.radius, 24, -Math.PI / 2 - shape.halfAngleRad, shape.halfAngleRad * 2);
+      const half = Math.max(1e-4, Math.min(Math.PI, shape.halfAngleRad));
+      const g = new CircleGeometry(clampDim(shape.radius), 24, -Math.PI / 2 - half, half * 2);
       g.rotateX(-Math.PI / 2);
       return g;
     }
     case "capsule": {
-      const g = new CapsuleGeometry(shape.radius, shape.halfHeight * 2, 8, 16);
+      const g = new CapsuleGeometry(clampDim(shape.radius), clampDim(shape.halfHeight) * 2, 8, 16);
       g.rotateX(shape.pitch);
       return g;
     }
@@ -389,20 +683,57 @@ function validateOverlayScale(scale: OverlayScale | undefined): void {
   }
 }
 
-function applyOverlayScale(mesh: Mesh, scale: OverlayScale | undefined): void {
-  if (scale === undefined) return;
-  if (typeof scale === "number") mesh.scale.set(scale, scale, scale);
-  else mesh.scale.set(scale.x, scale.y, scale.z);
+function assertFinitePose(pose: VisualPose): void {
+  if (!Number.isFinite(pose.x) || !Number.isFinite(pose.y) || !Number.isFinite(pose.z) || !Number.isFinite(pose.yaw)) {
+    throw new RangeError("Overlay pose coordinates must be finite");
+  }
+}
+
+function assertValidOpacity(opacity: number): void {
+  if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+    throw new RangeError(`Invalid overlay opacity: ${String(opacity)}`);
+  }
+}
+
+const MAX_OVERLAY_GEOM_CACHE = 64;
+
+function evictUnusedGeoms(geomCache: Map<string, { readonly geom: BufferGeometry; refs: number }>): void {
+  for (const [k, entry] of geomCache) {
+    if (entry.refs !== 0) continue;
+    entry.geom.dispose();
+    geomCache.delete(k);
+    if (geomCache.size < MAX_OVERLAY_GEOM_CACHE) return;
+  }
 }
 
 export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
-  const overlays = new Map<string, { readonly mesh: Mesh; readonly elevationY: number }>();
+  const overlays = new Map<string, { readonly mesh: Mesh; readonly material: MeshBasicMaterial; readonly key: string; readonly elevationY: number }>();
+  const geomCache = new Map<string, { readonly geom: BufferGeometry; refs: number }>();
+
+  function acquireGeometry(shape: VolumeShape): { readonly key: string; readonly geom: BufferGeometry } {
+    const key = shapeCacheKey(shape);
+    const existing = geomCache.get(key);
+    if (existing !== undefined) {
+      existing.refs += 1;
+      return { key, geom: existing.geom };
+    }
+    if (geomCache.size >= MAX_OVERLAY_GEOM_CACHE) evictUnusedGeoms(geomCache);
+    const created = geometryForShape(shape);
+    geomCache.set(key, { geom: created, refs: 1 });
+    return { key, geom: created };
+  }
 
   return {
     show(spec): void {
+      if (!isValidVolumeShape(spec.shape)) throw new RangeError(`Invalid overlay VolumeShape "${spec.shape.shape}"`);
+      assertFinitePose(spec.pose);
+      assertValidOpacity(spec.style.opacity);
+      if (!Number.isInteger(spec.style.color) || spec.style.color < 0 || spec.style.color > 0xffffff) {
+        throw new RangeError(`Invalid overlay color: ${String(spec.style.color)}`);
+      }
+      const elevationY = spec.style.elevationY ?? 0.04;
+      if (!Number.isFinite(elevationY)) throw new RangeError(`Invalid overlay elevationY: ${String(elevationY)}`);
       this.hide(spec.id);
-      const geom = geometryForShape(spec.shape);
-      // MeshBasicMaterial with fog: false guarantees scene lighting/fog NEVER distort overlay colors!
       const mat = new MeshBasicMaterial({
         color: spec.style.color,
         opacity: spec.style.opacity,
@@ -411,37 +742,47 @@ export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
         fog: false,
         side: DoubleSide,
       });
-      const elevationY = spec.style.elevationY ?? 0.04;
+      const { key, geom } = acquireGeometry(spec.shape);
       const mesh = new Mesh(geom, mat);
       mesh.position.set(spec.pose.x, spec.pose.y + elevationY, spec.pose.z);
       mesh.rotation.y = spec.pose.yaw;
       scene.add(mesh);
-      overlays.set(spec.id, { mesh, elevationY });
+      overlays.set(spec.id, { mesh, material: mat, key, elevationY });
     },
     setPose(id, pose, scale): void {
       const existing = overlays.get(id);
       if (existing === undefined) return;
-      if (!Number.isFinite(pose.x) || !Number.isFinite(pose.y) || !Number.isFinite(pose.z) || !Number.isFinite(pose.yaw)) {
-        throw new RangeError("Overlay pose coordinates must be finite");
-      }
+      assertFinitePose(pose);
       validateOverlayScale(scale);
       existing.mesh.position.set(pose.x, pose.y + existing.elevationY, pose.z);
       existing.mesh.rotation.y = pose.yaw;
-      applyOverlayScale(existing.mesh, scale);
+      if (scale !== undefined) {
+        if (typeof scale === "number") existing.mesh.scale.set(scale, scale, scale);
+        else existing.mesh.scale.set(scale.x, scale.y, scale.z);
+      }
+    },
+    setOpacity(id, opacity): void {
+      assertValidOpacity(opacity);
+      const existing = overlays.get(id);
+      if (existing !== undefined) existing.material.opacity = opacity;
     },
     hide(id: string): void {
       const existing = overlays.get(id);
       if (existing === undefined) return;
       scene.remove(existing.mesh);
-      existing.mesh.geometry.dispose();
-      if (existing.mesh.material instanceof MeshBasicMaterial) existing.mesh.material.dispose();
+      existing.material.dispose();
+      const cached = geomCache.get(existing.key);
+      if (cached !== undefined && cached.refs > 0) cached.refs -= 1;
       overlays.delete(id);
     },
     clear(): void {
       for (const id of Array.from(overlays.keys())) this.hide(id);
     },
-    get activeCount(): number {
-      return overlays.size;
+    dispose(): void {
+      this.clear();
+      for (const entry of geomCache.values()) entry.geom.dispose();
+      geomCache.clear();
     },
+    get activeCount(): number { return overlays.size; },
   };
 }

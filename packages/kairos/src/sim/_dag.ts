@@ -7,7 +7,6 @@ export interface CompiledDag {
   readonly indexByName: ReadonlyMap<string, number>;
   readonly nodeIndices: ReadonlyArray<Graph.NodeIndex>;
   readonly graph: Graph.DirectedGraph<string, number>;
-  readonly order: ReadonlyArray<string>;
   readonly orderIndices: Uint32Array<ArrayBuffer>;
   isReachable(fromIdx: number, toIdx: number): boolean;
 }
@@ -54,24 +53,13 @@ export function compileDag(
     throw new RangeError(`${label} must be a DAG`);
   }
 
-  const order: string[] = [];
-  const orderIndices = new Uint32Array(names.length);
-  let k = 0;
-  for (const name of Graph.values(Graph.topo(graph))) {
-    order.push(name);
-    const idx = indexByName.get(name);
-    if (idx !== undefined) {
-      orderIndices[k] = idx;
-      k += 1;
-    }
-  }
+  const orderIndices = Uint32Array.from(Graph.values(Graph.topo(graph)), (name) => indexByName.get(name) ?? 0);
 
   return {
     names,
     indexByName,
     nodeIndices,
     graph,
-    order,
     orderIndices,
     isReachable(fromIdx: number, toIdx: number): boolean {
       const fromNode = nodeIndices[fromIdx];

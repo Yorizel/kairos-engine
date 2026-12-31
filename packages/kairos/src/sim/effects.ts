@@ -1,7 +1,7 @@
 // kairos/sim/effects — 5 closed data-driven EffectOp primitives (add | max | tag | spawn | cue) + LinearValue + when TagQuery.
 
 import type { EntityId, SocketId } from "../protocol/ids.ts";
-import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
+import { fnvMixF64, fnvMixString, fnvMixStrings, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import type { FieldHandle } from "./columns.ts";
 import type { StatStore } from "./stats.ts";
@@ -48,6 +48,7 @@ export type EffectOp =
       readonly op: "spawn";
       readonly prefabId: string;
       readonly count?: number;
+      readonly spreadRad?: number;
       readonly offset?: Vec3;
       readonly when?: TagQuery;
     }
@@ -61,14 +62,14 @@ export type EffectOp =
 
 export function evalLinearValue(value: LinearValue, stats: StatStore, source: EntityId, target: EntityId): number {
   if (typeof value === "number") return value;
-  let total = value.base;
-  if (value.terms !== undefined) {
-    for (const term of value.terms) {
-      const entity = term.of === "source" ? source : target;
-      total += stats.get(entity, term.stat) * term.mul;
-    }
+  if (value.terms === undefined) return value.base;
+  const acc = { total: value.base };
+  for (const term of value.terms) {
+    const sum = acc.total + stats.get(term.of === "source" ? source : target, term.stat) * term.mul;
+    // Clamped per term, so opposite overflows never meet as Infinity - Infinity.
+    acc.total = Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, sum));
   }
-  return total;
+  return acc.total;
 }
 
 function validateLinearValue(value: LinearValue): void {
@@ -100,9 +101,20 @@ function validateSpawnEffect(effect: Extract<EffectOp, { readonly op: "spawn" }>
   if (effect.count !== undefined && (!Number.isInteger(effect.count) || effect.count <= 0)) {
     throw new RangeError(`Invalid spawn count: ${String(effect.count)}`);
   }
+  if (effect.spreadRad !== undefined && (!Number.isFinite(effect.spreadRad) || effect.spreadRad < 0)) {
+    throw new RangeError(`Invalid spawn spreadRad: ${String(effect.spreadRad)}`);
+  }
   const o = effect.offset;
   if (o !== undefined && (!Number.isFinite(o.x) || !Number.isFinite(o.y) || !Number.isFinite(o.z))) {
     throw new RangeError("Non-finite offset in spawn EffectOp");
+  }
+}
+
+function validateTagEffect(effect: Extract<EffectOp, { readonly op: "tag" }>, tagGraph?: TagGraph): void {
+  if (effect.tag.trim().length === 0) throw new RangeError("Blank tag in EffectOp");
+  if (tagGraph !== undefined) tagGraph.bitOf(effect.tag);
+  if (effect.ticks !== undefined && (!Number.isInteger(effect.ticks) || effect.ticks <= 0)) {
+    throw new RangeError(`Invalid tag ticks in EffectOp: ${String(effect.ticks)}`);
   }
 }
 
@@ -111,14 +123,13 @@ export function validateEffectOp(effect: EffectOp, tagGraph?: TagGraph): EffectO
   switch (effect.op) {
     case "add":
     case "max":
+      if (effect.field.kind === "vec3" || effect.field.kind === "entity") {
+        throw new RangeError(`Numeric EffectOp "${effect.op}" cannot target "${effect.field.kind}" field "${effect.field.key}"`);
+      }
       validateLinearValue(effect.value);
       return effect;
     case "tag":
-      if (effect.tag.trim().length === 0) throw new RangeError("Blank tag in EffectOp");
-      if (tagGraph !== undefined) tagGraph.bitOf(effect.tag);
-      if (effect.ticks !== undefined && (!Number.isInteger(effect.ticks) || effect.ticks <= 0)) {
-        throw new RangeError(`Invalid tag ticks in EffectOp: ${String(effect.ticks)}`);
-      }
+      validateTagEffect(effect, tagGraph);
       return effect;
     case "spawn":
       validateSpawnEffect(effect);
@@ -132,23 +143,16 @@ export function validateEffectOp(effect: EffectOp, tagGraph?: TagGraph): EffectO
 
 function hashLinearValue(h: number, value: LinearValue, sc: DataView): number {
   if (typeof value === "number") return fnvMixF64(fnvMixU32(h, 0), value, sc);
-  let acc = fnvMixF64(fnvMixU32(h, 1), value.base, sc);
   const terms = value.terms ?? [];
-  acc = fnvMixU32(acc, terms.length);
-  for (const t of terms) acc = fnvMixF64(fnvMixString(fnvMixString(acc, t.of), t.stat), t.mul, sc);
-  return acc;
+  return terms.reduce(
+    (acc, t) => fnvMixF64(fnvMixString(fnvMixString(acc, t.of), t.stat), t.mul, sc),
+    fnvMixU32(fnvMixF64(fnvMixU32(h, 1), value.base, sc), terms.length),
+  );
 }
 
 export function hashTagQuery(h: number, query: TagQuery | undefined): number {
   if (query === undefined) return fnvMixU32(h, 0);
-  let acc = fnvMixU32(h, 1);
-  for (const list of [query.all, query.any, query.none]) {
-    acc = fnvMixU32(acc, list?.length ?? 0);
-    if (list !== undefined) {
-      for (const s of list) acc = fnvMixString(acc, s);
-    }
-  }
-  return acc;
+  return [query.all, query.any, query.none].reduce((acc, list) => fnvMixStrings(acc, list ?? []), fnvMixU32(h, 1));
 }
 
 export function hashEffectOp(h: number, effect: EffectOp, sc: DataView): number {
@@ -161,7 +165,7 @@ export function hashEffectOp(h: number, effect: EffectOp, sc: DataView): number 
       return fnvMixU32(fnvMixString(fnvMixString(acc, effect.target), effect.tag), effect.ticks ?? 0);
     case "spawn": {
       const off = effect.offset;
-      const base = fnvMixU32(fnvMixString(acc, effect.prefabId), effect.count ?? 1);
+      const base = fnvMixF64(fnvMixU32(fnvMixString(acc, effect.prefabId), effect.count ?? 1), effect.spreadRad ?? 0, sc);
       return off === undefined ? fnvMixU32(base, 0) : fnvMixF64(fnvMixF64(fnvMixF64(fnvMixU32(base, 1), off.x, sc), off.y, sc), off.z, sc);
     }
     case "cue":

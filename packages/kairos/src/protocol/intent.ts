@@ -6,6 +6,7 @@ import type { Vec3 } from "./volume.ts";
 export interface DiscreteIntent {
   readonly kind: "discrete";
   readonly actionId: string;
+  readonly actionIds?: ReadonlyArray<string>;
   readonly pressed: boolean;
   readonly point?: Vec3;
 }

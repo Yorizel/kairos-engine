@@ -1,6 +1,6 @@
-// kairos/sim/prefab — Declarative PrefabDef & deterministic inter-phase CommandQueue (kills closure pending arrays & manual spawn boilerplate!).
+// kairos/sim/prefab — Declarative PrefabDef & deterministic inter-phase CommandQueue (canonical system-id flush & hash order).
 
-import type { EntityId } from "../protocol/ids.ts";
+import { isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { PhaseMask } from "../protocol/phase.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { CompiledProfile } from "./_action_patch.ts";
@@ -31,6 +31,7 @@ export interface SpawnOptions {
   readonly z?: number;
   readonly yaw?: number;
   readonly owner?: EntityId;
+  readonly values?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 export type WorldCommand =
@@ -39,6 +40,7 @@ export type WorldCommand =
   | { readonly kind: "attach"; readonly entity: EntityId; readonly component: AnyComponentDef }
   | { readonly kind: "detach"; readonly entity: EntityId; readonly component: AnyComponentDef }
   | { readonly kind: "addTag"; readonly entity: EntityId; readonly tag: string; readonly ticks?: number }
+  | { readonly kind: "removeTag"; readonly entity: EntityId; readonly tag: string }
   | { readonly kind: "setProfile"; readonly entity: EntityId; readonly profile: CompiledProfile | undefined };
 
 export interface CommandQueue {
@@ -48,10 +50,67 @@ export interface CommandQueue {
   attach(entity: EntityId, component: AnyComponentDef): void;
   detach(entity: EntityId, component: AnyComponentDef): void;
   addTag(entity: EntityId, tag: string, opts?: { readonly ticks?: number }): void;
+  removeTag(entity: EntityId, tag: string): void;
   setProfile(entity: EntityId, profile: CompiledProfile | undefined): void;
   drain(visit: (cmd: WorldCommand) => void): number;
-  clear(): void;
   hashState(h: number, scratch: DataView): number;
+}
+
+interface QueuedCommand {
+  readonly source: string;
+  readonly cmd: WorldCommand;
+}
+
+const compareQueued = (a: QueuedCommand, b: QueuedCommand): number =>
+  a.source < b.source ? -1 : a.source > b.source ? 1 : 0;
+
+function cloneSpawnValues(
+  values: Readonly<Record<string, Readonly<Record<string, number>>>>,
+): Record<string, Record<string, number>> {
+  const out: Record<string, Record<string, number>> = {};
+  for (const [comp, fields] of Object.entries(values)) out[comp] = { ...fields };
+  return out;
+}
+
+const compareStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function hashSpawnValues(
+  h: number,
+  values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined,
+  sc: DataView,
+): number {
+  if (values === undefined) return fnvMixU32(h, 0);
+  const compNames = Object.keys(values).toSorted(compareStr);
+  return compNames.reduce((acc, compName) => {
+    const fields = values[compName];
+    if (fields === undefined) return acc;
+    const keys = Object.keys(fields).toSorted(compareStr);
+    return keys.reduce(
+      (inner, k) => fnvMixF64(fnvMixString(inner, k), fields[k] ?? 0, sc),
+      fnvMixU32(fnvMixString(acc, compName), keys.length),
+    );
+  }, fnvMixU32(fnvMixU32(h, 1), compNames.length));
+}
+
+function validateSpawnValues(values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined): void {
+  if (values === undefined) return;
+  for (const [comp, fields] of Object.entries(values)) {
+    for (const [k, v] of Object.entries(fields)) {
+      if (!Number.isFinite(v)) throw new RangeError(`Non-finite spawn value "${comp}.${k}": ${String(v)}`);
+    }
+  }
+}
+
+export function validateSpawnOptions(opts: SpawnOptions | undefined): void {
+  if (opts === undefined) return;
+  if (opts.x !== undefined && !Number.isFinite(opts.x)) throw new RangeError(`Non-finite spawn x: ${String(opts.x)}`);
+  if (opts.y !== undefined && !Number.isFinite(opts.y)) throw new RangeError(`Non-finite spawn y: ${String(opts.y)}`);
+  if (opts.z !== undefined && !Number.isFinite(opts.z)) throw new RangeError(`Non-finite spawn z: ${String(opts.z)}`);
+  if (opts.yaw !== undefined && !Number.isFinite(opts.yaw)) throw new RangeError(`Non-finite spawn yaw: ${String(opts.yaw)}`);
+  if (opts.owner !== undefined && !isEntityId(opts.owner)) {
+    throw new RangeError(`Invalid spawn owner EntityId: ${String(opts.owner)}`);
+  }
+  validateSpawnValues(opts.values);
 }
 
 function hashSpawnOpts(h: number, opts: SpawnOptions | undefined, sc: DataView): number {
@@ -61,14 +120,14 @@ function hashSpawnOpts(h: number, opts: SpawnOptions | undefined, sc: DataView):
     (opts.y === undefined ? 0 : 2) |
     (opts.z === undefined ? 0 : 4) |
     (opts.yaw === undefined ? 0 : 8) |
-    (opts.owner === undefined ? 0 : 16);
-  let acc = fnvMixU32(fnvMixU32(h, 1), mask);
-  if (opts.x !== undefined) acc = fnvMixF64(acc, opts.x, sc);
-  if (opts.y !== undefined) acc = fnvMixF64(acc, opts.y, sc);
-  if (opts.z !== undefined) acc = fnvMixF64(acc, opts.z, sc);
-  if (opts.yaw !== undefined) acc = fnvMixF64(acc, opts.yaw, sc);
-  if (opts.owner !== undefined) acc = fnvMixU32(acc, opts.owner);
-  return acc;
+    (opts.owner === undefined ? 0 : 16) |
+    (opts.values === undefined ? 0 : 32);
+  const pose = [opts.x, opts.y, opts.z, opts.yaw].reduce<number>(
+    (acc, v) => (v === undefined ? acc : fnvMixF64(acc, v, sc)),
+    fnvMixU32(fnvMixU32(h, 1), mask),
+  );
+  const withOwner = opts.owner === undefined ? pose : fnvMixU32(pose, opts.owner);
+  return hashSpawnValues(withOwner, opts.values, sc);
 }
 
 function hashCommand(h: number, cmd: WorldCommand, sc: DataView): number {
@@ -83,6 +142,8 @@ function hashCommand(h: number, cmd: WorldCommand, sc: DataView): number {
       return fnvMixString(fnvMixU32(acc, cmd.entity), cmd.component.name);
     case "addTag":
       return fnvMixU32(fnvMixString(fnvMixU32(acc, cmd.entity), cmd.tag), cmd.ticks ?? 0);
+    case "removeTag":
+      return fnvMixString(fnvMixU32(acc, cmd.entity), cmd.tag);
     case "setProfile":
       return fnvMixU32(fnvMixU32(acc, cmd.entity), cmd.profile?.contentHash ?? 0);
   }
@@ -95,56 +156,64 @@ export function definePrefab(def: PrefabDef): PrefabDef {
   return def;
 }
 
-export function makeCommandQueue(): CommandQueue {
-  const queue: WorldCommand[] = [];
+export function makeCommandQueue(
+  getSourceId?: () => string,
+  validateSpawn?: (prefabId: string, opts: SpawnOptions | undefined) => void,
+): CommandQueue {
+  const queue: QueuedCommand[] = [];
+  const sourceOf = (): string => (getSourceId === undefined ? "" : getSourceId());
+
   return {
     get count(): number {
       return queue.length;
     },
     spawn(prefabId, opts): void {
       if (prefabId.trim().length === 0) throw new RangeError(`Invalid prefabId: "${prefabId}"`);
-      queue.push(opts === undefined ? { kind: "spawn", prefabId } : { kind: "spawn", prefabId, opts: { ...opts } });
+      validateSpawnOptions(opts);
+      validateSpawn?.(prefabId, opts);
+      const copied =
+        opts === undefined
+          ? undefined
+          : { ...opts, ...(opts.values === undefined ? {} : { values: cloneSpawnValues(opts.values) }) };
+      const cmd: WorldCommand = copied === undefined ? { kind: "spawn", prefabId } : { kind: "spawn", prefabId, opts: copied };
+      queue.push({ source: sourceOf(), cmd });
     },
     despawn(entity): void {
-      queue.push({ kind: "despawn", entity });
+      queue.push({ source: sourceOf(), cmd: { kind: "despawn", entity } });
     },
     attach(entity, component): void {
-      queue.push({ kind: "attach", entity, component });
+      queue.push({ source: sourceOf(), cmd: { kind: "attach", entity, component } });
     },
     detach(entity, component): void {
-      queue.push({ kind: "detach", entity, component });
+      queue.push({ source: sourceOf(), cmd: { kind: "detach", entity, component } });
     },
     addTag(entity, tag, opts): void {
       if (opts?.ticks !== undefined && (!Number.isInteger(opts.ticks) || opts.ticks <= 0)) {
         throw new RangeError(`Invalid tag ticks: ${String(opts.ticks)}`);
       }
-      queue.push(opts?.ticks === undefined ? { kind: "addTag", entity, tag } : { kind: "addTag", entity, tag, ticks: opts.ticks });
+      const cmd: WorldCommand =
+        opts?.ticks === undefined
+          ? { kind: "addTag", entity, tag }
+          : { kind: "addTag", entity, tag, ticks: opts.ticks };
+      queue.push({ source: sourceOf(), cmd });
+    },
+    removeTag(entity, tag): void {
+      if (tag.trim().length === 0) throw new RangeError(`Invalid removeTag name: "${tag}"`);
+      queue.push({ source: sourceOf(), cmd: { kind: "removeTag", entity, tag } });
     },
     setProfile(entity, profile): void {
-      queue.push({ kind: "setProfile", entity, profile });
+      queue.push({ source: sourceOf(), cmd: { kind: "setProfile", entity, profile } });
     },
+    // Commands queued by `visit` land in the live queue and wait for the next flush.
     drain(visit): number {
-      const n = queue.length;
-      if (n === 0) return 0;
-      let ran = 0;
-      try {
-        while (ran < n) {
-          const cmd = queue[ran];
-          ran += 1;
-          if (cmd !== undefined) visit(cmd);
-        }
-      } finally {
-        if (ran > 0) queue.splice(0, ran);
-      }
-      return ran;
-    },
-    clear(): void {
-      queue.length = 0;
+      const batch = queue.splice(0).toSorted(compareQueued);
+      for (const { cmd } of batch) visit(cmd);
+      return batch.length;
     },
     hashState(h, scratch): number {
-      let acc = fnvMixU32(h, queue.length);
-      for (const cmd of queue) acc = hashCommand(acc, cmd, scratch);
-      return acc;
+      return queue
+        .toSorted(compareQueued)
+        .reduce((acc, { source, cmd }) => hashCommand(fnvMixString(acc, source), cmd, scratch), fnvMixU32(h, queue.length));
     },
   };
 }

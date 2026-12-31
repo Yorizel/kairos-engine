@@ -19,7 +19,7 @@ export interface KairosRenderer {
   readonly canvas: HTMLCanvasElement;
   render(scene: Scene, camera: PerspectiveCamera): void;
   resize(width: number, height: number, camera?: PerspectiveCamera): void;
-  dispose(): void;
+  dispose(): Promise<void>;
 }
 
 function detectBackend(renderer: WebGPURenderer): RendererBackend {
@@ -32,7 +32,8 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   const maxDpr = options.maxPixelRatio ?? 2;
   const renderer = new WebGPURenderer({
     antialias: options.antialias ?? true,
-    reversedDepthBuffer: options.reversedDepthBuffer ?? true,
+    // Default false so Three.js r188 reflector() works out of the box; opt-in true for huge worlds.
+    reversedDepthBuffer: options.reversedDepthBuffer ?? false,
   });
   renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, maxDpr));
 
@@ -64,6 +65,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
       renderer.render(scene, camera);
     },
     resize(width: number, height: number, camera?: PerspectiveCamera): void {
+      if (!Number.isFinite(width) || !Number.isFinite(height)) throw new RangeError(`Invalid renderer size: ${String(width)}x${String(height)}`);
       const w = Math.max(1, Math.floor(width));
       const h = Math.max(1, Math.floor(height));
       renderer.setSize(w, h, false);
@@ -72,9 +74,9 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
         camera.updateProjectionMatrix();
       }
     },
-    dispose(): void {
-      void renderer.dispose();
+    async dispose(): Promise<void> {
       canvas.remove();
+      await renderer.dispose();
     },
   };
 }
@@ -85,17 +87,40 @@ export interface RenderLoop {
   readonly running: boolean;
 }
 
-export function createRenderLoop(onFrame: (dtSec: number, nowMs: number) => void): RenderLoop {
-  const state = { active: false, rafId: 0, lastMs: 0, gen: 0 };
+export interface FrameScheduler {
+  request(cb: (nowMs: number) => void): number;
+  cancel(id: number): void;
+}
+
+const defaultFrameScheduler: FrameScheduler = {
+  request: (cb) => requestAnimationFrame(cb),
+  cancel: (id) => {
+    cancelAnimationFrame(id);
+  },
+};
+
+export function createRenderLoop(
+  onFrame: (dtSec: number, nowMs: number) => void,
+  scheduler: FrameScheduler = defaultFrameScheduler,
+): RenderLoop {
+  const state: { active: boolean; rafId: number; lastMs: number | undefined; gen: number } = { active: false, rafId: 0, lastMs: undefined, gen: 0 };
   const isCurrent = (expectedGen: number): boolean => state.active && state.gen === expectedGen;
 
   function schedule(expectedGen: number): void {
-    state.rafId = requestAnimationFrame((nowMs: number) => {
+    state.rafId = scheduler.request((nowMs: number) => {
       if (!isCurrent(expectedGen)) return;
-      const rawDt = state.lastMs === 0 ? 1 / 60 : (nowMs - state.lastMs) / 1000;
+      const rawDt = state.lastMs === undefined ? 1 / 60 : (nowMs - state.lastMs) / 1000;
       state.lastMs = nowMs;
       const clampedDt = Math.max(0, Math.min(0.1, rawDt));
-      onFrame(clampedDt, nowMs);
+      try {
+        onFrame(clampedDt, nowMs);
+      } catch (error: unknown) {
+        if (isCurrent(expectedGen)) {
+          state.active = false;
+          state.gen += 1;
+        }
+        throw error;
+      }
       if (isCurrent(expectedGen)) schedule(expectedGen);
     });
   }
@@ -107,7 +132,7 @@ export function createRenderLoop(onFrame: (dtSec: number, nowMs: number) => void
     start(): void {
       if (state.active) return;
       state.active = true;
-      state.lastMs = 0;
+      state.lastMs = undefined;
       state.gen += 1;
       schedule(state.gen);
     },
@@ -115,7 +140,64 @@ export function createRenderLoop(onFrame: (dtSec: number, nowMs: number) => void
       if (!state.active) return;
       state.active = false;
       state.gen += 1;
-      cancelAnimationFrame(state.rafId);
+      scheduler.cancel(state.rafId);
     },
+  };
+}
+
+export interface FixedLoopOptions {
+  readonly fixedDt: number;
+  readonly maxSubSteps?: number;
+  readonly capture?: () => void;
+  readonly step: () => void;
+  readonly render: (alpha: number, frameDtSec: number) => void;
+  readonly scheduler?: FrameScheduler;
+}
+
+export interface FixedLoop extends RenderLoop {
+  tick(frameDtSec: number): number;
+}
+
+export function createFixedLoop(options: FixedLoopOptions): FixedLoop {
+  if (!Number.isFinite(options.fixedDt) || options.fixedDt <= 0) {
+    throw new RangeError(`Invalid fixedDt: ${String(options.fixedDt)}`);
+  }
+  const maxSubSteps = options.maxSubSteps ?? 4;
+  if (!Number.isInteger(maxSubSteps) || maxSubSteps <= 0) {
+    throw new RangeError(`Invalid maxSubSteps: ${String(maxSubSteps)}`);
+  }
+  const acc = { time: 0 };
+
+  function tick(frameDtSec: number): number {
+    const dt = Number.isFinite(frameDtSec) ? Math.max(0, Math.min(0.1, frameDtSec)) : 0;
+    acc.time += dt;
+    const ran = { count: 0 };
+    for (let i = 0; i < maxSubSteps && acc.time >= options.fixedDt; i += 1) {
+      options.capture?.();
+      options.step();
+      acc.time -= options.fixedDt;
+      ran.count += 1;
+    }
+    if (acc.time >= options.fixedDt) acc.time %= options.fixedDt;
+    options.render(acc.time / options.fixedDt, dt);
+    return ran.count;
+  }
+
+  const loop = createRenderLoop((dtSec) => {
+    tick(dtSec);
+  }, options.scheduler);
+
+  return {
+    get running(): boolean {
+      return loop.running;
+    },
+    start(): void {
+      acc.time = 0;
+      loop.start();
+    },
+    stop(): void {
+      loop.stop();
+    },
+    tick,
   };
 }

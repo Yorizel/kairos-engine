@@ -13,6 +13,35 @@ import { makeWorld } from "../src/sim/world.ts";
 const Orbit = Component.define("orbit", { speed: Col.f64, contacts: Col.u32, owner: Col.entity });
 const ORBIT_QUERY = { all: [Transform, Orbit] };
 const NEAR_SHAPE = lit({ shape: "sphere", radius: 2.5 });
+const SPAWN_ALPHA_OPTS = lit({ x: -1.5, y: 0, z: 0.5, yaw: 0.25 });
+const SPAWN_BETA_OPTS = lit({ x: 1.5, y: 0, z: -0.5, yaw: -0.25 });
+
+const spawnBetaSystem = System.define({
+  id: "spawn_beta",
+  phase: 2,
+  owns: [],
+  reads: [],
+  run(w): void {
+    if (w.clock.tick === 12) w.commands.spawn("drone", SPAWN_BETA_OPTS);
+  },
+});
+
+const spawnAlphaSystem = System.define({
+  id: "spawn_alpha",
+  phase: 2,
+  owns: [],
+  reads: [],
+  run(w): void {
+    if (w.clock.tick === 12) w.commands.spawn("drone", SPAWN_ALPHA_OPTS);
+    if (w.clock.tick === 15 && w.entityCount > 0) {
+      const q = w.query(ORBIT_QUERY);
+      if (q.count > 0) {
+        const ent = q.entityAt(0);
+        if (!w.actions.isActive(ent)) w.actions.start(ent, "pulse", w.clock.tick);
+      }
+    }
+  },
+});
 
 const orbitSystem = System.define({
   id: "orbit_step",
@@ -91,7 +120,7 @@ export function runSharedWorldHashes(ticks = 30): number[] {
       { on: "on_tag_enter", key: "locked", cueId: "vfx.lock" },
     ],
     components: [Orbit],
-    systems: [orbitSystem],
+    systems: [orbitSystem, spawnBetaSystem, spawnAlphaSystem],
   });
 
   const w = makeWorld({ seed: 1337, fixedDt: 1 / 60, defaultBufferTicks: 3, plugins: [plugin] });

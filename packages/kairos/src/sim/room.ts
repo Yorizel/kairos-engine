@@ -1,4 +1,4 @@
-// kairos/sim/room — Minimal Effect v4.2.1 Room Context.Service (Layer.sync + RoomStepError only; zero dead spawn/layer wrappers!).
+// kairos/sim/room — Minimal Effect v4.2.1 Room Context.Service (Layer.sync + RoomStepError only).
 
 import { Context, Effect, Layer, Predicate, Schema } from "effect";
 import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
@@ -18,10 +18,10 @@ export interface RoomService {
   readonly snapshot: Effect.Effect<ReadonlySnapshot>;
 }
 
-const messageOf = (cause: unknown): string => (Predicate.isError(cause) ? cause.message : "Room step failed");
+const messageOf = (cause: unknown): string => (Predicate.isError(cause) ? cause.message : String(cause));
 
 export class Room extends Context.Service<Room, RoomService>()("kairos/sim/Room") {
-  static layerOf(options: WorldOptions): Layer.Layer<Room> {
+  static layerOf(options: WorldOptions = {}): Layer.Layer<Room> {
     return Layer.sync(Room, () => {
       const world = makeWorld(options);
       return Room.of({

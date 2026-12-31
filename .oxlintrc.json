@@ -32,6 +32,8 @@
     "max-lines": ["error", { "max": 800, "skipBlankLines": true, "skipComments": true }],
     "max-depth": ["error", 3],
     "complexity": ["error", 15],
+    "no-var": "error",
+    "kairos/no-let": "error",
     "kairos/no-string-column": "error",
     "kairos/no-discarded-lease": "error",
     "kairos/no-trivial-wrapper": "error",

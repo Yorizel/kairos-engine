@@ -1,15 +1,19 @@
-// kairos/cli/web — Encapsulated Vite 8 dev server and web builder (zero temp files in game repo, zero parent fs.allow).
+// kairos/cli/web — Encapsulated Vite 8 dev server and web builder (zero temp files in game repo, safe outDir guard, shared resolve dedupe).
 
-import { existsSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import type { Stats } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { build, createServer, searchForWorkspaceRoot, type Plugin as VitePlugin } from "vite";
 import type { ResolvedAppConfig } from "./app.ts";
+
+const BUILD_MARKER_FILE = ".kairos-build";
+const SHARED_VITE_RESOLVE = { dedupe: ["three", "effect"] };
 
 function escapeHtml(raw: string): string {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-export function renderAppHtml(config: ResolvedAppConfig): string {
+function renderAppHtml(config: ResolvedAppConfig): string {
   const safeTitle = escapeHtml(config.title);
   const safeEntry = escapeHtml(config.entry);
   return [
@@ -67,6 +71,58 @@ function makeVirtualHtmlPlugin(rootDir: string, config: ResolvedAppConfig): Vite
   };
 }
 
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+const statOf = (path: string): Stats | undefined => lstatSync(path, { throwIfNoEntry: false });
+
+// Resolves symlinks on the existing part of a path that may not exist yet.
+function realPathOf(path: string): string {
+  if (existsSync(path)) return realpathSync(path);
+  if (statOf(path) !== undefined) throw new RangeError(`Dangling symlink: "${path}"`);
+  return join(realPathOf(dirname(path)), basename(path));
+}
+
+function resolveOutDir(absRoot: string, config: ResolvedAppConfig): string {
+  const root = realPathOf(absRoot);
+  const entry = realPathOf(join(absRoot, config.entry));
+  const entryDir = dirname(entry);
+  const publicDir = realPathOf(join(absRoot, "public"));
+  const outDir = join(absRoot, config.outDir, "web");
+  for (const dir of [realPathOf(dirname(outDir)), realPathOf(outDir)]) {
+    if (dir === root || !isWithin(root, dir)) throw new RangeError(`outDir must stay inside the project root: "${config.outDir}"`);
+    if (isWithin(dir, entry) || (entryDir !== root && isWithin(entryDir, dir))) {
+      throw new RangeError(`outDir overlaps the source directory of the entry: "${config.outDir}"`);
+    }
+    // Vite copies public/ into the output: an output inside it would copy itself forever.
+    if (isWithin(publicDir, dir) || isWithin(dir, publicDir)) throw new RangeError(`outDir overlaps the public directory: "${config.outDir}"`);
+  }
+  const existing = statOf(outDir);
+  if (existing === undefined) return outDir;
+  if (!existing.isDirectory()) throw new RangeError(`"${outDir}" exists and is not a directory`);
+  if (statOf(join(outDir, BUILD_MARKER_FILE))?.isFile() !== true && readdirSync(outDir).length > 0) {
+    throw new RangeError(`Refusing to empty "${outDir}": it has files and no ${BUILD_MARKER_FILE} marker from a previous kairos build`);
+  }
+  return outDir;
+}
+
+// Empties the output only once the bundle compiled, and marks it before anything is written: a failed build keeps the last good one.
+function makeOutDirPlugin(outDir: string): VitePlugin {
+  return {
+    name: "kairos-out-dir",
+    renderStart: {
+      order: "pre",
+      handler(): void {
+        rmSync(outDir, { recursive: true, force: true });
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(join(outDir, BUILD_MARKER_FILE), "");
+      },
+    },
+  };
+}
+
 export async function startWebDev(
   rootDir: string,
   config: ResolvedAppConfig,
@@ -75,7 +131,7 @@ export async function startWebDev(
   const server = await createServer({
     root: absRoot,
     configFile: false,
-    resolve: { dedupe: ["three"] },
+    resolve: SHARED_VITE_RESOLVE,
     server: {
       port: config.port,
       strictPort: false,
@@ -83,36 +139,31 @@ export async function startWebDev(
     },
     plugins: [makeVirtualHtmlPlugin(absRoot, config)],
   });
-  await server.listen();
+  try {
+    await server.listen();
+  } catch (error: unknown) {
+    // The file watcher is already running and would keep the process alive.
+    await server.close();
+    throw error;
+  }
   const resolvedUrl = server.resolvedUrls?.local[0] ?? `http://localhost:${String(config.port)}/`;
   return {
     url: resolvedUrl,
-    close: async () => {
-      await server.close();
-    },
+    close: () => server.close(),
   };
 }
 
 export async function buildWebTarget(rootDir: string, config: ResolvedAppConfig): Promise<string> {
   const absRoot = resolve(rootDir);
-  const outDir = resolve(absRoot, config.outDir, "web");
-  const relOut = relative(absRoot, outDir);
-  if (relOut.startsWith("..") || relOut === "") {
-    throw new RangeError(`outDir must remain inside project root: "${outDir}"`);
-  }
-  const htmlEntry = join(absRoot, "index.html");
+  const outDir = resolveOutDir(absRoot, config);
   await build({
     root: absRoot,
     base: "./",
     configFile: false,
     logLevel: "error",
-    resolve: { dedupe: ["three"] },
-    plugins: [makeVirtualHtmlPlugin(absRoot, config)],
-    build: {
-      outDir,
-      emptyOutDir: true,
-      rolldownOptions: { input: htmlEntry },
-    },
+    resolve: SHARED_VITE_RESOLVE,
+    plugins: [makeVirtualHtmlPlugin(absRoot, config), makeOutDirPlugin(outDir)],
+    build: { outDir, emptyOutDir: false, rolldownOptions: { input: join(absRoot, "index.html") } },
   });
   return outDir;
 }

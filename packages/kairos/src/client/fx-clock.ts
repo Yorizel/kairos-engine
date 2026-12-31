@@ -15,7 +15,8 @@ export interface FxClock {
   clearEntity(entity: EntityId): void;
   entityScale(entity: EntityId): number;
   advance(realDtSec: number): number;
-  entityDt(entity: EntityId, frameDtSec: number): number;
+  // Presentation time the entity lived during the last advance(): the integral of globalScale(t) * entityScale(t).
+  entityDt(entity: EntityId): number;
   reset(): void;
 }
 
@@ -33,30 +34,48 @@ function computeSplitDt(dtSec: number, scale: number, remainingSec: number): num
   return scaledPart * scale + unscaledPart;
 }
 
+function computeJointDt(
+  dtSec: number,
+  gScale: number,
+  gRemaining: number,
+  eScale: number,
+  eRemaining: number,
+): number {
+  const tg = gRemaining > 0 ? Math.min(dtSec, gRemaining) : 0;
+  const te = eRemaining > 0 ? Math.min(dtSec, eRemaining) : 0;
+  const t1 = Math.min(tg, te);
+  const t2 = Math.max(tg, te);
+  const midScale = tg <= te ? eScale : gScale;
+  return t1 * gScale * eScale + (t2 - t1) * midScale + (dtSec - t2);
+}
+
 export function makeFxClock(): FxClock {
-  let elapsedSec = 0;
-  let globalScale = 1;
-  let globalRemaining = 0;
+  const st = {
+    elapsedSec: 0,
+    frameDt: 0,
+    globalScale: 1,
+    globalRemaining: 0,
+  };
   const entityScales = new Map<number, TimedScale>();
-  // Snapshot of active entity scales for the current frame so 1-frame pauses are applied before expiring!
-  const frameEntityRatios = new Map<number, number>();
+  // Exact integral of globalScale(t) * entityScale(t) over the frame most recently stepped by advance().
+  const frameEntityDts = new Map<number, number>();
 
   return {
     get elapsedSec(): number {
-      return elapsedSec;
+      return st.elapsedSec;
     },
     get globalScale(): number {
-      return globalScale;
+      return st.globalScale;
     },
     setGlobalScale(scale: number, durationSec: number): void {
       assertValidScale(scale, durationSec);
       if (durationSec === 0) {
-        globalScale = 1;
-        globalRemaining = 0;
+        st.globalScale = 1;
+        st.globalRemaining = 0;
         return;
       }
-      globalScale = scale;
-      globalRemaining = durationSec;
+      st.globalScale = scale;
+      st.globalRemaining = durationSec;
     },
     setEntityScale(entity: EntityId, scale: number, durationSec: number): void {
       assertValidScale(scale, durationSec);
@@ -73,39 +92,40 @@ export function makeFxClock(): FxClock {
     },
     clearEntity(entity: EntityId): void {
       entityScales.delete(entity);
-      frameEntityRatios.delete(entity);
+      frameEntityDts.delete(entity);
     },
     entityScale: (entity) => entityScales.get(entity)?.scale ?? 1,
     advance(realDtSec: number): number {
       if (!Number.isFinite(realDtSec) || realDtSec < 0) throw new RangeError(`Invalid FxClock dt: ${String(realDtSec)}`);
-      const effectiveDt = computeSplitDt(realDtSec, globalScale, globalRemaining);
-      elapsedSec += effectiveDt;
-      if (globalRemaining > 0) {
-        globalRemaining -= realDtSec;
-        if (globalRemaining <= 0) {
-          globalRemaining = 0;
-          globalScale = 1;
+      const frameGlobalScale = st.globalScale;
+      const frameGlobalRemaining = st.globalRemaining;
+      const effectiveDt = computeSplitDt(realDtSec, frameGlobalScale, frameGlobalRemaining);
+      st.frameDt = effectiveDt;
+      st.elapsedSec += effectiveDt;
+      if (st.globalRemaining > 0) {
+        st.globalRemaining -= realDtSec;
+        if (st.globalRemaining <= 0) {
+          st.globalRemaining = 0;
+          st.globalScale = 1;
         }
       }
-      frameEntityRatios.clear();
+      frameEntityDts.clear();
       for (const [id, entry] of entityScales) {
-        const ratio = realDtSec > 0 ? computeSplitDt(realDtSec, entry.scale, entry.remainingSec) / realDtSec : entry.scale;
-        frameEntityRatios.set(id, ratio);
+        const dt = computeJointDt(realDtSec, frameGlobalScale, frameGlobalRemaining, entry.scale, entry.remainingSec);
+        frameEntityDts.set(id, dt);
         entry.remainingSec -= realDtSec;
         if (entry.remainingSec <= 0) entityScales.delete(id);
       }
       return effectiveDt;
     },
-    entityDt(entity: EntityId, frameDtSec: number): number {
-      const ratio = frameEntityRatios.get(entity) ?? entityScales.get(entity)?.scale ?? 1;
-      return frameDtSec * ratio;
-    },
+    entityDt: (entity) => frameEntityDts.get(entity) ?? st.frameDt,
     reset(): void {
-      elapsedSec = 0;
-      globalScale = 1;
-      globalRemaining = 0;
+      st.elapsedSec = 0;
+      st.frameDt = 0;
+      st.globalScale = 1;
+      st.globalRemaining = 0;
       entityScales.clear();
-      frameEntityRatios.clear();
+      frameEntityDts.clear();
     },
   };
 }

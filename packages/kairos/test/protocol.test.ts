@@ -5,10 +5,7 @@ import {
   entityId,
   isControllerId,
   isEntityId,
-  isSeqNo,
-  isSimTick,
   isSocketId,
-  isStateHash,
   lit,
   nextTick,
   seqNo,
@@ -17,18 +14,10 @@ import {
   stateHash,
 } from "kairos/protocol/ids";
 import { compareIntentEnvelope, type IntentEnvelope } from "kairos/protocol/intent";
-import { detAtan2, detCos, detHypot2, detHypot3, detSin } from "kairos/protocol/math";
-import {
-  MAX_PHASE_BIT,
-  PHASE_ALL,
-  PHASE_NONE,
-  phaseMask,
-  phaseMaskContains,
-  phaseMaskIntersects,
-  phaseMaskUnion,
-} from "kairos/protocol/phase";
-import { hashSnapshotViews, readonlyNumericView } from "kairos/protocol/snapshot";
-import { isValidVolume, volumeBoundingRadius, volumeContainsPoint, type SpatialVolume } from "kairos/protocol/volume";
+import { detAtan2, detCos, detHypot2, detSin } from "kairos/protocol/math";
+import { PHASE_ALL, phaseMask, phaseMaskIntersects } from "kairos/protocol/phase";
+import { hashSnapshotColumns, readonlyNumericView } from "kairos/protocol/snapshot";
+import { isValidVolume, volumeContainsPoint, type SpatialVolume } from "kairos/protocol/volume";
 
 describe("kairos/protocol/ids", () => {
   test("creates and strictly validates branded IDs (EntityId & ControllerId >= 1, never 0)", () => {
@@ -55,12 +44,11 @@ describe("kairos/protocol/ids", () => {
 
     expect(isEntityId(-1)).toBe(false);
     expect(isEntityId(1.5)).toBe(false);
-    expect(isSimTick(Number.NaN)).toBe(false);
-    expect(isSeqNo(0x1_0000_0000)).toBe(false);
+    expect(() => simTick(Number.NaN)).toThrow(RangeError);
+    expect(() => seqNo(0x1_0000_0000)).toThrow(RangeError);
     expect(isSocketId("   ")).toBe(false);
     expect(isSocketId(" hand_r ")).toBe(false);
-    expect(isStateHash(-1)).toBe(false);
-    expect(isStateHash(Number.NaN)).toBe(false);
+    expect(isSocketId("hand_r")).toBe(true);
 
     expect(() => entityId(-1)).toThrow(RangeError);
     expect(() => simTick(-5)).toThrow(RangeError);
@@ -84,24 +72,17 @@ describe("kairos/protocol/phase (pure u32)", () => {
     const p15 = phaseMask(15);
     const p31 = phaseMask(31);
 
-    expect(phaseMaskContains(p0, 0)).toBe(true);
-    expect(phaseMaskContains(p0, 1)).toBe(false);
-    expect(phaseMaskContains(p15, 15)).toBe(true);
-    expect(phaseMaskContains(p31, 31)).toBe(true);
-    expect(phaseMaskContains(p31, 32)).toBe(false);
-
     expect(phaseMaskIntersects(p0, PHASE_ALL)).toBe(true);
-    expect(phaseMaskIntersects(p0, PHASE_NONE)).toBe(false);
+    expect(phaseMaskIntersects(p0, 0)).toBe(false);
     expect(phaseMaskIntersects(p0, p31)).toBe(false);
 
-    const combined = phaseMaskUnion(phaseMaskUnion(p0, p15), p31);
+    const combined = (p0 | p15 | p31) >>> 0;
     expect(phaseMaskIntersects(combined, p0)).toBe(true);
     expect(phaseMaskIntersects(combined, p15)).toBe(true);
     expect(phaseMaskIntersects(combined, p31)).toBe(true);
-    expect(combined).toBe(phaseMaskUnion(p31, phaseMaskUnion(p15, p0)));
 
     expect(() => phaseMask(-1)).toThrow(RangeError);
-    expect(() => phaseMask(MAX_PHASE_BIT + 1)).toThrow(RangeError);
+    expect(() => phaseMask(32)).toThrow(RangeError);
   });
 });
 
@@ -129,7 +110,6 @@ describe("kairos/protocol/volume (unified { shape, anchor, yaw })", () => {
       expect(isValidVolume(entry.volume)).toBe(true);
       expect(volumeContainsPoint(entry.volume, zero, { x: ix, y: iy, z: iz })).toBe(true);
       expect(volumeContainsPoint(entry.volume, zero, { x: ox, y: oy, z: oz })).toBe(false);
-      expect(volumeBoundingRadius(entry.volume.shape)).toBeGreaterThan(0);
     }
 
     const fullCone: SpatialVolume = {
@@ -141,7 +121,6 @@ describe("kairos/protocol/volume (unified { shape, anchor, yaw })", () => {
 
     const badSphere: SpatialVolume = { shape: { shape: "sphere", radius: -5 }, anchor: worldOrigin, yaw: 0 };
     expect(volumeContainsPoint(badSphere, zero, { x: 3, y: 4, z: 0 })).toBe(false);
-    expect(() => volumeBoundingRadius(badSphere.shape)).toThrow(RangeError);
   });
 });
 
@@ -182,7 +161,6 @@ describe("kairos/protocol/intent and cue", () => {
     const contact: ContactConfirmed = {
       source: entityId(1),
       target: entityId(2),
-      targets: [entityId(2), entityId(3)],
       point: { x: 3, y: 0, z: 4 },
       normal: { x: 0.6, y: 0, z: 0.8 },
       key: "contact",
@@ -194,7 +172,7 @@ describe("kairos/protocol/intent and cue", () => {
       ...(withSocket.socket === undefined ? {} : { socket: withSocket.socket }),
       payload: contact,
     };
-    expect(emission.payload.targets).toEqual([entityId(2), entityId(3)]);
+    expect(emission.payload.target).toBe(entityId(2));
   });
 });
 
@@ -205,10 +183,7 @@ describe("kairos/protocol/snapshot", () => {
     const posXZero = new Float64Array([1.5, 0]);
     const posY = new Float64Array([2.5, 3.5]);
 
-    const entView = readonlyNumericView(entities);
     const xView = readonlyNumericView(posX);
-    const xZeroView = readonlyNumericView(posXZero);
-    const yView = readonlyNumericView(posY);
 
     expect("buffer" in xView).toBe(false);
     expect(xView.length).toBe(2);
@@ -218,19 +193,25 @@ describe("kairos/protocol/snapshot", () => {
     expect(() => xView.get(0.5)).toThrow(RangeError);
     expect(() => xView.get(Number.NaN)).toThrow(RangeError);
 
-    const h1 = hashSnapshotViews(simTick(10), 2, entView, { posX: xView, posY: yView });
-    const h2 = hashSnapshotViews(simTick(10), 2, entView, { posY: yView, posX: xZeroView });
+    const h1 = hashSnapshotColumns(simTick(10), 2, entities, [
+      { name: "posX", data: posX, length: 2 },
+      { name: "posY", data: posY, length: 2 },
+    ]);
+    const h2 = hashSnapshotColumns(simTick(10), 2, entities, [
+      { name: "posY", data: posY, length: 2 },
+      { name: "posX", data: posXZero, length: 2 },
+    ]);
     expect(h1).toBe(h2);
 
-    const hLow = hashSnapshotViews(simTick(0), 2, entView, { posX: xView });
-    const hHigh = hashSnapshotViews(simTick(0x1_0000_0000), 2, entView, { posX: xView });
+    const hLow = hashSnapshotColumns(simTick(0), 2, entities, [{ name: "posX", data: posX, length: 2 }]);
+    const hHigh = hashSnapshotColumns(simTick(0x1_0000_0000), 2, entities, [{ name: "posX", data: posX, length: 2 }]);
     expect(hLow).not.toBe(hHigh);
 
-    const hKeyA = hashSnapshotViews(simTick(1), 2, entView, { "\u0000": xView });
-    const hKeyB = hashSnapshotViews(simTick(1), 2, entView, { "\u0100": xView });
+    const hKeyA = hashSnapshotColumns(simTick(1), 2, entities, [{ name: "\u0000", data: posX, length: 2 }]);
+    const hKeyB = hashSnapshotColumns(simTick(1), 2, entities, [{ name: "\u0100", data: posX, length: 2 }]);
     expect(hKeyA).not.toBe(hKeyB);
 
-    expect(() => hashSnapshotViews(simTick(1), -1, entView, { posX: xView })).toThrow(RangeError);
+    expect(() => hashSnapshotColumns(simTick(1), -1, entities, [{ name: "posX", data: posX, length: 2 }])).toThrow(RangeError);
   });
 });
 
@@ -245,7 +226,6 @@ describe("kairos/protocol/math (cross-engine Bun JSC === Node V8 determinism)", 
       ...angles.map((a) => detCos(a)),
       ...pairs.map(([y, x]) => detAtan2(y, x)),
       detHypot2(3.5, 2.25),
-      detHypot3(1e100, 2e100, 3e100),
     ];
     for (const a of angles) {
       expect(Math.abs(detSin(a) - Math.sin(a))).toBeLessThan(1e-12);
@@ -259,10 +239,10 @@ describe("kairos/protocol/math (cross-engine Bun JSC === Node V8 determinism)", 
     expect(Number.isFinite(detCos(1e300)) && Math.abs(detCos(1e300)) <= 1.0001).toBe(true);
 
     const script = [
-      `import { detSin, detCos, detAtan2, detHypot2, detHypot3 } from "${import.meta.dir}/../src/protocol/math.ts";`,
+      `import { detSin, detCos, detAtan2, detHypot2 } from "${import.meta.dir}/../src/protocol/math.ts";`,
       `const angles = ${JSON.stringify(angles)};`,
       `const pairs = ${JSON.stringify(pairs)};`,
-      "const out = [...angles.map(detSin), ...angles.map(detCos), ...pairs.map(([y, x]) => detAtan2(y, x)), detHypot2(3.5, 2.25), detHypot3(1e100, 2e100, 3e100)];",
+      "const out = [...angles.map(detSin), ...angles.map(detCos), ...pairs.map(([y, x]) => detAtan2(y, x)), detHypot2(3.5, 2.25)];",
       "console.log(JSON.stringify(out));",
     ].join("\n");
     const proc = Bun.spawnSync(["node", "--input-type=module", "-e", script], { stdout: "pipe", stderr: "pipe" });

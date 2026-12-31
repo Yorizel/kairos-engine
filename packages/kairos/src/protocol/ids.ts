@@ -21,18 +21,16 @@ export type SeqNo = number & { readonly [SeqNoBrand]: "SeqNo" };
 declare const StateHashBrand: unique symbol;
 export type StateHash = number & { readonly [StateHashBrand]: "StateHash" };
 
-const MAX_U32 = 0xffff_ffff;
-
 function isU32(value: number): boolean {
-  return Number.isInteger(value) && value >= 0 && value <= MAX_U32;
+  return (value >>> 0) === value;
 }
 
 function isPositiveU32(value: number): boolean {
-  return Number.isInteger(value) && value >= 1 && value <= MAX_U32;
+  return (value >>> 0) === value && value >= 1;
 }
 
 function normalizeZero(value: number): number {
-  return Object.is(value, -0) ? 0 : value;
+  return value === 0 ? 0 : value;
 }
 
 export function isEntityId(value: number): value is EntityId {
@@ -46,7 +44,7 @@ export function entityId(value: number): EntityId {
   return value;
 }
 
-export function isSimTick(value: number): value is SimTick {
+function isSimTick(value: number): value is SimTick {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
@@ -87,7 +85,7 @@ export function controllerId(value: number): ControllerId {
   return value;
 }
 
-export function isSeqNo(value: number): value is SeqNo {
+function isSeqNo(value: number): value is SeqNo {
   return isU32(value);
 }
 
@@ -99,7 +97,7 @@ export function seqNo(value: number): SeqNo {
   return normalized;
 }
 
-export function isStateHash(value: number): value is StateHash {
+function isStateHash(value: number): value is StateHash {
   return isU32(value);
 }
 

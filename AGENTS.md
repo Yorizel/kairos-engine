@@ -24,7 +24,7 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 
 ## Gates & Lint (O Lint Manda)
 - `bun run check`: `effect-tsgo tsrs --noEmit` + `effect-tsgo oxlint --type-aware` (**0 erros, 0 warnings**).
-- Categorias Oxlint: `correctness`, `suspicious` e `perf` em `"error"`, `complexity <= 15`, `max-depth <= 3`, `max-params <= 5`, `import/no-cycle` (`ignoreTypes: false`), e `@kairos/oxlint` escopado por `overrides.files`.
+- Categorias Oxlint: `correctness`, `suspicious` e `perf` em `"error"`, `complexity <= 15`, `max-depth <= 3`, `max-params <= 5`, `import/no-cycle` (`ignoreTypes: false`), **`kairos/no-let` em `"error"` (proíbe `let` em todo lugar, exceto cabeçalho `for (let i = ...)` no hot-loop)**, e `@kairos/oxlint` escopado por `overrides.files`.
 - **Arquivo coeso não se divide à força:** use `max-lines: 800` apenas como alarme, sem teto artificial por função.
 - **Bug vira teste real** (sem mocks); nova regra de lint só na segunda ocorrência e de preferência nativa.
 - Revisão adversarial por fatia + 1 auditoria Zero-Base no fim da v1.

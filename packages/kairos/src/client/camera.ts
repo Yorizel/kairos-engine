@@ -96,8 +96,10 @@ export function makeCameraStack(initialPose: CameraPose): CameraStack {
   const layers: CameraLayer[] = [];
   const spring: SpringState = { ox: 0, oy: 0, oz: 0, vx: 0, vy: 0, vz: 0, stiffness: 180, damping: 22 };
   const wave: WaveState = { amplitude: 0, frequencyHz: 22, decay: 12, phase: 0 };
-  let liveBasis = basisFromPose(initialPose);
-  let latchedBasis: InputBasis | undefined;
+  const basis: { live: InputBasis; latched: InputBasis | undefined } = {
+    live: basisFromPose(initialPose),
+    latched: undefined,
+  };
 
   return {
     addLayer(layer: CameraLayer): void {
@@ -128,36 +130,32 @@ export function makeCameraStack(initialPose: CameraPose): CameraStack {
       if (!Number.isFinite(spec.amplitude) || spec.amplitude < 0 || !Number.isFinite(spec.frequencyHz) || spec.frequencyHz <= 0 || !Number.isFinite(spec.decay) || spec.decay < 0) {
         throw new RangeError("Invalid WaveSpec parameters");
       }
-      wave.amplitude = Math.max(wave.amplitude, spec.amplitude);
+      // The strongest wave wins whole: a weak one must not change how a strong one fades.
+      if (spec.amplitude < wave.amplitude) return;
+      wave.amplitude = spec.amplitude;
       wave.frequencyHz = spec.frequencyHz;
       wave.decay = spec.decay;
     },
     latchInputBasis(): void {
-      latchedBasis = liveBasis;
+      basis.latched = basis.live;
     },
     releaseInputBasis(): void {
-      latchedBasis = undefined;
+      basis.latched = undefined;
     },
     get inputBasis(): InputBasis {
-      return latchedBasis ?? liveBasis;
+      return basis.latched ?? basis.live;
     },
     step(basePose: CameraPose, dtSec: number): CameraPose {
       const dt = Math.max(0, Math.min(0.1, Number.isFinite(dtSec) ? dtSec : 0));
-      let pose = basePose;
-      for (const layer of layers) pose = layer.evaluate(pose, dt);
-      liveBasis = basisFromPose(pose);
+      const pose = layers.reduce((acc, layer) => layer.evaluate(acc, dt), basePose);
+      basis.live = basisFromPose(pose);
 
       stepSpring(spring, dt);
-      let wx = 0;
-      let wy = 0;
-      if (wave.amplitude > 1e-4) {
-        wave.phase += dt * wave.frequencyHz * Math.PI * 2;
-        wx = Math.sin(wave.phase) * wave.amplitude;
-        wy = Math.cos(wave.phase * 1.37) * wave.amplitude * 0.7;
-        wave.amplitude *= Math.exp(-wave.decay * dt);
-      } else {
-        wave.amplitude = 0;
-      }
+      const active = wave.amplitude > 1e-4;
+      if (active) wave.phase += dt * wave.frequencyHz * Math.PI * 2;
+      const wx = active ? Math.sin(wave.phase) * wave.amplitude : 0;
+      const wy = active ? Math.cos(wave.phase * 1.37) * wave.amplitude * 0.7 : 0;
+      wave.amplitude = active ? wave.amplitude * Math.exp(-wave.decay * dt) : 0;
 
       return {
         position: { x: pose.position.x + spring.ox + wx, y: pose.position.y + spring.oy + wy, z: pose.position.z + spring.oz },

@@ -2,7 +2,7 @@
 // Right-handed Y-up convention: local +Z maps to (sin(yaw), 0, cos(yaw)).
 
 import type { EntityId, SocketId } from "./ids.ts";
-import { detCos, detHypot2, detHypot3, detSin } from "./math.ts";
+import { detCos, detSin } from "./math.ts";
 
 export interface Vec3 {
   readonly x: number;
@@ -36,36 +36,39 @@ export interface SpatialVolume {
   readonly yaw: number;
 }
 
-const isNonNeg = (value: number): boolean => Number.isFinite(value) && value >= 0;
+// Squares of larger extents overflow a double.
+const MAX_EXTENT = 1e150;
+
+const isExtent = (value: number): boolean => value >= 0 && value <= MAX_EXTENT;
 
 function validAnnulus(s: Extract<VolumeShape, { readonly shape: "annulus" }>): boolean {
-  return isNonNeg(s.innerRadius) && isNonNeg(s.outerRadius) && s.innerRadius <= s.outerRadius && isNonNeg(s.halfHeight);
+  return isExtent(s.innerRadius) && isExtent(s.outerRadius) && s.innerRadius <= s.outerRadius && isExtent(s.halfHeight);
 }
 
 function validCone(s: Extract<VolumeShape, { readonly shape: "cone" }>): boolean {
-  return isNonNeg(s.radius) && isNonNeg(s.halfHeight) && Number.isFinite(s.halfAngleRad) && s.halfAngleRad >= 0 && s.halfAngleRad <= Math.PI;
+  return isExtent(s.radius) && isExtent(s.halfHeight) && Number.isFinite(s.halfAngleRad) && s.halfAngleRad >= 0 && s.halfAngleRad <= Math.PI;
 }
 
 export function isValidVolumeShape(shape: VolumeShape): boolean {
   switch (shape.shape) {
     case "sphere":
-      return isNonNeg(shape.radius);
+      return isExtent(shape.radius);
     case "capsule":
-      return isNonNeg(shape.halfHeight) && isNonNeg(shape.radius) && Number.isFinite(shape.pitch);
+      return isExtent(shape.halfHeight) && isExtent(shape.radius) && Number.isFinite(shape.pitch);
     case "obb":
-      return isNonNeg(shape.halfX) && isNonNeg(shape.halfY) && isNonNeg(shape.halfZ);
+      return isExtent(shape.halfX) && isExtent(shape.halfY) && isExtent(shape.halfZ);
     case "cylinder":
-      return isNonNeg(shape.radius) && isNonNeg(shape.halfHeight);
+      return isExtent(shape.radius) && isExtent(shape.halfHeight);
     case "annulus":
       return validAnnulus(shape);
     case "cone":
       return validCone(shape);
     case "corridor":
-      return isNonNeg(shape.length) && isNonNeg(shape.halfWidth) && isNonNeg(shape.halfHeight);
+      return isExtent(shape.length) && isExtent(shape.halfWidth) && isExtent(shape.halfHeight);
   }
 }
 
-export function isValidAnchor(anchor: VolumeAnchor): boolean {
+function isValidAnchor(anchor: VolumeAnchor): boolean {
   switch (anchor.kind) {
     case "world":
       return Number.isFinite(anchor.x) && Number.isFinite(anchor.y) && Number.isFinite(anchor.z);
@@ -80,59 +83,125 @@ export function isValidVolume(volume: SpatialVolume): boolean {
   return Number.isFinite(volume.yaw) && isValidAnchor(volume.anchor) && isValidVolumeShape(volume.shape);
 }
 
-export function volumeBoundingRadius(shape: VolumeShape): number {
-  if (!isValidVolumeShape(shape)) {
-    throw new RangeError(`Invalid VolumeShape dimensions for "${shape.shape}"`);
-  }
-  switch (shape.shape) {
-    case "sphere":
-      return shape.radius;
-    case "capsule":
-      return shape.halfHeight + shape.radius;
-    case "obb":
-      return detHypot3(shape.halfX, shape.halfY, shape.halfZ);
-    case "cylinder":
-      return detHypot2(shape.radius, shape.halfHeight);
-    case "annulus":
-      return detHypot2(shape.outerRadius, shape.halfHeight);
-    case "cone":
-      return detHypot2(shape.radius, shape.halfHeight);
-    case "corridor":
-      return detHypot3(shape.length, shape.halfWidth, shape.halfHeight);
-  }
-}
+const AABB_INFLATE = 1 + 1e-6;
+const AABB_FLOOR = 1e-150;
+
+const inflateExtent = (extent: number): number => extent * AABB_INFLATE + AABB_FLOOR;
 
 export interface VolumeTestContext {
-  readonly ox: number;
-  readonly oy: number;
-  readonly oz: number;
-  readonly cosYaw: number;
-  readonly sinYaw: number;
-  readonly cosHalfAngle: number;
-  readonly sinPitch: number;
-  readonly cosPitch: number;
+  ox: number;
+  oy: number;
+  oz: number;
+  dx: number;
+  dy: number;
+  dz: number;
+  cosYaw: number;
+  sinYaw: number;
+  cosHalfAngle: number;
+  sinPitch: number;
+  cosPitch: number;
+  halfX: number;
+  halfY: number;
+  halfZ: number;
 }
 
-export function prepareVolumeContext(shape: VolumeShape, origin: Vec3, yaw: number): VolumeTestContext {
+export function makeVolumeContext(): VolumeTestContext {
   return {
-    ox: origin.x,
-    oy: origin.y,
-    oz: origin.z,
-    cosYaw: detCos(yaw),
-    sinYaw: detSin(yaw),
-    cosHalfAngle: shape.shape === "cone" ? detCos(shape.halfAngleRad) : 0,
-    sinPitch: shape.shape === "capsule" ? detSin(shape.pitch) : 0,
-    cosPitch: shape.shape === "capsule" ? detCos(shape.pitch) : 1,
+    ox: 0,
+    oy: 0,
+    oz: 0,
+    dx: 0,
+    dy: 0,
+    dz: 0,
+    cosYaw: 1,
+    sinYaw: 0,
+    cosHalfAngle: 0,
+    sinPitch: 0,
+    cosPitch: 1,
+    halfX: 0,
+    halfY: 0,
+    halfZ: 0,
   };
+}
+
+function setRadialBounds(out: VolumeTestContext, radius: number, halfHeight: number): void {
+  const hr = inflateExtent(radius);
+  out.halfX = hr;
+  out.halfY = halfHeight;
+  out.halfZ = hr;
+}
+
+function setRotatedBounds(out: VolumeTestContext, shape: VolumeShape, yaw: number): void {
+  const cosYaw = detCos(yaw);
+  const sinYaw = detSin(yaw);
+  out.cosYaw = cosYaw;
+  out.sinYaw = sinYaw;
+  const ac = Math.abs(cosYaw);
+  const as = Math.abs(sinYaw);
+  switch (shape.shape) {
+    case "obb":
+      out.halfX = inflateExtent(shape.halfX * ac + shape.halfZ * as);
+      out.halfY = shape.halfY;
+      out.halfZ = inflateExtent(shape.halfX * as + shape.halfZ * ac);
+      return;
+    case "corridor":
+      out.halfX = inflateExtent(shape.length * as + shape.halfWidth * ac);
+      out.halfY = shape.halfHeight;
+      out.halfZ = inflateExtent(shape.length * ac + shape.halfWidth * as);
+      return;
+    case "cone":
+      out.cosHalfAngle = detCos(shape.halfAngleRad);
+      setRadialBounds(out, shape.radius, shape.halfHeight);
+      return;
+    case "capsule": {
+      const sinP = detSin(shape.pitch);
+      const cosP = detCos(shape.pitch);
+      out.sinPitch = sinP;
+      out.cosPitch = cosP;
+      const ax = Math.abs(sinYaw * sinP);
+      const ay = Math.abs(cosP);
+      const az = Math.abs(cosYaw * sinP);
+      out.halfX = inflateExtent(ax * shape.halfHeight + shape.radius);
+      out.halfY = inflateExtent(ay * shape.halfHeight + shape.radius);
+      out.halfZ = inflateExtent(az * shape.halfHeight + shape.radius);
+      return;
+    }
+    case "sphere":
+    case "cylinder":
+    case "annulus":
+      return;
+  }
+}
+
+export function fillVolumeContext(out: VolumeTestContext, shape: VolumeShape, yaw: number): void {
+  switch (shape.shape) {
+    case "sphere": {
+      const hr = inflateExtent(shape.radius);
+      out.halfX = hr;
+      out.halfY = hr;
+      out.halfZ = hr;
+      return;
+    }
+    case "cylinder":
+      setRadialBounds(out, shape.radius, shape.halfHeight);
+      return;
+    case "annulus":
+      setRadialBounds(out, shape.outerRadius, shape.halfHeight);
+      return;
+    case "obb":
+    case "corridor":
+    case "cone":
+    case "capsule":
+      setRotatedBounds(out, shape, yaw);
+      return;
+  }
 }
 
 function coneContains(
   shape: Extract<VolumeShape, { readonly shape: "cone" }>,
-  dx: number,
-  dy: number,
-  dz: number,
   ctx: VolumeTestContext,
 ): boolean {
+  const { dx, dy, dz } = ctx;
   if (Math.abs(dy) > shape.halfHeight) return false;
   const distSq = dx * dx + dz * dz;
   if (distSq > shape.radius * shape.radius) return false;
@@ -142,11 +211,9 @@ function coneContains(
 
 function capsuleContains(
   shape: Extract<VolumeShape, { readonly shape: "capsule" }>,
-  dx: number,
-  dy: number,
-  dz: number,
   ctx: VolumeTestContext,
 ): boolean {
+  const { dx, dy, dz } = ctx;
   const ax = ctx.sinYaw * ctx.sinPitch;
   const ay = ctx.cosPitch;
   const az = ctx.cosYaw * ctx.sinPitch;
@@ -159,11 +226,9 @@ function capsuleContains(
 
 function obbContains(
   shape: Extract<VolumeShape, { readonly shape: "obb" }>,
-  dx: number,
-  dy: number,
-  dz: number,
   ctx: VolumeTestContext,
 ): boolean {
+  const { dx, dy, dz } = ctx;
   if (Math.abs(dy) > shape.halfY) return false;
   const lx = dx * ctx.cosYaw - dz * ctx.sinYaw;
   const lz = dx * ctx.sinYaw + dz * ctx.cosYaw;
@@ -172,21 +237,18 @@ function obbContains(
 
 function corridorContains(
   shape: Extract<VolumeShape, { readonly shape: "corridor" }>,
-  dx: number,
-  dy: number,
-  dz: number,
   ctx: VolumeTestContext,
 ): boolean {
+  const { dx, dy, dz } = ctx;
   if (Math.abs(dy) > shape.halfHeight) return false;
   const forward = dx * ctx.sinYaw + dz * ctx.cosYaw;
   const lateral = dx * ctx.cosYaw - dz * ctx.sinYaw;
   return forward >= 0 && forward <= shape.length && Math.abs(lateral) <= shape.halfWidth;
 }
 
-export function shapeContainsPoint(shape: VolumeShape, ctx: VolumeTestContext, px: number, py: number, pz: number): boolean {
-  const dx = px - ctx.ox;
-  const dy = py - ctx.oy;
-  const dz = pz - ctx.oz;
+/** Tests the delta held in `ctx.dx/dy/dz`: passing doubles as arguments would box them on every candidate. */
+export function shapeContainsDelta(shape: VolumeShape, ctx: VolumeTestContext): boolean {
+  const { dx, dy, dz } = ctx;
   switch (shape.shape) {
     case "sphere":
       return dx * dx + dy * dy + dz * dz <= shape.radius * shape.radius;
@@ -198,17 +260,27 @@ export function shapeContainsPoint(shape: VolumeShape, ctx: VolumeTestContext, p
       return distSq >= shape.innerRadius * shape.innerRadius && distSq <= shape.outerRadius * shape.outerRadius;
     }
     case "obb":
-      return obbContains(shape, dx, dy, dz, ctx);
+      return obbContains(shape, ctx);
     case "corridor":
-      return corridorContains(shape, dx, dy, dz, ctx);
+      return corridorContains(shape, ctx);
     case "cone":
-      return coneContains(shape, dx, dy, dz, ctx);
+      return coneContains(shape, ctx);
     case "capsule":
-      return capsuleContains(shape, dx, dy, dz, ctx);
+      return capsuleContains(shape, ctx);
   }
 }
 
+const isFiniteVec3 = (v: Vec3): boolean => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
+
 export function volumeContainsPoint(volume: SpatialVolume, origin: Vec3, point: Vec3): boolean {
-  if (!isValidVolume(volume)) return false;
-  return shapeContainsPoint(volume.shape, prepareVolumeContext(volume.shape, origin, volume.yaw), point.x, point.y, point.z);
+  if (!isValidVolume(volume) || !isFiniteVec3(origin) || !isFiniteVec3(point)) return false;
+  const ctx = makeVolumeContext();
+  ctx.ox = origin.x;
+  ctx.oy = origin.y;
+  ctx.oz = origin.z;
+  fillVolumeContext(ctx, volume.shape, volume.yaw);
+  ctx.dx = point.x - origin.x;
+  ctx.dy = point.y - origin.y;
+  ctx.dz = point.z - origin.z;
+  return shapeContainsDelta(volume.shape, ctx);
 }

@@ -1,104 +1,67 @@
 #!/usr/bin/env bun
-// kairos CLI — `kairos dev`, `kairos build --target web`, and `--help` / `-h`.
+// kairos CLI — `kairos dev` and `kairos build --target web`.
 
-import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseArgs } from "node:util";
-import { Predicate, Schema } from "effect";
-import { BUILD_TARGETS, defineApp, type BuildTarget, type ResolvedAppConfig } from "./app.ts";
+import * as BunRuntime from "@effect/platform-bun/BunRuntime";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import { Console, Effect, FileSystem, Option, Predicate, Schema } from "effect";
+import { CliError, Command, Flag } from "effect/cli";
+import pkg from "../../package.json" with { type: "json" };
+import { parseAppConfig } from "./app.ts";
 import { buildWebTarget, startWebDev } from "./web.ts";
 
-const TargetSchema = Schema.Literals(BUILD_TARGETS);
-const PortSchema = Schema.NumberFromString.pipe(
-  Schema.check(Schema.isInt()),
-  Schema.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
+const oneLine = (cause: unknown): string =>
+  (Predicate.isError(cause) ? cause.message : String(cause)).replaceAll(/\s+/gu, " ").trim();
+
+const userError = (prefix: string) => (cause: unknown): CliError.UserError =>
+  new CliError.UserError({ cause, userMessage: `${prefix}${oneLine(cause)}` });
+
+const root = Flag.Directory("root").pipe(
+  Flag.withDescription("Project directory containing kairos.config.ts"),
+  Flag.withDefault("."),
 );
+const port = Flag.Int("port").pipe(
+  Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
+  Flag.withDescription("Dev server port override (1..65535)"),
+  Flag.optional,
+);
+const target = Flag.Literals("target", ["web"]).pipe(Flag.withDescription("Build target"), Flag.withDefault("web"));
 
-const decodeTarget = Schema.decodeUnknownSync(TargetSchema);
-const decodePort = Schema.decodeUnknownSync(PortSchema);
-
-export const KAIROS_CLI_HELP = [
-  "Usage: kairos <command> [options]",
-  "",
-  "Commands:",
-  "  dev     Start Vite 8 WebGPU dev server for kairos.config.ts",
-  "  build   Build production web bundle (dist/web)",
-  "",
-  "Options:",
-  "  --root <dir>     Project directory containing kairos.config.ts (default: cwd)",
-  "  --port <port>    Dev server port override (1..65535)",
-  "  --target <web>   Build target (default: web)",
-  "  -h, --help       Show this help message",
-].join("\n");
-
-export interface ParsedCliCommand {
-  readonly command: "dev" | "build" | "help";
-  readonly root: string;
-  readonly target: BuildTarget;
-  readonly port?: number;
-}
-
-export function parseKairosCli(argv: ReadonlyArray<string>): ParsedCliCommand {
-  const { positionals, values } = parseArgs({
-    args: [...argv],
-    strict: true,
-    allowPositionals: true,
-    options: {
-      target: { type: "string" },
-      root: { type: "string" },
-      port: { type: "string" },
-      help: { type: "boolean", short: "h" },
+const loadConfig = Effect.fnUntraced(function*(rootDir: string) {
+  const path = join(resolve(rootDir), "kairos.config.ts");
+  const fs = yield* FileSystem.FileSystem;
+  if (!(yield* fs.exists(path))) return yield* userError("Missing ")(path);
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const loaded: unknown = await import(pathToFileURL(path).href);
+      return parseAppConfig(Predicate.hasProperty(loaded, "default") ? loaded.default : undefined);
     },
+    catch: userError("Invalid kairos.config.ts: "),
   });
-  const root = resolve(values.root ?? process.cwd());
-  if (values.help === true || positionals[0] === "help") {
-    return { command: "help", root, target: "web" };
-  }
-  const cmd = positionals[0];
-  if (cmd !== "dev" && cmd !== "build") {
-    throw new RangeError(`Expected command "dev" or "build", got "${cmd ?? ""}"`);
-  }
-  const target: BuildTarget = values.target === undefined ? "web" : decodeTarget(values.target);
-  const port = values.port === undefined ? undefined : decodePort(values.port);
-  return port === undefined ? { command: cmd, root, target } : { command: cmd, root, target, port };
-}
+});
 
-export async function loadAppConfig(rootDir: string): Promise<ResolvedAppConfig> {
-  const configPath = join(resolve(rootDir), "kairos.config.ts");
-  if (!existsSync(configPath)) throw new RangeError(`Missing kairos.config.ts in "${rootDir}"`);
-  const loaded: unknown = await import(pathToFileURL(configPath).href);
-  if (!Predicate.isObject(loaded) || !("default" in loaded)) {
-    throw new RangeError(`kairos.config.ts in "${rootDir}" must default-export defineApp({ title, entry })`);
-  }
-  return defineApp(loaded.default);
-}
+const dev = Command.make("dev", { root, port }, Effect.fnUntraced(function*(flags) {
+  const config = yield* loadConfig(flags.root);
+  const server = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => startWebDev(flags.root, { ...config, port: Option.getOrElse(flags.port, () => config.port) }),
+      catch: userError(""),
+    }),
+    (started) => Effect.promise(() => started.close()),
+  );
+  yield* Console.log(`[kairos] dev running at ${server.url}`);
+  return yield* Effect.never;
+}, Effect.scoped)).pipe(Command.withDescription("Start the WebGPU dev server"));
 
-export async function runKairosCli(argv: ReadonlyArray<string>): Promise<void> {
-  const parsed = parseKairosCli(argv);
-  if (parsed.command === "help") {
-    console.log(KAIROS_CLI_HELP);
-    return;
-  }
-  const baseConfig = await loadAppConfig(parsed.root);
-  const config: ResolvedAppConfig = parsed.port === undefined ? baseConfig : { ...baseConfig, port: parsed.port };
+const build = Command.make("build", { root, target }, Effect.fnUntraced(function*(flags) {
+  const config = yield* loadConfig(flags.root);
+  const outDir = yield* Effect.tryPromise({ try: () => buildWebTarget(flags.root, config), catch: userError("") });
+  yield* Console.log(`[kairos] built ${flags.target} target -> ${outDir}`);
+})).pipe(Command.withDescription("Build the production bundle into <outDir>/web"));
 
-  if (parsed.command === "dev") {
-    const started = await startWebDev(parsed.root, config);
-    console.log(`[kairos] dev (${parsed.target}) running at ${started.url}`);
-    const shutdown = (): void => {
-      void started.close().finally(() => {
-        process.exit(0);
-      });
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-    return;
-  }
-  const outDir = await buildWebTarget(parsed.root, config);
-  console.log(`[kairos] built web target -> ${outDir}`);
-}
+const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build]));
 
 if (import.meta.main) {
-  await runKairosCli(Bun.argv.slice(2));
+  Command.run(kairos, { version: pkg.version }).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
 }

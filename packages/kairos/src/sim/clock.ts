@@ -1,7 +1,7 @@
 // kairos/sim/clock — Deterministic SimClock and full-period Mulberry32 named RngStreams (zero unused timeScale/WakeHeap bloat).
 
 import { nextTick, simTick, type SimTick } from "../protocol/ids.ts";
-import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
+import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
 
 export interface RngStream {
   readonly name: string;
@@ -26,31 +26,24 @@ export interface SimClock {
 }
 
 function mulberry32Step(state: number): number {
-  let t = state >>> 0;
-  t = Math.imul(t ^ (t >>> 15), t | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return (t ^ (t >>> 14)) >>> 0;
+  const a = Math.imul(state ^ (state >>> 15), state | 1);
+  const b = a ^ (a + Math.imul(a ^ (a >>> 7), a | 61));
+  return (b ^ (b >>> 14)) >>> 0;
 }
 
-export function deriveStreamSeed(baseSeed: number, name: string): number {
+function deriveStreamSeed(baseSeed: number, name: string): number {
   if (name.trim().length === 0) throw new RangeError("RngStream name must be non-empty");
-  let h = (0x811c9dc5 ^ (baseSeed >>> 0)) >>> 0;
-  for (let i = 0; i < name.length; i += 1) {
-    const code = name.charCodeAt(i);
-    h = Math.imul(h ^ (code & 0xff), 0x01000193) >>> 0;
-    h = Math.imul(h ^ ((code >>> 8) & 0xff), 0x01000193) >>> 0;
-  }
-  return mulberry32Step((h + 0x6d2b79f5) >>> 0);
+  return mulberry32Step((fnvMixString(fnvMixU32(FNV_OFFSET_BASIS, baseSeed), name) + 0x6d2b79f5) >>> 0);
 }
 
-export function makeRngStream(name: string, initialSeed: number): RngStream {
-  let state = initialSeed >>> 0;
+function makeRngStream(name: string, initialSeed: number): RngStream {
+  const rng = { state: initialSeed >>> 0 };
   return {
     name,
-    state: () => state,
+    state: () => rng.state,
     nextU32(): number {
-      state = (state + 0x6d2b79f5) >>> 0;
-      return mulberry32Step(state);
+      rng.state = (rng.state + 0x6d2b79f5) >>> 0;
+      return mulberry32Step(rng.state);
     },
     nextFloat(): number {
       return this.nextU32() / 0x1_0000_0000;
@@ -70,14 +63,14 @@ export function makeSimClock(options: SimClockOptions): SimClock {
   }
   if (!Number.isInteger(options.seed)) throw new RangeError(`Invalid seed: ${String(options.seed)}`);
 
-  let currentTick = simTick(0);
+  const time = { tick: simTick(0) };
   const fixedDt = options.fixedDt;
   const seed = options.seed >>> 0;
   const streams = new Map<string, RngStream>();
 
   return {
     get tick(): SimTick {
-      return currentTick;
+      return time.tick;
     },
     get fixedDt(): number {
       return fixedDt;
@@ -86,8 +79,8 @@ export function makeSimClock(options: SimClockOptions): SimClock {
       return seed;
     },
     advance(): SimTick {
-      currentTick = nextTick(currentTick, 1);
-      return currentTick;
+      time.tick = nextTick(time.tick, 1);
+      return time.tick;
     },
     stream(name: string): RngStream {
       const existing = streams.get(name);
@@ -97,15 +90,14 @@ export function makeSimClock(options: SimClockOptions): SimClock {
       return created;
     },
     hashState(h: number, scratch: DataView): number {
-      let acc = fnvMixF64(fnvMixU32(h, seed), fixedDt, scratch);
-      const names = Array.from(streams.keys()).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      acc = fnvMixU32(acc, names.length);
-      for (const name of names) {
-        const s = streams.get(name);
-        if (s === undefined) continue;
-        acc = fnvMixU32(fnvMixString(acc, name), s.state());
+      const acc = { sum: 0, used: 0 };
+      for (const [name, stream] of streams) {
+        // A stream that was only looked up has the same future as one never created.
+        if (stream.state() === deriveStreamSeed(seed, name)) continue;
+        acc.used += 1;
+        acc.sum = mixUnordered(acc.sum, fnvMixU32(fnvMixString(FNV_OFFSET_BASIS, name), stream.state()));
       }
-      return acc;
+      return fnvMixU32(fnvMixU32(fnvMixF64(fnvMixU32(h, seed), fixedDt, scratch), acc.used), acc.sum);
     },
   };
 }

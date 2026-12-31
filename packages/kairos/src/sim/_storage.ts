@@ -2,18 +2,21 @@
 
 import { entityId, isEntityId } from "../protocol/ids.ts";
 import type { NumericTypedArray } from "../protocol/snapshot.ts";
-import {
-  isDenseSlot,
-  type ColumnKind,
-  type DenseSlot,
-  type FieldHandle,
-  type ReadonlyNumericColumn,
-  type WriteNumericColumn,
+import type {
+  ColumnKind,
+  DenseSlot,
+  FieldHandle,
+  ReadonlyNumericColumn,
+  WriteNumericColumn,
 } from "./columns.ts";
 
 export interface LiveColumnBacking {
   readonly field: FieldHandle;
   data: NumericTypedArray;
+}
+
+export interface CountSource {
+  readonly count: number;
 }
 
 export function allocateTypedArray(kind: ColumnKind, length: number): NumericTypedArray {
@@ -91,7 +94,7 @@ function checkF32Value(n: number, raw: number): number {
 }
 
 export function validateColumnValue(kind: ColumnKind, value: number): number {
-  const n = Object.is(value, -0) ? 0 : value;
+  const n = value === 0 ? 0 : value;
   if (!Number.isFinite(n)) throw new RangeError(`Non-finite column write: ${String(value)}`);
   switch (kind) {
     case "f32":
@@ -112,58 +115,54 @@ export function validateColumnValue(kind: ColumnKind, value: number): number {
   }
 }
 
-export function makeLiveReadColumn(backing: LiveColumnBacking, getCount: () => number): ReadonlyNumericColumn {
-  const { key, kind, stride } = backing.field;
-  return {
-    kind,
-    key,
-    stride,
-    get length(): number {
-      return getCount();
-    },
-    get(slot: DenseSlot, lane = 0): number {
-      const count = getCount();
-      if (!isDenseSlot(slot) || slot >= count) {
-        throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
-      }
-      if (!Number.isInteger(lane) || lane < 0 || lane >= stride) {
-        throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
-      }
-      return backing.data[slot * stride + lane] ?? 0;
-    },
-  };
+export class LiveReadColumn implements ReadonlyNumericColumn {
+  readonly kind: ColumnKind;
+  readonly key: string;
+  readonly stride: number;
+  protected readonly backing: LiveColumnBacking;
+  protected readonly source: CountSource;
+
+  constructor(backing: LiveColumnBacking, source: CountSource) {
+    this.backing = backing;
+    this.source = source;
+    this.kind = backing.field.kind;
+    this.key = backing.field.key;
+    this.stride = backing.field.stride;
+  }
+
+  get length(): number {
+    return this.source.count;
+  }
+
+  get(slot: DenseSlot, lane = 0): number {
+    const count = this.source.count;
+    if ((slot >>> 0) !== slot || slot >= count) {
+      throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
+    }
+    const stride = this.stride;
+    if ((lane >>> 0) !== lane || lane >= stride) {
+      throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
+    }
+    return this.backing.data[slot * stride + lane] ?? 0;
+  }
 }
 
-export function makeLiveWriteColumn(backing: LiveColumnBacking, getCount: () => number): WriteNumericColumn {
-  const { key, kind, stride } = backing.field;
-  return {
-    kind,
-    key,
-    stride,
-    get length(): number {
-      return getCount();
-    },
-    get(slot: DenseSlot, lane = 0): number {
-      const count = getCount();
-      if (!isDenseSlot(slot) || slot >= count) {
-        throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
-      }
-      if (!Number.isInteger(lane) || lane < 0 || lane >= stride) {
-        throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
-      }
-      return backing.data[slot * stride + lane] ?? 0;
-    },
-    set(slot: DenseSlot, value: number, lane = 0): void {
-      const count = getCount();
-      if (!isDenseSlot(slot) || slot >= count) {
-        throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
-      }
-      if (!Number.isInteger(lane) || lane < 0 || lane >= stride) {
-        throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
-      }
-      backing.data[slot * stride + lane] = validateColumnValue(kind, value);
-    },
-  };
+export class LiveWriteColumn extends LiveReadColumn implements WriteNumericColumn {
+  set(slot: DenseSlot, value: number, lane = 0): void {
+    const count = this.source.count;
+    if ((slot >>> 0) !== slot || slot >= count) {
+      throw new RangeError(`DenseSlot out of bounds: ${String(slot)} (count ${String(count)})`);
+    }
+    const stride = this.stride;
+    if ((lane >>> 0) !== lane || lane >= stride) {
+      throw new RangeError(`Invalid column lane: ${String(lane)} (stride ${String(stride)})`);
+    }
+    const kind = this.kind;
+    this.backing.data[slot * stride + lane] =
+      (kind === "f64" || kind === "vec3") && Number.isFinite(value)
+        ? (value === 0 ? 0 : value)
+        : validateColumnValue(kind, value);
+  }
 }
 
 export function copySlot(data: NumericTypedArray, stride: number, fromSlot: DenseSlot, toSlot: DenseSlot): void {
@@ -172,13 +171,16 @@ export function copySlot(data: NumericTypedArray, stride: number, fromSlot: Dens
   for (let lane = 0; lane < stride; lane += 1) data[dst + lane] = data[src + lane] ?? 0;
 }
 
+const F32_MAX = 3.4028234663852886e38;
+
 export function saturateColumnValue(kind: ColumnKind, raw: number): number {
   const n = Object.is(raw, -0) ? 0 : raw;
   switch (kind) {
     case "f32":
+      return Math.max(-F32_MAX, Math.min(F32_MAX, n));
     case "f64":
     case "vec3":
-      return n;
+      return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, n));
     case "u8":
       return Math.max(0, Math.min(0xff, Math.round(n)));
     case "u16":

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Arbitrary, Effect, Schema } from "effect";
-import { controllerId, seqNo, simTick, type EntityId } from "kairos/protocol/ids";
+import { controllerId, seqNo, simTick, stateHash, type EntityId } from "kairos/protocol/ids";
 import { defineAction } from "kairos/sim/actions";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
 import { Plugin } from "kairos/sim/plugin";
@@ -113,7 +113,7 @@ function buildArenaWorld(seed: number): World {
 
 describe("kairos/testing POC end-to-end", () => {
   test("runs synchronous deterministic Scenario with typed Ctx and immediate error propagation", () => {
-    let onTickCalls = 0;
+    const onTickCalls = { value: 0 };
     const r1 = runScenario({
       ticks: 60,
       seed: 2026,
@@ -121,7 +121,7 @@ describe("kairos/testing POC end-to-end", () => {
       setup: setupDriftWorld,
       onTick: (_world, entity) => {
         expect(entity).toBeGreaterThanOrEqual(1);
-        onTickCalls += 1;
+        onTickCalls.value += 1;
       },
     });
     const r2 = runScenario({
@@ -137,7 +137,7 @@ describe("kairos/testing POC end-to-end", () => {
       setup: setupDriftWorld,
     });
 
-    expect(onTickCalls).toBe(60);
+    expect(onTickCalls.value).toBe(60);
     expect(r1.seed).toBe(2026);
     expect(r1.stateHash).toBe(r2.stateHash);
     expect(r1.stateHash).not.toBe(rDiff.stateHash);
@@ -180,7 +180,12 @@ describe("kairos/testing POC end-to-end", () => {
 
     expect(report.invariant).toBe(true);
     expect(report.distinctOrders).toBeGreaterThanOrEqual(2);
-    expect(report.stateHash).toBeDefined();
+    expect(report.mismatch).toBeUndefined();
+
+    const orders = [["a,b", "c"], ["a", "b,c"]];
+    const broken = proveScheduleInvariance((seed) => ({ seed, order: orders[seed] ?? [], stateHash: stateHash(seed) }), [0, 1]);
+    expect(broken.distinctOrders).toBe(2);
+    expect([broken.invariant, broken.mismatch?.baseline.seed, broken.mismatch?.diverging.seed]).toEqual([false, 0, 1]);
     expect(() => proveScheduleInvariance(() => ({ seed: 1, order: [], stateHash: buildArenaWorld(1).snapshot().stateHash }), [])).toThrow(RangeError);
   });
 
@@ -205,7 +210,7 @@ describe("kairos/testing POC end-to-end", () => {
     );
     expect(result._tag).toBe("Passed");
 
-    // Throw inside buildAndRun MUST produce Falsified with shrunkInput (NEVER Die)!
+    // Throw inside buildAndRun MUST produce Falsified with reason "threw" and shrunkInput (NEVER Die)!
     const NumSchema = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 200 }));
     const failRes = await Effect.runPromise(
       checkWorldProperty(
@@ -220,6 +225,89 @@ describe("kairos/testing POC end-to-end", () => {
     expect(failRes._tag).toBe("Falsified");
     if (failRes._tag === "Falsified") {
       expect(failRes.shrunkInput).toBe(50);
+      expect(failRes.failure._tag).toBe("PropertyError");
+      if (failRes.failure._tag === "PropertyError") {
+        expect(failRes.failure.error.reason).toBe("threw");
+      }
+    }
+
+    // Nondeterministic buildAndRun MUST produce Falsified with reason "nondeterministic"
+    const callCount = { value: 0 };
+    const nondetRes = await Effect.runPromise(
+      checkWorldProperty(
+        Arbitrary.schema(NumSchema),
+        (n) => {
+          callCount.value += 1;
+          const world = buildArenaWorld(1 + (callCount.value % 2));
+          world.write(ArenaVel.fields.vx).set(denseSlot(0), n);
+          world.step();
+          return world;
+        },
+        { runs: 5, seed: 11 },
+      ),
+    );
+    expect(nondetRes._tag).toBe("Falsified");
+    if (nondetRes._tag === "Falsified") {
+      expect(nondetRes.failure._tag).toBe("PropertyError");
+      if (nondetRes.failure._tag === "PropertyError") {
+        expect(nondetRes.failure.error.reason).toBe("nondeterministic");
+      }
+    }
+
+    // Predicate failure produces Falsified with reason "predicate_failed"
+    const predFailRes = await Effect.runPromise(
+      checkWorldProperty(
+        Arbitrary.schema(NumSchema),
+        () => buildArenaWorld(1),
+        { runs: 25, seed: 13 },
+        (_world, n) => n < 10,
+      ),
+    );
+    expect(predFailRes._tag).toBe("Falsified");
+    if (predFailRes._tag === "Falsified") {
+      expect(predFailRes.shrunkInput).toBe(10);
+      expect(predFailRes.failure._tag).toBe("PropertyError");
+      if (predFailRes.failure._tag === "PropertyError") {
+        expect(predFailRes.failure.error.reason).toBe("predicate_failed");
+      }
+    }
+
+    // stateHash is captured at end of each run BEFORE predicate or replay can step the world again
+    const stepInPredRes = await Effect.runPromise(
+      checkWorldProperty(
+        Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 }))),
+        (seed) => {
+          const world = buildArenaWorld(seed);
+          world.step();
+          return world;
+        },
+        { runs: 5, seed: 17 },
+        (world) => {
+          world.step();
+          return world.clock.tick === simTick(2);
+        },
+      ),
+    );
+    expect(stepInPredRes._tag).toBe("Passed");
+
+    // Non-finite column writes are rejected by columns themselves, yielding Falsified with reason "threw"
+    const nonFiniteWriteRes = await Effect.runPromise(
+      checkWorldProperty(
+        Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 }))),
+        (seed) => {
+          const world = buildArenaWorld(seed);
+          world.write(ArenaVel.fields.vx).set(denseSlot(0), Number.POSITIVE_INFINITY);
+          return world;
+        },
+        { runs: 3, seed: 19 },
+      ),
+    );
+    expect(nonFiniteWriteRes._tag).toBe("Falsified");
+    if (nonFiniteWriteRes._tag === "Falsified") {
+      expect(nonFiniteWriteRes.failure._tag).toBe("PropertyError");
+      if (nonFiniteWriteRes.failure._tag === "PropertyError") {
+        expect(nonFiniteWriteRes.failure.error.reason).toBe("threw");
+      }
     }
   });
 });

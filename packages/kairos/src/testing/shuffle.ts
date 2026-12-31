@@ -1,6 +1,6 @@
 // kairos/testing/shuffle — deterministic same-phase schedule permutation via Effect Random.shuffle + Random.withSeed.
 
-import { Effect, Random } from "effect";
+import { Array as Arr, Effect, Order, Random } from "effect";
 import type { StateHash } from "../protocol/ids.ts";
 import type { SystemDef } from "../sim/system.ts";
 import type { World } from "../sim/world.ts";
@@ -16,32 +16,24 @@ export interface ScheduleShuffleResult extends ScheduleShuffleOrder {
 
 export interface ScheduleInvarianceReport {
   readonly invariant: boolean;
-  readonly stateHash: StateHash | undefined;
+  readonly stateHash: StateHash;
   readonly distinctOrders: number;
+  /** The first run and the first one that disagrees with it: replay either from its seed. */
+  readonly mismatch?: { readonly baseline: ScheduleShuffleResult; readonly diverging: ScheduleShuffleResult };
 }
 
-export function permuteSamePhase(systems: ReadonlyArray<SystemDef>, seed: number): SystemDef[] {
-  const phases = new Map<number, SystemDef[]>();
-  for (const system of systems) {
-    const bucket = phases.get(system.phase);
-    if (bucket === undefined) phases.set(system.phase, [system]);
-    else bucket.push(system);
-  }
-  const phaseIds = Array.from(phases.keys()).toSorted((a, b) => a - b);
-  return Effect.runSync(
-    Effect.gen(function* () {
-      const ordered: SystemDef[] = [];
-      for (const phase of phaseIds) {
-        const shuffled = yield* Random.shuffle(phases.get(phase) ?? []);
-        ordered.push(...shuffled);
-      }
-      return ordered;
-    }).pipe(Random.withSeed(seed)),
+const shuffleSamePhase = Effect.fnUntraced(function* (systems: ReadonlyArray<SystemDef>) {
+  const buckets = Arr.sortWith(
+    Object.entries(Arr.groupBy(systems, (s) => String(s.phase))),
+    ([phase]) => Number(phase),
+    Order.Number,
   );
-}
+  const shuffled = yield* Effect.forEach(buckets, ([, group]) => Random.shuffle(group));
+  return Arr.flatten(shuffled);
+});
 
 export function applyScheduleShuffle(world: World, seed: number): ScheduleShuffleOrder {
-  const ordered = permuteSamePhase(world.systems(), seed);
+  const ordered = Effect.runSync(shuffleSamePhase(world.systems()).pipe(Random.withSeed(seed)));
   world.setSystems(ordered);
   return { seed, order: ordered.map((s) => s.id) };
 }
@@ -50,17 +42,14 @@ export function proveScheduleInvariance(
   run: (seed: number) => ScheduleShuffleResult,
   seeds: ReadonlyArray<number>,
 ): ScheduleInvarianceReport {
-  const firstSeed = seeds[0];
-  if (firstSeed === undefined) throw new RangeError("proveScheduleInvariance requires at least one seed");
-  const first = run(firstSeed);
-  const seenOrders = new Set<string>([first.order.join(",")]);
-  let invariant = true;
-  for (let i = 1; i < seeds.length; i += 1) {
-    const seed = seeds[i];
-    if (seed === undefined) continue;
-    const result = run(seed);
-    seenOrders.add(result.order.join(","));
-    if (result.stateHash !== first.stateHash) invariant = false;
-  }
-  return { invariant, stateHash: first.stateHash, distinctOrders: seenOrders.size };
+  const results = seeds.map((seed) => run(seed));
+  const [baseline] = results;
+  if (baseline === undefined) throw new RangeError("proveScheduleInvariance requires at least one seed");
+  const diverging = results.find((r) => r.stateHash !== baseline.stateHash);
+  return {
+    invariant: diverging === undefined,
+    stateHash: baseline.stateHash,
+    distinctOrders: new Set(results.map((r) => JSON.stringify(r.order))).size,
+    ...(diverging === undefined ? {} : { mismatch: { baseline, diverging } }),
+  };
 }

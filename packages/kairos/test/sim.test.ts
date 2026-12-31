@@ -64,14 +64,14 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested arena queries, i
     world.attach(e2, Marker);
 
     const outer = world.query({ all: [Body] });
-    let visited = 0;
+    const visited = { value: 0 };
     for (let i = 0; i < outer.count; i += 1) {
       const inner = world.query({ all: [Body, Marker] });
       expect(inner.count).toBe(1);
       expect(outer.entityAt(i)).toBeGreaterThanOrEqual(1);
-      visited += 1;
+      visited.value += 1;
     }
-    expect(visited).toBe(4);
+    expect(visited.value).toBe(4);
     world.step();
     expect(() => outer.count).toThrow(RangeError);
 
@@ -365,7 +365,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
       ],
     });
 
-    let phase2SawSpawnedSpark = false;
+    const phase2SawSpawnedSpark = { value: false };
     const plugin = Plugin.make({
       id: "full_data",
       tags: ["vulnerable", "marked", "sparked"],
@@ -401,7 +401,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
             const ownerCol = w.read(Meter.fields.owner);
             const q = w.query({ all: [Meter] });
             for (let i = 0; i < q.count; i += 1) {
-              if (ownerCol.get(q.slotAt(i)) !== 0) phase2SawSpawnedSpark = true;
+              if (ownerCol.get(q.slotAt(i)) !== 0) phase2SawSpawnedSpark.value = true;
             }
           },
         }),
@@ -424,7 +424,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     expect(tSlot !== undefined && world.read(Meter.fields.value).get(tSlot)).toBe(20);
     expect(tSlot !== undefined && world.read(Meter.fields.peak).get(tSlot)).toBe(42);
     expect(world.tags.has(tgt, "marked")).toBe(true);
-    expect(phase2SawSpawnedSpark).toBe(true);
+    expect(phase2SawSpawnedSpark.value).toBe(true);
     expect(world.entityCount).toBe(3);
 
     // All 4 cues fired cleanly: on_window, on_tag_enter, cue EffectOp, and on_contact!
@@ -526,7 +526,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     wBuf0.intents.push({ tick: simTick(2), controller: controllerId(1), seq: seqNo(0), bufferTicks: 0, intent: { kind: "discrete", actionId: "x", pressed: true } });
     expect(wBufU.snapshot().stateHash).not.toBe(wBuf0.snapshot().stateHash);
 
-    // #6 + #7 + #8: profile passive cancel rules fire, cancelling passive buff does NOT kill unrelated action, tags.clear() bumps generation so old timer cannot kill new tag!
+    // #6 + #7 + #8: profile passive cancel rules fire, cancelling passive buff does NOT kill unrelated action, cancel bumps generation so old timer cannot kill new tag!
     const actFree = defineAction({ id: "free", duration: 6, windows: [{ key: "w", fromTick: 0, toTick: 4 }] });
     const actTagged = defineAction({ id: "tagged", duration: 6, grantTags: ["acting"], windows: [{ key: "w", fromTick: 0, toTick: 4 }] });
     const wTags = makeWorld({
@@ -547,20 +547,23 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     const haltProf = compileProfile([actFree, actTagged], [definePatch({ id: "h", target: "*", phase: 1, ops: [{ path: "grantTags", op: "append", value: ["halted"] }] })], wTags.tagGraph);
     wTags.setProfile(et, buffProf);
     wTags.actions.start(et, "free", simTick(0));
-    wTags.addTag(et, "dispel");
+    const firstDispel = wTags.addTag(et, "dispel");
     expect(wTags.actions.isActive(et)).toBe(true); // #7: cancelling passive buff did NOT cancel unrelated action!
+    firstDispel?.revoke();
 
     wTags.actions.start(et, "tagged", simTick(0));
     wTags.setProfile(et, haltProf);
     expect(wTags.actions.isActive(et)).toBe(false); // #6: profile passive halted cancelled acting action!
 
-    wTags.addTag(et, "x", { ticks: 2 });
-    wTags.tags.clear(et);
-    wTags.addTag(et, "x"); // permanent tag after clear
+    const timedBuff = wTags.addTag(et, "buff", { ticks: 2 });
+    const cancelBuff = wTags.addTag(et, "dispel"); // cancels buff -> bumps generation without cancelling timer
+    expect(timedBuff?.revoked).toBe(true);
+    cancelBuff?.revoke();
+    wTags.addTag(et, "buff"); // permanent tag after cancel
     wTags.step();
     wTags.step();
     wTags.step();
-    expect(wTags.tags.has(et, "x")).toBe(true); // #8: old timer did NOT release permanent tag!
+    expect(wTags.tags.has(et, "buff")).toBe(true); // #8: old timer did NOT release permanent tag!
 
     // #9 + #10 + #11: modifier revert by ID (no over-removal, no leak on bad stat), SpawnOptions pose overrides Prefab Transform, upfront validation & u16 saturation!
     const prefTx = definePrefab({
@@ -711,7 +714,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     expect(wSC.tags.has(esc, "release")).toBe(false);
 
     // 3. windowEvents stays frozen during system phase (cancelling in one system does not mutate count for peer)!
-    let observedWinCount = -1;
+    const observedWinCount = { value: -1 };
     const wFreeze = makeWorld({
       plugins: [
         Plugin.make({
@@ -719,7 +722,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
           actions: [defineAction({ id: "a", duration: 6, windows: [{ key: "w", fromTick: 0, toTick: 4 }] })],
           systems: [
             System.define({ id: "canceller", phase: 1, owns: [], reads: [], run(v): void { v.actions.cancel(v.entityAt(denseSlot(0)), v.clock.tick); } }),
-            System.define({ id: "observer", phase: 1, owns: [], reads: [], run(v): void { observedWinCount = v.windowEvents.count; } }),
+            System.define({ id: "observer", phase: 1, owns: [], reads: [], run(v): void { observedWinCount.value = v.windowEvents.count; } }),
           ],
         }),
       ],
@@ -727,7 +730,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     const ef = wFreeze.spawn();
     wFreeze.actions.start(ef, "a", simTick(0));
     wFreeze.step(); // enter + active = 2; cancel during phase 1 pushes exit which MUST be ignored while frozen!
-    expect(observedWinCount).toBe(2);
+    expect(observedWinCount.value).toBe(2);
 
     // 4. SpawnOptions { y: 1 } vs { x: 0, y: 1 } hash differently!
     const wSO1 = makeWorld({ plugins: [Plugin.make({ id: "so", prefabs: [definePrefab({ id: "u", components: [{ component: Transform, values: { x: 5 } }] })] })] });
@@ -736,8 +739,8 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     wSO2.commands.spawn("u", { x: 0, y: 1 });
     expect(wSO1.snapshot().stateHash).not.toBe(wSO2.snapshot().stateHash);
 
-    // 5. actions.start inside system with reads: [] does NOT leak Transform position into cue!
-    let leakedX = -1;
+    // 5. SystemView.cues exposes no point data (no .read), while tag cues carry the entity's real position!
+    const hasReadOnViewCues = { value: true };
     const wLeak = makeWorld({
       plugins: [
         Plugin.make({
@@ -753,7 +756,7 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
               reads: [],
               run(v): void {
                 v.actions.start(v.entityAt(denseSlot(0)), "a", v.clock.tick);
-                leakedX = v.cues.count > 0 ? v.cues.read(0).payload.point.x : -99;
+                hasReadOnViewCues.value = "read" in v.cues;
               },
             }),
           ],
@@ -763,7 +766,9 @@ describe("kairos/sim v0.4.0 — Timed Tags, Generic Path ActionPatch, Auto-Rever
     wLeak.spawn();
     wLeak.write(Transform.fields.x).set(denseSlot(0), 77);
     wLeak.step();
-    expect(leakedX).toBe(0);
+    expect(hasReadOnViewCues.value).toBe(false);
+    expect(wLeak.cues.count).toBe(1);
+    expect(wLeak.cues.read(0).payload.point.x).toBe(77);
 
     // 6. view.intents.possession.possess automatically clears buffered input!
     const wPoss = makeWorld({ plugins: [Plugin.make({ id: "ps", tags: ["lock"], actions: [actA] })] });
@@ -797,13 +802,16 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
       { when: "muted", target: "active", kind: "cancels" },
       { when: "muted", target: "active", kind: "blocks" },
     ]);
-    const l1 = tags.add(e, "bound");
+    const boundBit = graph.bitOf("bound");
+    const mutedBit = graph.bitOf("muted");
+    const gBound = tags.acquireBit(e, boundBit);
     expect(tags.has(e, "active")).toBe(true);
-    const muted = tags.add(e, "muted");
+    const gMuted = tags.acquireBit(e, mutedBit);
     tags.applyRules(e, rules);
-    expect(l1.revoked).toBe(true);
+    expect(tags.isGenerationCurrent(e, boundBit, gBound)).toBe(false);
     expect(canAddTag(tags, graph, e, "bound", rules)).toBe(false);
-    muted.revoke();
+    tags.releaseBit(e, mutedBit, gMuted);
+    expect(tags.has(e, "muted")).toBe(false);
 
     const defs = lit([{ name: "a", base: 10 }, { name: "b", base: 0 }]);
     const stStore = makeStatStore(compileStatGraph(defs, [{ from: "a", to: "b" }]), defs);
@@ -911,9 +919,9 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
     );
     expect(err).toBeInstanceOf(RoomStepError);
 
-    // Run the EXACT SAME v0.4.0 shared fixture in Bun (JSC) AND Node (V8) — assert EVERY TICK matches!
-    const bunHashes = runSharedWorldHashes(30);
-    const nodeCmd = `import { runSharedWorldHashes } from "${import.meta.dir}/_determinism_fixture.ts"; console.log(JSON.stringify(runSharedWorldHashes(30)));`;
+    // Run the EXACT SAME shared fixture in Bun (JSC) AND Node (V8) — assert EVERY TICK matches!
+    const bunHashes = runSharedWorldHashes(600);
+    const nodeCmd = `import { runSharedWorldHashes } from "${import.meta.dir}/_determinism_fixture.ts"; console.log(JSON.stringify(runSharedWorldHashes(600)));`;
     const proc = Bun.spawnSync(["node", "--input-type=module", "-e", nodeCmd], { stdout: "pipe", stderr: "pipe" });
     expect(proc.exitCode).toBe(0);
     const nodeHashes: unknown = JSON.parse(new TextDecoder().decode(proc.stdout));

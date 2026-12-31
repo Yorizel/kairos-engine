@@ -1,13 +1,14 @@
 // Internal unified ECS store: dense entities, 32-component presence bitmasks (unsigned bit 31 safe!),
-// 4-slot nested query ring + stale-view guard, strict component identity, typed FieldHandle columns, full StateHash.
+// arena/owned query views + stale-view guard, direct Transform refs, typed FieldHandle columns, lazy memoized StateHash.
 
-import { entityId, type EntityId } from "../protocol/ids.ts";
+import { entityId, type EntityId, type SimTick, type StateHash } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
 import {
   FNV_OFFSET_BASIS,
   fnvMixU32,
-  hashSnapshotViews,
+  hashSnapshotColumns,
   readonlyNumericView,
+  type ColumnHashEntry,
   type ReadonlyNumericView,
   type ReadonlySnapshot,
 } from "../protocol/snapshot.ts";
@@ -17,29 +18,31 @@ import {
   copySlot,
   growNumericArray,
   growU32,
-  makeLiveReadColumn,
-  makeLiveWriteColumn,
+  LiveReadColumn,
+  LiveWriteColumn,
   type LiveColumnBacking,
 } from "./_storage.ts";
-import type { TagLeasePool, TimedTagPool } from "./_window_leases.ts";
+import type { TagLeasePool, TimedTagPool, WindowEventBuffer } from "./_window_leases.ts";
 import type { ActionRuntime } from "./actions.ts";
 import type { SimClock } from "./clock.ts";
 import {
   denseSlot,
   Transform,
   type AnyComponentDef,
+  type DenseSlot,
   type FieldHandle,
   type ReadonlyNumericColumn,
   type WriteNumericColumn,
 } from "./columns.ts";
 import type { IntentScheduler } from "./intents.ts";
 import type { CommandQueue } from "./prefab.ts";
-import type { SpatialIndex, TransformAccess } from "./spatial.ts";
+import type { SpatialIndex, SpatialTransform } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
-import type { EntityQuerySpec, EntityQueryView, TickEvents, TickIntentView } from "./system.ts";
+import type { EntityQuerySpec, EntityQueryView, TickIntentView } from "./system.ts";
 import type { RefTagSet } from "./tags.ts";
 
 export interface ColumnEntry {
+  readonly mask: number;
   readonly backing: LiveColumnBacking;
   readonly readView: ReadonlyNumericColumn;
   readonly writeView: WriteNumericColumn;
@@ -49,38 +52,58 @@ export interface EcsStore {
   capacity: number;
   count: number;
   nextEntity: number;
+  stepping: boolean;
   entities: Uint32Array<ArrayBuffer>;
   presence: Uint32Array<ArrayBuffer>;
   queryArena: Uint32Array<ArrayBuffer>;
   queryTop: number;
   queryEpoch: number;
+  readonly transform: SpatialTransform;
   readonly slotByEntity: Map<number, number>;
   readonly compBitByName: Map<string, number>;
   readonly compDefByName: Map<string, AnyComponentDef>;
   readonly columnsByKey: Map<string, ColumnEntry>;
   readonly allColumns: ColumnEntry[];
-  readonly statScratch: Map<string, Float64Array<ArrayBuffer>>;
+  readonly statScratch: Array<Float64Array<ArrayBuffer> | undefined>;
   readonly hashScratch: DataView;
-  readonly events: TickEvents;
-  readonly transformAccess: TransformAccess;
 }
 
-function makeGuardedQueryView(store: EcsStore, start: number, count: number, expectedEpoch: number): EntityQueryView {
-  const check = (index: number): number => {
-    if (store.queryEpoch !== expectedEpoch) throw new RangeError("Stale EntityQueryView accessed after world.step()");
-    if (!Number.isInteger(index) || index < 0 || index >= count) {
+class GuardedQueryView implements EntityQueryView {
+  private readonly store: EcsStore;
+  private readonly slots: Uint32Array<ArrayBuffer>;
+  private readonly start: number;
+  private readonly len: number;
+  private readonly expectedEpoch: number;
+
+  constructor(store: EcsStore, slots: Uint32Array<ArrayBuffer>, start: number, len: number) {
+    this.store = store;
+    this.slots = slots;
+    this.start = start;
+    this.len = len;
+    this.expectedEpoch = store.queryEpoch;
+  }
+
+  get count(): number {
+    if (this.store.queryEpoch !== this.expectedEpoch) {
+      throw new RangeError("Stale EntityQueryView accessed after world.step() or despawn()");
+    }
+    return this.len;
+  }
+
+  private slotIndexAt(index: number): number {
+    if ((index >>> 0) !== index || index >= this.count) {
       throw new RangeError(`EntityQueryView index out of bounds: ${String(index)}`);
     }
-    return start + index;
-  };
-  return {
-    get count(): number {
-      if (store.queryEpoch !== expectedEpoch) throw new RangeError("Stale EntityQueryView accessed after world.step()");
-      return count;
-    },
-    slotAt: (index) => denseSlot(store.queryArena[check(index)] ?? 0),
-    entityAt: (index) => entityId(store.entities[store.queryArena[check(index)] ?? 0] ?? 0),
-  };
+    return this.slots[this.start + index] ?? 0;
+  }
+
+  slotAt(index: number): DenseSlot {
+    return denseSlot(this.slotIndexAt(index));
+  }
+
+  entityAt(index: number): EntityId {
+    return entityId(this.store.entities[this.slotIndexAt(index)] ?? 0);
+  }
 }
 
 export function resetEcsQueryArena(s: EcsStore): void {
@@ -88,46 +111,44 @@ export function resetEcsQueryArena(s: EcsStore): void {
   s.queryEpoch = (s.queryEpoch + 1) >>> 0;
 }
 
-export function makeEcsStore(capacity: number): EcsStore {
-  const entities = new Uint32Array(capacity);
-  const slotByEntity = new Map<number, number>();
-  const columnsByKey = new Map<string, ColumnEntry>();
+function requireF64Backing(s: EcsStore, field: FieldHandle): Float64Array<ArrayBuffer> {
+  const data = s.columnsByKey.get(field.key)?.backing.data;
+  if (!(data instanceof Float64Array)) {
+    throw new RangeError(`Expected Float64Array backing for "${field.key}"`);
+  }
+  return data;
+}
 
+function refreshTransformRefs(s: EcsStore): void {
+  s.transform.x = requireF64Backing(s, Transform.fields.x);
+  s.transform.y = requireF64Backing(s, Transform.fields.y);
+  s.transform.z = requireF64Backing(s, Transform.fields.z);
+  s.transform.yaw = requireF64Backing(s, Transform.fields.yaw);
+}
+
+export function makeEcsStore(capacity: number): EcsStore {
+  const emptyF64 = new Float64Array(0);
   const store: EcsStore = {
     capacity,
     count: 0,
     nextEntity: 1,
-    entities,
+    stepping: false,
+    entities: new Uint32Array(capacity),
     presence: new Uint32Array(capacity),
     queryArena: new Uint32Array(Math.max(256, capacity * 4)),
     queryTop: 0,
     queryEpoch: 0,
-    slotByEntity,
+    transform: { x: emptyF64, y: emptyF64, z: emptyF64, yaw: emptyF64 },
+    slotByEntity: new Map<number, number>(),
     compBitByName: new Map<string, number>(),
     compDefByName: new Map<string, AnyComponentDef>(),
-    columnsByKey,
+    columnsByKey: new Map<string, ColumnEntry>(),
     allColumns: [],
-    statScratch: new Map<string, Float64Array<ArrayBuffer>>(),
+    statScratch: [],
     hashScratch: new DataView(new ArrayBuffer(8)),
-    events: {
-      spawned: new Uint32Array(capacity),
-      spawnedCount: 0,
-      despawned: new Uint32Array(capacity),
-      despawnedCount: 0,
-    },
-    transformAccess: {
-      get entityCount(): number {
-        return store.count;
-      },
-      entityAtSlot: (slot) => entityId(store.entities[slot] ?? 0),
-      slotOfEntity: (entity) => store.slotByEntity.get(entity),
-      readX: (slot) => store.columnsByKey.get(Transform.fields.x.key)?.backing.data[slot] ?? 0,
-      readY: (slot) => store.columnsByKey.get(Transform.fields.y.key)?.backing.data[slot] ?? 0,
-      readZ: (slot) => store.columnsByKey.get(Transform.fields.z.key)?.backing.data[slot] ?? 0,
-      readYaw: (slot) => store.columnsByKey.get(Transform.fields.yaw.key)?.backing.data[slot] ?? 0,
-    },
   };
   registerEcsComponent(store, Transform);
+  refreshTransformRefs(store);
   return store;
 }
 
@@ -139,16 +160,17 @@ export function registerEcsComponent(s: EcsStore, def: AnyComponentDef): void {
   }
   const bit = s.compBitByName.size;
   if (bit >= 32) throw new RangeError("ECS supports up to 32 components per World");
+  const mask = (1 << bit) >>> 0;
   s.compBitByName.set(def.name, bit);
   s.compDefByName.set(def.name, def);
-  const getCount = (): number => s.count;
   for (const field of def.fieldList) {
     if (s.columnsByKey.has(field.key)) throw new RangeError(`Duplicate field "${field.key}"`);
     const backing: LiveColumnBacking = { field, data: allocateTypedArray(field.kind, s.capacity * field.stride) };
     const entry: ColumnEntry = {
+      mask,
       backing,
-      readView: makeLiveReadColumn(backing, getCount),
-      writeView: makeLiveWriteColumn(backing, getCount),
+      readView: new LiveReadColumn(backing, s),
+      writeView: new LiveWriteColumn(backing, s),
     };
     s.columnsByKey.set(field.key, entry);
     s.allColumns.push(entry);
@@ -171,6 +193,7 @@ export function spawnEcsEntity(s: EcsStore, stats: StatStore): EntityId {
       entry.backing.data = growNumericArray(entry.backing.data, grown * entry.backing.field.stride);
     }
     s.capacity = grown;
+    refreshTransformRefs(s);
   }
   const id = entityId(s.nextEntity);
   s.nextEntity += 1;
@@ -180,11 +203,6 @@ export function spawnEcsEntity(s: EcsStore, stats: StatStore): EntityId {
   s.slotByEntity.set(id, slot);
   s.count += 1;
   if (stats.graph.names.length > 0) stats.ensure(id);
-  if (s.events.spawnedCount >= s.events.spawned.length) {
-    s.events.spawned = growU32(s.events.spawned, s.events.spawned.length * 2);
-  }
-  s.events.spawned[s.events.spawnedCount] = id;
-  s.events.spawnedCount += 1;
   return id;
 }
 
@@ -223,33 +241,36 @@ export function hasEcsComponent(s: EcsStore, entity: EntityId, def: AnyComponent
   return (((s.presence[slot] ?? 0) & componentBit(s, def)) >>> 0) !== 0;
 }
 
+// A view keeps the array it was written to, so an arena regrown by a later query never invalidates it.
+function reserveQuerySlots(s: EcsStore): Uint32Array<ArrayBuffer> {
+  const needed = s.queryTop + s.count;
+  if (needed > s.queryArena.length) s.queryArena = growU32(s.queryArena, Math.max(needed, s.queryArena.length * 2));
+  return s.queryArena;
+}
+
+function componentMask(s: EcsStore, defs: ReadonlyArray<AnyComponentDef>): number {
+  const acc = { mask: 0 };
+  for (const def of defs) acc.mask = (acc.mask | componentBit(s, def)) >>> 0;
+  return acc.mask;
+}
+
 export function runEcsQuery(s: EcsStore, spec: EntityQuerySpec): EntityQueryView {
-  let allMask = 0;
-  for (const def of spec.all) allMask = (allMask | componentBit(s, def)) >>> 0;
-  let noneMask = 0;
-  if (spec.none !== undefined) {
-    for (const def of spec.none) noneMask = (noneMask | componentBit(s, def)) >>> 0;
+  const allMask = componentMask(s, spec.all);
+  const noneMask = spec.none === undefined ? 0 : componentMask(s, spec.none);
+  // Outside a step nothing resets the shared arena, so each view owns its storage.
+  const slots = s.stepping ? reserveQuerySlots(s) : new Uint32Array(s.count);
+  const start = s.stepping ? s.queryTop : 0;
+  const { presence, count } = s;
+  const found = { count: 0 };
+  for (let slot = 0; slot < count; slot += 1) {
+    const bits = presence[slot] ?? 0;
+    // `>>> 0` keeps bit 31 (the 32nd component) comparable with the unsigned mask.
+    if (((bits & allMask) >>> 0) !== allMask || (bits & noneMask) !== 0) continue;
+    slots[start + found.count] = slot;
+    found.count += 1;
   }
-
-  const start = s.queryTop;
-  const needed = start + s.count;
-  if (needed > s.queryArena.length) {
-    let nextLen = s.queryArena.length;
-    while (nextLen < needed) nextLen *= 2;
-    s.queryArena = growU32(s.queryArena, nextLen);
-  }
-
-  let found = 0;
-  for (let slot = 0; slot < s.count; slot += 1) {
-    const bits = s.presence[slot] ?? 0;
-    // Unsigned >>> 0 guarantees bit 31 (32nd component) matches identically!
-    if (((bits & allMask) >>> 0) === allMask && ((bits & noneMask) >>> 0) === 0) {
-      s.queryArena[start + found] = slot;
-      found += 1;
-    }
-  }
-  s.queryTop = start + found;
-  return makeGuardedQueryView(s, start, found, s.queryEpoch);
+  if (s.stepping) s.queryTop = start + found.count;
+  return new GuardedQueryView(s, slots, start, found.count);
 }
 
 export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number): void {
@@ -269,11 +290,7 @@ export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number)
   for (const entry of s.allColumns) clearSlot(entry.backing.data, entry.backing.field.stride, clearTarget);
   s.slotByEntity.delete(entity);
   s.count -= 1;
-  if (s.events.despawnedCount >= s.events.despawned.length) {
-    s.events.despawned = growU32(s.events.despawned, s.events.despawned.length * 2);
-  }
-  s.events.despawned[s.events.despawnedCount] = entity;
-  s.events.despawnedCount += 1;
+  s.queryEpoch = (s.queryEpoch + 1) >>> 0;
 }
 
 export function requireColumnEntry(s: EcsStore, field: FieldHandle): ColumnEntry {
@@ -293,44 +310,77 @@ export interface SnapshotInputs {
   readonly actions: ActionRuntime;
   readonly intents: IntentScheduler;
   readonly commands: CommandQueue;
+  readonly windowEvents: WindowEventBuffer;
+}
+
+function computeEcsStateHash(
+  inp: SnapshotInputs,
+  tick: SimTick,
+  entityCount: number,
+  hashCols: ReadonlyArray<ColumnHashEntry>,
+): StateHash {
+  const s = inp.store;
+  const acc = { h: fnvMixU32(FNV_OFFSET_BASIS, s.nextEntity) };
+  for (let slot = 0; slot < entityCount; slot += 1) acc.h = fnvMixU32(acc.h, s.presence[slot] ?? 0);
+  acc.h = inp.clock.hashState(acc.h, s.hashScratch);
+  acc.h = inp.spatial.hashState(acc.h, s.hashScratch);
+  acc.h = inp.tags.hashState(acc.h, s.entities, entityCount);
+  acc.h = inp.leasePool.hashState(acc.h, inp.tags);
+  acc.h = inp.timedTags.hashState(acc.h, inp.tags);
+  acc.h = inp.stats.hashState(acc.h, s.entities, entityCount, s.hashScratch);
+  acc.h = inp.actions.hashState(acc.h, s.entities.subarray(0, entityCount), s.hashScratch);
+  acc.h = inp.intents.hashState(acc.h, s.hashScratch);
+  acc.h = inp.commands.hashState(acc.h, s.hashScratch);
+  acc.h = inp.windowEvents.hashState(acc.h);
+  return hashSnapshotColumns(tick, entityCount, s.entities, hashCols, acc.h);
 }
 
 export function buildEcsSnapshot(inp: SnapshotInputs): ReadonlySnapshot {
   const s = inp.store;
+  const snapshotEpoch = s.queryEpoch;
+  const snapshotTick = inp.clock.tick;
+  const snapshotNextEntity = s.nextEntity;
+  const entityCount = s.count;
   const views: Record<string, ReadonlyNumericView> = {};
-  const entityView = readonlyNumericView(s.entities, s.count);
+  const hashCols: ColumnHashEntry[] = [];
+  const entityView = readonlyNumericView(s.entities, entityCount);
+
   for (const entry of s.allColumns) {
-    views[entry.backing.field.key] = readonlyNumericView(entry.backing.data, s.count * entry.backing.field.stride);
+    const len = entityCount * entry.backing.field.stride;
+    const name = entry.backing.field.key;
+    views[name] = readonlyNumericView(entry.backing.data, len);
+    hashCols.push({ name, data: entry.backing.data, length: len });
   }
-  for (let idx = 0; idx < inp.stats.graph.names.length; idx += 1) {
-    const statName = inp.stats.graph.names[idx];
+
+  const statNames = inp.stats.graph.names;
+  for (let idx = 0; idx < statNames.length; idx += 1) {
+    const statName = statNames[idx];
     if (statName === undefined) continue;
-    let data = s.statScratch.get(statName);
-    if (data === undefined || data.length < s.count) {
-      data = new Float64Array(Math.max(s.capacity, s.count));
-      s.statScratch.set(statName, data);
-    }
-    for (let slot = 0; slot < s.count; slot += 1) {
+    const reusable = s.statScratch[idx];
+    const data = reusable !== undefined && reusable.length >= entityCount ? reusable : new Float64Array(Math.max(s.capacity, entityCount));
+    s.statScratch[idx] = data;
+    for (let slot = 0; slot < entityCount; slot += 1) {
       const id = s.entities[slot] ?? 0;
       data[slot] = id === 0 ? 0 : inp.stats.getByIndex(entityId(id), idx);
     }
-    views[`stat.${statName}`] = readonlyNumericView(data, s.count);
+    const name = `stat.${statName}`;
+    views[name] = readonlyNumericView(data, entityCount);
+    hashCols.push({ name, data, length: entityCount });
   }
-  let extraHash = fnvMixU32(FNV_OFFSET_BASIS, s.nextEntity);
-  for (let slot = 0; slot < s.count; slot += 1) extraHash = fnvMixU32(extraHash, s.presence[slot] ?? 0);
-  extraHash = inp.clock.hashState(extraHash, s.hashScratch);
-  extraHash = inp.spatial.hashState(extraHash, s.hashScratch);
-  extraHash = inp.tags.hashState(extraHash, s.entities, s.count);
-  extraHash = inp.leasePool.hashState(extraHash, inp.tags);
-  extraHash = inp.timedTags.hashState(extraHash, inp.tags);
-  extraHash = inp.stats.hashState(extraHash, s.entities, s.count, s.hashScratch);
-  extraHash = inp.actions.hashState(extraHash, s.entities.subarray(0, s.count), s.hashScratch);
-  extraHash = inp.intents.hashState(extraHash, s.hashScratch);
-  extraHash = inp.commands.hashState(extraHash, s.hashScratch);
+
+  const cache: { hash?: StateHash } = {};
+
   return {
-    tick: inp.clock.tick,
-    stateHash: hashSnapshotViews(inp.clock.tick, s.count, entityView, views, extraHash),
-    entityCount: s.count,
+    tick: snapshotTick,
+    get stateHash(): StateHash {
+      if (cache.hash !== undefined) return cache.hash;
+      if (s.queryEpoch !== snapshotEpoch || s.nextEntity !== snapshotNextEntity || inp.clock.tick !== snapshotTick) {
+        throw new RangeError("Cannot compute snapshot.stateHash after world.step(), spawn() or despawn()");
+      }
+      cache.hash = computeEcsStateHash(inp, snapshotTick, entityCount, hashCols);
+      return cache.hash;
+    },
+    entityCount,
     entities: entityView,
     columns: views,
   };
@@ -343,39 +393,25 @@ export interface TickIntentBuffer {
 }
 
 export function makeTickIntentBuffer(): TickIntentBuffer {
-  const envelopes: IntentEnvelope[] = [];
-  const started: boolean[] = [];
-  let count = 0;
-  const check = (index: number): number => {
-    if (!Number.isInteger(index) || index < 0 || index >= count) {
-      throw new RangeError(`TickIntentView index out of bounds: ${String(index)}`);
-    }
-    return index;
+  const entries: Array<{ readonly envelope: IntentEnvelope; readonly started: boolean }> = [];
+  const entryAt = (index: number): (typeof entries)[number] => {
+    const entry = entries[index];
+    if (entry === undefined) throw new RangeError(`TickIntentView index out of bounds: ${String(index)}`);
+    return entry;
   };
   return {
     view: {
       get count(): number {
-        return count;
+        return entries.length;
       },
-      at(index: number): IntentEnvelope {
-        const env = envelopes[check(index)];
-        if (env === undefined) throw new RangeError(`Missing intent at index ${String(index)}`);
-        return env;
-      },
-      startedAt: (index) => started[check(index)] ?? false,
+      at: (index) => entryAt(index).envelope,
+      startedAt: (index) => entryAt(index).started,
     },
-    push(envelope: IntentEnvelope, didStart: boolean): void {
-      if (count < envelopes.length) {
-        envelopes[count] = envelope;
-        started[count] = didStart;
-      } else {
-        envelopes.push(envelope);
-        started.push(didStart);
-      }
-      count += 1;
+    push(envelope, started): void {
+      entries.push({ envelope, started });
     },
     clear(): void {
-      count = 0;
+      entries.length = 0;
     },
   };
 }

@@ -28,7 +28,6 @@ export interface InteractionRule {
 
 export interface TagGraph {
   readonly tags: ReadonlyArray<string>;
-  readonly order: ReadonlyArray<string>;
   readonly wordCount: number;
   bitOf(tag: string): number;
   impliedWord(tagBit: number, word: number): number;
@@ -36,15 +35,14 @@ export interface TagGraph {
 }
 
 export interface RefTagSet {
-  add(entity: EntityId, tag: string): TagLease;
   acquireBit(entity: EntityId, bit: number): number;
   releaseBit(entity: EntityId, bit: number, generation: number): void;
+  clearBit(entity: EntityId, bit: number): boolean;
   isGenerationCurrent(entity: EntityId, bit: number, generation: number): boolean;
   count(entity: EntityId, tag: string): number;
   has(entity: EntityId, tag: string): boolean;
   matches(entity: EntityId, query: TagQuery): boolean;
   applyRules(entity: EntityId, rules: ReadonlyArray<InteractionRule>, onCancelBit?: (targetBit: number) => void): void;
-  clear(entity: EntityId): void;
   remove(entity: EntityId): void;
   hashState(h: number, entities: Uint32Array, entityCount: number): number;
 }
@@ -71,7 +69,6 @@ export function compileTagGraph(
 
   return {
     tags,
-    order: dag.order,
     wordCount,
     bitOf(tag: string): number {
       const bit = dag.indexByName.get(tag);
@@ -92,11 +89,19 @@ interface EntityTags {
   readonly bits: Uint32Array;
 }
 
+interface CompiledCancelRules {
+  readonly rules: ReadonlyArray<InteractionRule>;
+  readonly whenBits: Uint32Array<ArrayBuffer>;
+  readonly targetBits: Uint32Array<ArrayBuffer>;
+}
+
 function rebuildBits(graph: TagGraph, state: EntityTags): void {
+  const tagCount = graph.tags.length;
+  const wordCount = graph.wordCount;
   state.bits.fill(0);
-  for (let i = 0; i < graph.tags.length; i += 1) {
+  for (let i = 0; i < tagCount; i += 1) {
     if ((state.counts[i] ?? 0) === 0) continue;
-    for (let w = 0; w < graph.wordCount; w += 1) {
+    for (let w = 0; w < wordCount; w += 1) {
       state.bits[w] = ((state.bits[w] ?? 0) | graph.impliedWord(i, w)) >>> 0;
     }
   }
@@ -106,66 +111,73 @@ const hasBit = (state: EntityTags | undefined, bit: number): boolean =>
   state !== undefined && (((state.bits[bit >>> 5] ?? 0) >>> (bit & 31)) & 1) === 1;
 
 function cancelMatchingBits(graph: TagGraph, state: EntityTags, targetBit: number): boolean {
-  let changed = false;
+  const cancelled = { count: 0 };
   for (let i = 0; i < graph.tags.length; i += 1) {
-    if ((state.counts[i] ?? 0) > 0 && graph.implies(i, targetBit)) {
-      state.counts[i] = 0;
-      state.generations[i] = ((state.generations[i] ?? 0) + 1) >>> 0;
-      changed = true;
-    }
+    if ((state.counts[i] ?? 0) === 0 || !graph.implies(i, targetBit)) continue;
+    state.counts[i] = 0;
+    state.generations[i] = ((state.generations[i] ?? 0) + 1) >>> 0;
+    cancelled.count += 1;
   }
-  return changed;
+  return cancelled.count > 0;
+}
+
+function everyTag(graph: TagGraph, state: EntityTags | undefined, tags: ReadonlyArray<string>, present: boolean): boolean {
+  for (const tag of tags) {
+    if (hasBit(state, graph.bitOf(tag)) !== present) return false;
+  }
+  return true;
 }
 
 function matchesQuery(graph: TagGraph, state: EntityTags | undefined, query: TagQuery): boolean {
-  for (const tag of query.all ?? []) {
-    if (!hasBit(state, graph.bitOf(tag))) return false;
+  const { all, any, none } = query;
+  if (all !== undefined && !everyTag(graph, state, all, true)) return false;
+  if (none !== undefined && !everyTag(graph, state, none, false)) return false;
+  return any === undefined || any.length === 0 || !everyTag(graph, state, any, false);
+}
+
+function compileCancelRules(graph: TagGraph, rules: ReadonlyArray<InteractionRule>): CompiledCancelRules {
+  const cancels = rules.filter((rule) => rule.kind === "cancels");
+  const whenBits = Uint32Array.from(cancels, (rule) => graph.bitOf(rule.when));
+  const targetBits = Uint32Array.from(cancels, (rule) => graph.bitOf(rule.target));
+  return { rules, whenBits, targetBits };
+}
+
+function hasAnyCancelMatch(state: EntityTags, compiled: CompiledCancelRules): boolean {
+  const len = compiled.whenBits.length;
+  for (let i = 0; i < len; i += 1) {
+    if (hasBit(state, compiled.whenBits[i] ?? 0)) return true;
   }
-  if (query.any !== undefined && query.any.length > 0) {
-    let matched = false;
-    for (const tag of query.any) {
-      if (hasBit(state, graph.bitOf(tag))) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) return false;
-  }
-  for (const tag of query.none ?? []) {
-    if (hasBit(state, graph.bitOf(tag))) return false;
-  }
-  return true;
+  return false;
 }
 
 function runCancelPass(
   graph: TagGraph,
   state: EntityTags,
-  rules: ReadonlyArray<InteractionRule>,
+  compiled: CompiledCancelRules,
   cancelledTargets: number[],
 ): boolean {
-  let changed = false;
-  for (const rule of rules) {
-    if (rule.kind !== "cancels" || !hasBit(state, graph.bitOf(rule.when))) continue;
-    const targetBit = graph.bitOf(rule.target);
+  const changed = { any: false };
+  const len = compiled.whenBits.length;
+  for (let i = 0; i < len; i += 1) {
+    if (!hasBit(state, compiled.whenBits[i] ?? 0)) continue;
+    const targetBit = compiled.targetBits[i] ?? 0;
     if (!cancelMatchingBits(graph, state, targetBit)) continue;
-    changed = true;
+    changed.any = true;
     if (!cancelledTargets.includes(targetBit)) cancelledTargets.push(targetBit);
   }
-  return changed;
+  return changed.any;
 }
 
 function applyRulesToEntity(
   graph: TagGraph,
-  state: EntityTags | undefined,
-  rules: ReadonlyArray<InteractionRule>,
+  state: EntityTags,
+  compiled: CompiledCancelRules,
   onCancelBit: ((targetBit: number) => void) | undefined,
 ): void {
-  if (state === undefined || rules.length === 0) return;
+  if (compiled.whenBits.length === 0 || !hasAnyCancelMatch(state, compiled)) return;
   const cancelledTargets: number[] = [];
-  for (let pass = 0; pass <= rules.length; pass += 1) {
-    if (!runCancelPass(graph, state, rules, cancelledTargets)) break;
-    rebuildBits(graph, state);
-  }
+  // One pass settles it: cancelling only removes tags, so no new rule can match.
+  if (runCancelPass(graph, state, compiled, cancelledTargets)) rebuildBits(graph, state);
   if (onCancelBit !== undefined) {
     for (const bit of cancelledTargets) onCancelBit(bit);
   }
@@ -175,14 +187,14 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
   const entities = new Map<number, EntityTags>();
   const tagCount = graph.tags.length;
   const wordCount = graph.wordCount;
+  const cache: { cancel?: CompiledCancelRules } = {};
 
   function stateOf(entity: EntityId): EntityTags {
-    let existing = entities.get(entity);
-    if (existing === undefined) {
-      existing = { counts: new Uint16Array(tagCount), generations: new Uint32Array(tagCount), bits: new Uint32Array(wordCount) };
-      entities.set(entity, existing);
-    }
-    return existing;
+    const existing = entities.get(entity);
+    if (existing !== undefined) return existing;
+    const created = { counts: new Uint16Array(tagCount), generations: new Uint32Array(tagCount), bits: new Uint32Array(wordCount) };
+    entities.set(entity, created);
+    return created;
   }
 
   return {
@@ -191,10 +203,15 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
         throw new RangeError(`Cannot add tag bit ${String(bit)} to dead entity ${String(entity)}`);
       }
       const state = stateOf(entity);
-      const next = (state.counts[bit] ?? 0) + 1;
+      const prev = state.counts[bit] ?? 0;
+      const next = prev + 1;
       if (next > 0xffff) throw new RangeError(`Tag ref-count overflow at bit ${String(bit)}`);
       state.counts[bit] = next;
-      rebuildBits(graph, state);
+      if (prev === 0) {
+        for (let w = 0; w < wordCount; w += 1) {
+          state.bits[w] = ((state.bits[w] ?? 0) | graph.impliedWord(bit, w)) >>> 0;
+        }
+      }
       return state.generations[bit] ?? 0;
     },
     releaseBit(entity, bit, generation): void {
@@ -204,65 +221,43 @@ export function makeRefTagSet(graph: TagGraph, isAlive?: (entity: EntityId) => b
       if (current > 0) {
         const next = current - 1;
         state.counts[bit] = next;
-        if (next === 0) state.generations[bit] = ((state.generations[bit] ?? 0) + 1) >>> 0;
-        rebuildBits(graph, state);
+        if (next === 0) {
+          state.generations[bit] = ((state.generations[bit] ?? 0) + 1) >>> 0;
+          rebuildBits(graph, state);
+        }
       }
+    },
+    clearBit(entity, bit): boolean {
+      const state = entities.get(entity);
+      if (state === undefined || (state.counts[bit] ?? 0) === 0) return false;
+      state.counts[bit] = 0;
+      state.generations[bit] = ((state.generations[bit] ?? 0) + 1) >>> 0;
+      rebuildBits(graph, state);
+      return true;
     },
     isGenerationCurrent(entity, bit, generation): boolean {
       const state = entities.get(entity);
       return state !== undefined && (state.counts[bit] ?? 0) > 0 && (state.generations[bit] ?? 0) === generation;
     },
-    add(entity, tag): TagLease {
-      const bit = graph.bitOf(tag);
-      const leaseGen = this.acquireBit(entity, bit);
-      const state = stateOf(entity);
-      let revoked = false;
-      return {
-        entity,
-        tag,
-        get revoked(): boolean {
-          return revoked || (state.generations[bit] ?? 0) !== leaseGen;
-        },
-        revoke(): void {
-          if (revoked) return;
-          revoked = true;
-          if ((state.generations[bit] ?? 0) !== leaseGen) return;
-          const current = state.counts[bit] ?? 0;
-          if (current > 0) {
-            state.counts[bit] = current - 1;
-            rebuildBits(graph, state);
-          }
-        },
-      };
-    },
     count: (entity, tag) => entities.get(entity)?.counts[graph.bitOf(tag)] ?? 0,
     has: (entity, tag) => hasBit(entities.get(entity), graph.bitOf(tag)),
     matches: (entity, query) => matchesQuery(graph, entities.get(entity), query),
     applyRules(entity, rules, onCancelBit): void {
-      applyRulesToEntity(graph, entities.get(entity), rules, onCancelBit);
-    },
-    clear(entity): void {
+      if (rules.length === 0) return;
       const state = entities.get(entity);
       if (state === undefined) return;
-      for (let i = 0; i < tagCount; i += 1) {
-        if ((state.counts[i] ?? 0) > 0) {
-          state.counts[i] = 0;
-          state.generations[i] = ((state.generations[i] ?? 0) + 1) >>> 0;
-        }
-      }
-      state.bits.fill(0);
+      if (cache.cancel?.rules !== rules) cache.cancel = compileCancelRules(graph, rules);
+      applyRulesToEntity(graph, state, cache.cancel, onCancelBit);
     },
     remove(entity): void {
       entities.delete(entity);
     },
     hashState(h, entityIds, entityCount): number {
-      let acc = fnvMixU32(h, tagCount);
-      for (let i = 0; i < entityCount; i += 1) {
+      for (let i = 0, acc = fnvMixU32(h, tagCount); ; i += 1) {
+        if (i === entityCount) return acc;
         const state = entities.get(entityIds[i] ?? 0);
-        for (let w = 0; w < wordCount; w += 1) acc = fnvMixU32(acc, state?.bits[w] ?? 0);
         for (let t = 0; t < tagCount; t += 1) acc = fnvMixU32(acc, state?.counts[t] ?? 0);
       }
-      return acc;
     },
   };
 }

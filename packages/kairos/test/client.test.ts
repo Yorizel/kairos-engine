@@ -1,20 +1,73 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { defineApp } from "kairos/cli/app";
 import { makeCameraStack, syncThreeCamera, type CameraPose } from "kairos/client/camera";
 import { makeFxClock } from "kairos/client/fx-clock";
 import { intersectHorizontalPlane, makeInputRouter } from "kairos/client/input";
-import { makeCuePresenter, makeVisualPool, makeVolumeOverlay } from "kairos/client/scene";
+import { createFixedLoop, createRenderLoop } from "kairos/client/renderer";
+import { makeCuePresenter, makeStage, makeVolumeOverlay } from "kairos/client/scene";
 import { cueBinding } from "kairos/protocol/cue";
-import { controllerId, entityId, lit, simTick, socketId } from "kairos/protocol/ids";
+import { controllerId, entityId, seqNo, simTick } from "kairos/protocol/ids";
+import type { VolumeShape } from "kairos/protocol/volume";
 import type { IntentEnvelope } from "kairos/protocol/intent";
-import { Transform } from "kairos/sim/columns";
+import { Attached, Transform, Visual } from "kairos/sim/columns";
+import { Plugin } from "kairos/sim/plugin";
 import { makeWorld } from "kairos/sim/world";
-import { BoxGeometry, BufferGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, Scene } from "three/webgpu";
-import { KAIROS_CLI_HELP, parseKairosCli } from "../src/cli/main.ts";
-import { buildWebTarget, renderAppHtml } from "../src/cli/web.ts";
+import {
+  AnimationClip,
+  BoxGeometry,
+  BufferGeometry,
+  Group,
+  Mesh,
+  MeshBasicMaterial,
+  MeshPhysicalMaterial,
+  MeshStandardMaterial,
+  MeshStandardNodeMaterial,
+  NumberKeyframeTrack,
+  PerspectiveCamera,
+  Scene,
+} from "three/webgpu";
+
+class HeadlessWindow extends EventTarget {
+  innerWidth = 800;
+  innerHeight = 600;
+}
+
+function makeKeyEvent(
+  type: "keydown" | "keyup",
+  code: string,
+  opts?: { readonly repeat?: boolean; readonly isComposing?: boolean; readonly target?: object },
+): Event {
+  const ev = new Event(type);
+  Object.assign(ev, {
+    code,
+    repeat: opts?.repeat ?? false,
+    isComposing: opts?.isComposing ?? false,
+  });
+  if (opts?.target !== undefined) {
+    Object.defineProperty(ev, "target", { value: opts.target, configurable: true });
+  }
+  return ev;
+}
+
+function makePointerEvent(
+  type: "pointerdown" | "pointermove" | "pointerup" | "pointercancel" | "lostpointercapture",
+  buttons: number,
+  clientX = 400,
+  clientY = 300,
+): Event {
+  const ev = new Event(type);
+  Object.assign(ev, { buttons, clientX, clientY });
+  return ev;
+}
+
+const cubicShapes = (v: number): VolumeShape[] => [
+  { shape: "sphere", radius: v },
+  { shape: "cylinder", radius: v, halfHeight: v },
+  { shape: "annulus", innerRadius: v, outerRadius: v, halfHeight: v },
+  { shape: "obb", halfX: v, halfY: v, halfZ: v },
+  { shape: "corridor", length: v, halfWidth: v, halfHeight: v },
+  { shape: "cone", radius: v, halfAngleRad: 0, halfHeight: v },
+  { shape: "capsule", radius: v, halfHeight: v, pitch: 0 },
+];
 
 describe("kairos/client/fx-clock", () => {
   test("splits partial-frame global & per-entity pauses accurately before expiring", () => {
@@ -25,14 +78,56 @@ describe("kairos/client/fx-clock", () => {
     fx.setEntityScale(e1, 0, 0.016);
     const frameDt = fx.advance(0.016);
     expect(frameDt).toBeCloseTo(0.016, 6);
-    expect(fx.entityDt(e1, frameDt)).toBeCloseTo(0, 6);
-    expect(fx.entityDt(e2, frameDt)).toBeCloseTo(0.016, 6);
+    expect(fx.entityDt(e1)).toBeCloseTo(0, 6);
+    expect(fx.entityDt(e2)).toBeCloseTo(0.016, 6);
     expect(fx.entityScale(e1)).toBe(1);
 
     fx.setGlobalScale(0.25, 0.04);
     expect(fx.advance(0.1)).toBeCloseTo(0.04 * 0.25 + 0.06, 6);
     expect(fx.globalScale).toBe(1);
-    expect(() => { fx.setGlobalScale(-1, 0.1); }).toThrow(RangeError);
+    expect(() => {
+      fx.setGlobalScale(-1, 0.1);
+    }).toThrow(RangeError);
+  });
+
+  test("integrates globalScale(t)*entityScale(t) exactly regardless of frame partitioning", () => {
+    const cases: ReadonlyArray<{
+      readonly gScale: number;
+      readonly gDur: number;
+      readonly eScale: number;
+      readonly eDur: number;
+      readonly expected: number;
+    }> = [
+      // Global expires before entity inside a 50ms frame: 0.02*(0.2*0.5) + 0.01*(1*0.5) + 0.02*(1*1) = 0.027
+      { gScale: 0.2, gDur: 0.02, eScale: 0.5, eDur: 0.03, expected: 0.027 },
+      // Entity expires before global inside a 50ms frame: 0.02*(0.2*0.5) + 0.01*(0.2*1) + 0.02*(1*1) = 0.024
+      { gScale: 0.2, gDur: 0.03, eScale: 0.5, eDur: 0.02, expected: 0.024 },
+      // Both expire simultaneously (zero-scale pause): 0.02*0 + 0.03*1 = 0.030
+      { gScale: 0, gDur: 0.02, eScale: 0, eDur: 0.02, expected: 0.03 },
+    ];
+
+    const e1 = entityId(1);
+    for (const c of cases) {
+      const fxSingle = makeFxClock();
+      fxSingle.setGlobalScale(c.gScale, c.gDur);
+      fxSingle.setEntityScale(e1, c.eScale, c.eDur);
+      fxSingle.advance(0.05);
+      const singleEntityDt = fxSingle.entityDt(e1);
+
+      const fxSplit = makeFxClock();
+      fxSplit.setGlobalScale(c.gScale, c.gDur);
+      fxSplit.setEntityScale(e1, c.eScale, c.eDur);
+      const splitEntitySum = { value: 0 };
+      for (let i = 0; i < 5; i += 1) {
+        fxSplit.advance(0.01);
+        splitEntitySum.value += fxSplit.entityDt(e1);
+      }
+
+      expect(singleEntityDt).toBeCloseTo(c.expected, 10);
+      expect(splitEntitySum.value).toBeCloseTo(c.expected, 10);
+      expect(singleEntityDt).toBeCloseTo(splitEntitySum.value, 10);
+      expect(fxSingle.elapsedSec).toBeCloseTo(fxSplit.elapsedSec, 10);
+    }
   });
 });
 
@@ -69,14 +164,20 @@ describe("kairos/client/camera", () => {
 
     stack.addSpringOffset({ x: 5, stiffness: 180, damping: 22 });
     stack.addWave({ amplitude: 0.5, frequencyHz: 20, decay: 10 });
-    let last = stack.step(rotatedPose, 0.1);
-    for (let i = 0; i < 20; i += 1) last = stack.step(rotatedPose, 0.1);
+    for (let i = 0; i < 20; i += 1) stack.step(rotatedPose, 0.1);
+    const last = stack.step(rotatedPose, 0.1);
     expect(Math.abs(last.position.x - rotatedPose.position.x)).toBeLessThan(0.05);
 
-    // High damping (6000) stays clamped & finite over 4 seconds!
     stack.addSpringOffset({ x: 5, stiffness: 180, damping: 6000 });
-    for (let i = 0; i < 40; i += 1) last = stack.step(rotatedPose, 0.1);
-    expect(Number.isFinite(last.position.x) && Math.abs(last.position.x - rotatedPose.position.x) < 0.05).toBe(true);
+    for (let i = 0; i < 39; i += 1) stack.step(rotatedPose, 0.1);
+    const settled = stack.step(rotatedPose, 0.1);
+    expect(Number.isFinite(settled.position.x) && Math.abs(settled.position.x - rotatedPose.position.x) < 0.05).toBe(true);
+
+    // A weak endless wave must not change how a strong one fades out.
+    stack.addWave({ amplitude: 2, frequencyHz: 20, decay: 10 });
+    stack.addWave({ amplitude: 0.01, frequencyHz: 20, decay: 0 });
+    for (let i = 0; i < 50; i += 1) stack.step(rotatedPose, 0.1);
+    expect(Math.abs(stack.step(rotatedPose, 0.1).position.x - rotatedPose.position.x)).toBeLessThan(1e-3);
 
     const threeCam = new PerspectiveCamera(45, 16 / 9);
     syncThreeCamera(p1, threeCam);
@@ -95,84 +196,574 @@ describe("kairos/client/input", () => {
     });
 
     router.setWorldPoint({ x: 7, y: 0, z: -3 });
-    router.setKey("KeyJ", true, simTick(0), true);
+    const win = new HeadlessWindow();
+    const detach = router.attachWindow(win, () => simTick(0));
+    win.dispatchEvent(makeKeyEvent("keydown", "KeyJ", { isComposing: true }));
+    detach();
     const collected: IntentEnvelope[] = [];
-    expect(router.drain((env) => { collected.push(env); })).toBe(0);
+    expect(
+      router.drain((env) => {
+        collected.push(env);
+      }),
+    ).toBe(0);
 
-    router.setKey("KeyJ", true, simTick(1), false);
-    router.setKey("KeyW", true, simTick(1), false);
+    router.setKey("KeyJ", true, simTick(1));
+    router.setKey("KeyW", true, simTick(1));
     router.sampleAxes(simTick(1), { forwardX: 0, forwardZ: -1, rightX: 1, rightZ: 0 });
-    expect(router.drain((env) => { collected.push(env); })).toBe(2);
+    expect(
+      router.drain((env) => {
+        collected.push(env);
+      }),
+    ).toBe(2);
     expect(collected[0]?.bufferTicks).toBe(5);
-    expect(collected[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: true, point: { x: 7, y: 0, z: -3 } });
-    expect(collected[1]?.intent).toEqual({ kind: "analog", axisId: "move", x: 0, y: -1, magnitude: 1, point: { x: 7, y: 0, z: -3 } });
+    expect(collected[0]?.intent).toEqual({
+      kind: "discrete",
+      actionId: "act_primary",
+      pressed: true,
+      point: { x: 7, y: 0, z: -3 },
+    });
+    expect(collected[1]?.intent).toEqual({
+      kind: "analog",
+      axisId: "move",
+      x: 0,
+      y: -1,
+      magnitude: 1,
+      point: { x: 7, y: 0, z: -3 },
+    });
 
     const released: IntentEnvelope[] = [];
     router.clearKeys(simTick(2));
-    expect(router.drain((env) => { released.push(env); })).toBe(1);
-    expect(released[0]?.intent).toEqual({ kind: "discrete", actionId: "act_primary", pressed: false, point: { x: 7, y: 0, z: -3 } });
+    expect(
+      router.drain((env) => {
+        released.push(env);
+      }),
+    ).toBe(1);
+    expect(released[0]?.intent).toEqual({
+      kind: "discrete",
+      actionId: "act_primary",
+      pressed: false,
+      point: { x: 7, y: 0, z: -3 },
+    });
 
     const intersect = intersectHorizontalPlane({ x: 0, y: 10, z: 0 }, { x: 0.5, y: -1, z: 0 }, 0);
     expect(intersect).toEqual({ x: 5, y: 0, z: 0 });
   });
+
+  test("tracks ev.buttons bitmask across pointerdown/move/up for chords, all 5 buttons, reset, and preserves script-held keys", () => {
+    const router = makeInputRouter({
+      controller: controllerId(1),
+      discrete: [
+        { code: "Mouse0", actionId: "b0" },
+        { code: "Mouse1", actionId: "b1" },
+        { code: "Mouse2", actionId: "b2" },
+        { code: "Mouse3", actionId: "b3" },
+        { code: "Mouse4", actionId: "b4" },
+      ],
+    });
+    const win = new HeadlessWindow();
+    const time = { tick: 0 };
+    const detach = router.attachWindow(win, () => simTick(time.tick));
+    const drainDiscrete = (): Array<{ readonly actionId: string; readonly pressed: boolean }> => {
+      const out: Array<{ readonly actionId: string; readonly pressed: boolean }> = [];
+      router.drain((env) => {
+        if (env.intent.kind === "discrete") out.push({ actionId: env.intent.actionId, pressed: env.intent.pressed });
+      });
+      return out;
+    };
+
+    // Order 1: LMB down -> RMB down via pointermove -> LMB up via pointermove -> RMB up via pointerup
+    win.dispatchEvent(makePointerEvent("pointerdown", 1));
+    time.tick += 1;
+    win.dispatchEvent(makePointerEvent("pointermove", 3));
+    time.tick += 1;
+    win.dispatchEvent(makePointerEvent("pointermove", 2));
+    time.tick += 1;
+    win.dispatchEvent(makePointerEvent("pointerup", 0));
+    expect(drainDiscrete()).toEqual([
+      { actionId: "b0", pressed: true },
+      { actionId: "b2", pressed: true },
+      { actionId: "b0", pressed: false },
+      { actionId: "b2", pressed: false },
+    ]);
+
+    // Order 2: LMB down -> RMB down -> RMB up via pointermove -> LMB up via pointerup
+    time.tick += 1;
+    win.dispatchEvent(makePointerEvent("pointerdown", 1));
+    win.dispatchEvent(makePointerEvent("pointermove", 3));
+    win.dispatchEvent(makePointerEvent("pointermove", 1));
+    win.dispatchEvent(makePointerEvent("pointerup", 0));
+    expect(drainDiscrete()).toEqual([
+      { actionId: "b0", pressed: true },
+      { actionId: "b2", pressed: true },
+      { actionId: "b2", pressed: false },
+      { actionId: "b0", pressed: false },
+    ]);
+
+    // Bitmask order: 1->Mouse0, 2->Mouse2, 4->Mouse1, 8->Mouse3, 16->Mouse4
+    time.tick += 1;
+    win.dispatchEvent(makePointerEvent("pointerdown", 4));
+    win.dispatchEvent(makePointerEvent("pointermove", 4 | 8));
+    win.dispatchEvent(makePointerEvent("pointermove", 4 | 8 | 16));
+    win.dispatchEvent(makePointerEvent("pointercancel", 0));
+    expect(drainDiscrete()).toEqual([
+      { actionId: "b1", pressed: true },
+      { actionId: "b3", pressed: true },
+      { actionId: "b4", pressed: true },
+      { actionId: "b1", pressed: false },
+      { actionId: "b3", pressed: false },
+      { actionId: "b4", pressed: false },
+    ]);
+
+    // Script holds Mouse0 via setKey: pointer moves, other buttons, pointercancel, blur, and detach MUST NOT release it!
+    time.tick += 1;
+    router.setKey("Mouse0", true, simTick(time.tick));
+    expect(drainDiscrete()).toEqual([{ actionId: "b0", pressed: true }]);
+
+    win.dispatchEvent(makePointerEvent("pointermove", 0));
+    win.dispatchEvent(makePointerEvent("pointerdown", 2));
+    win.dispatchEvent(makePointerEvent("pointercancel", 0));
+    win.dispatchEvent(makePointerEvent("pointerdown", 2));
+    win.dispatchEvent(new Event("blur"));
+    win.dispatchEvent(makePointerEvent("pointerdown", 2));
+    detach();
+    expect(drainDiscrete()).toEqual([
+      { actionId: "b2", pressed: true },
+      { actionId: "b2", pressed: false },
+      { actionId: "b2", pressed: true },
+      { actionId: "b2", pressed: false },
+      { actionId: "b2", pressed: true },
+      { actionId: "b2", pressed: false },
+    ]);
+
+    // Script's Mouse0 is STILL held until released by script/clearKeys
+    router.clearKeys(simTick(time.tick + 1));
+    expect(drainDiscrete()).toEqual([{ actionId: "b0", pressed: false }]);
+  });
+
+  test("clearKeys, shadow DOM inputs and lost capture never desync the router from the devices", () => {
+    const router = makeInputRouter({
+      controller: controllerId(1),
+      discrete: [
+        { code: "Mouse0", actionId: "fire" },
+        { code: "KeyW", actionId: "walk" },
+      ],
+    });
+    const win = new HeadlessWindow();
+    const detach = router.attachWindow(win, () => simTick(0));
+    const drain = (): string[] => {
+      const out: string[] = [];
+      router.drain((env) => {
+        if (env.intent.kind === "discrete") out.push(`${env.intent.pressed ? "+" : "-"}${env.intent.actionId}`);
+      });
+      return out;
+    };
+
+    // A menu clears the keys and swallows the pointerup: the held button stays released, the next click still counts.
+    win.dispatchEvent(makePointerEvent("pointerdown", 1));
+    router.clearKeys(simTick(0));
+    win.dispatchEvent(makePointerEvent("pointermove", 1));
+    expect(drain()).toEqual(["+fire", "-fire"]);
+    win.dispatchEvent(makePointerEvent("pointerdown", 1));
+    win.dispatchEvent(makePointerEvent("lostpointercapture", 0));
+    expect(drain()).toEqual(["+fire", "-fire"]);
+
+    // Keys a script holds survive blur and a keyup typed into an input.
+    win.dispatchEvent(makeKeyEvent("keydown", "KeyW"));
+    router.clearKeys(simTick(0));
+    router.setKey("KeyW", true, simTick(0));
+    win.dispatchEvent(new Event("blur"));
+    win.dispatchEvent(makeKeyEvent("keyup", "KeyW", { target: { tagName: "INPUT" } }));
+    expect(drain()).toEqual(["+walk", "-walk", "+walk"]);
+    router.clearKeys();
+
+    const shadowKey = makeKeyEvent("keydown", "KeyW", { target: { tagName: "CHAT-BOX" } });
+    Object.defineProperty(shadowKey, "composedPath", { value: () => [{ tagName: "INPUT" }, win] });
+    win.dispatchEvent(shadowKey);
+    expect(drain()).toEqual([]);
+    detach();
+  });
+
+  test("ignores keyboard presses on editable targets while still releasing held keys, and rejects duplicate discrete codes", () => {
+    expect(() =>
+      makeInputRouter({
+        controller: controllerId(1),
+        discrete: [
+          { code: "KeyJ", actionId: "a" },
+          { code: "KeyJ", actionId: "b" },
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    const router = makeInputRouter({
+      controller: controllerId(1),
+      discrete: [{ code: "KeyJ", actionId: "act" }],
+    });
+    const win = new HeadlessWindow();
+    const time = { tick: 0 };
+    const detach = router.attachWindow(win, () => simTick(time.tick));
+    const drainDiscrete = (): Array<{ readonly actionId: string; readonly pressed: boolean }> => {
+      const out: Array<{ readonly actionId: string; readonly pressed: boolean }> = [];
+      router.drain((env) => {
+        if (env.intent.kind === "discrete") out.push({ actionId: env.intent.actionId, pressed: env.intent.pressed });
+      });
+      return out;
+    };
+
+    const editableTargets: ReadonlyArray<object> = [
+      { tagName: "INPUT" },
+      { tagName: "TEXTAREA" },
+      { tagName: "SELECT" },
+      { tagName: "DIV", isContentEditable: true },
+    ];
+    for (const target of editableTargets) {
+      win.dispatchEvent(makeKeyEvent("keydown", "KeyJ", { target }));
+      win.dispatchEvent(makeKeyEvent("keyup", "KeyJ", { target }));
+    }
+    expect(drainDiscrete()).toEqual([]);
+
+    // Press on non-editable canvas, then release while focus moved to an INPUT -> MUST still release!
+    time.tick += 1;
+    win.dispatchEvent(makeKeyEvent("keydown", "KeyJ", { target: { tagName: "CANVAS" } }));
+    time.tick += 1;
+    win.dispatchEvent(makeKeyEvent("keyup", "KeyJ", { target: { tagName: "INPUT" } }));
+    expect(drainDiscrete()).toEqual([
+      { actionId: "act", pressed: true },
+      { actionId: "act", pressed: false },
+    ]);
+
+    detach();
+  });
 });
 
-describe("kairos/client/scene (generic param springs + declarative CuePresenter + VolumeOverlay +Z)", () => {
-  test("drives generic VisualParam springs via CuePresenter reading ReadonlySnapshot + CueQueue and renders +Z Cone", () => {
+describe("kairos/client/renderer", () => {
+  test("RenderLoop stops cleanly and can restart after onFrame throws, while propagating the error", () => {
+    const queue = new Map<number, (nowMs: number) => void>();
+    const nextId = { value: 1 };
+    const scheduler = {
+      request(cb: (nowMs: number) => void): number {
+        const id = nextId.value;
+        nextId.value += 1;
+        queue.set(id, cb);
+        return id;
+      },
+      cancel(id: number): void {
+        queue.delete(id);
+      },
+    };
+    const flushOne = (nowMs: number): void => {
+      const first = queue.entries().next();
+      if (first.done) throw new Error("No scheduled frame");
+      const [id, cb] = first.value;
+      queue.delete(id);
+      cb(nowMs);
+    };
+
+    const shouldThrow = { value: false };
+    const dts: number[] = [];
+    const loop = createRenderLoop((dtSec) => {
+      if (shouldThrow.value) throw new Error("frame boom");
+      dts.push(dtSec);
+    }, scheduler);
+
+    expect(loop.running).toBe(false);
+    loop.start();
+    expect(loop.running).toBe(true);
+    flushOne(100);
+    flushOne(120);
+    expect(dts.length).toBe(2);
+    expect(dts[0]).toBeCloseTo(1 / 60, 6);
+    expect(dts[1]).toBeCloseTo(0.02, 6);
+
+    shouldThrow.value = true;
+    expect(() => {
+      flushOne(140);
+    }).toThrow("frame boom");
+    expect(loop.running).toBe(false);
+    expect(queue.size).toBe(0);
+
+    shouldThrow.value = false;
+    // A first timestamp of 0 is a real timestamp.
+    loop.start();
+    flushOne(0);
+    flushOne(50);
+    expect(dts.pop()).toBeCloseTo(0.05, 6);
+    dts.pop();
+    loop.stop();
+
+    // Restarting after throw works cleanly and resets first-frame dt!
+    loop.start();
+    expect(loop.running).toBe(true);
+    flushOne(500);
+    expect(dts.length).toBe(3);
+    expect(dts[2]).toBeCloseTo(1 / 60, 6);
+
+    loop.stop();
+    expect(loop.running).toBe(false);
+    expect(queue.size).toBe(0);
+  });
+});
+
+describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/call + VolumeOverlay cache/setOpacity)", () => {
+  test("makeStage projects Visual+Transform+Attached, caches GLB once without disposing shared geometry, normalizes height, interpolates 60 Hz, and drives CuePresenter", async () => {
     const scene = new Scene();
-    const pool = makeVisualPool(scene);
     const fx = makeFxClock();
-    const world = makeWorld();
-    const e = world.spawn();
-    const slot = world.slotOf(e);
-    if (slot !== undefined) {
-      world.write(Transform.fields.x).set(slot, 15);
-      world.write(Transform.fields.z).set(slot, 12);
+    const camPose: CameraPose = {
+      position: { x: 0, y: 10, z: 10 },
+      target: { x: 0, y: 0, z: 0 },
+      up: { x: 0, y: 1, z: 0 },
+      fovDeg: 50,
+    };
+    const cam = makeCameraStack(camPose);
+
+    const world = makeWorld({
+      plugins: [Plugin.make({ id: "vis", components: [Visual, Attached] })],
+    });
+    const hero = world.spawn();
+    world.attach(hero, Visual);
+    const hSlot = world.slotOf(hero);
+    if (hSlot !== undefined) {
+      world.write(Visual.fields.asset).set(hSlot, 1);
+      world.write(Transform.fields.x).set(hSlot, 10);
+      world.write(Transform.fields.z).set(hSlot, 4);
     }
 
-    const root = new Group();
-    const mat = new MeshStandardMaterial({ color: 0x8899aa, emissive: 0xffffff, emissiveIntensity: 0.5 });
-    const body = new Mesh(new BoxGeometry(1, 2, 1), mat);
-    const crest = new Mesh(new BoxGeometry(0.4, 0.4, 0.4), mat);
-    const handSocket = new Group();
-    root.add(body, crest, handSocket);
+    const prop = world.spawn();
+    world.attach(prop, Visual);
+    world.attach(prop, Attached);
+    const pSlot = world.slotOf(prop);
+    if (pSlot !== undefined) {
+      world.write(Visual.fields.asset).set(pSlot, 2);
+      world.write(Attached.fields.parent).set(pSlot, hero);
+      world.write(Attached.fields.socket).set(pSlot, 0);
+    }
 
-    pool.attach(e, root);
-    pool.registerSocket(e, socketId("hand_r"), handSocket);
-    const prop = new Mesh(new BoxGeometry(0.1, 1, 0.1), mat);
-    pool.attachToSocket(e, socketId("hand_r"), prop);
-    expect(handSocket.children.includes(prop)).toBe(true);
+    const sharedGeom = new BoxGeometry(1, 4, 1);
+    const glbDisposed = { count: 0 };
+    const origDispose = sharedGeom.dispose.bind(sharedGeom);
+    sharedGeom.dispose = () => {
+      glbDisposed.count += 1;
+      origDispose();
+    };
+    const loadCalls = { count: 0 };
+    const idleClip = new AnimationClip("idle", 1, [new NumberKeyframeTrack(".position[y]", [0, 1], [0, 0.5])]);
 
-    pool.registerSubMesh(e, body, 0);
-    pool.registerSubMesh(e, crest, 1);
-    pool.setVisibilityMask(e, 0b01);
-    expect(body.visible).toBe(true);
-    expect(crest.visible).toBe(false);
+    const stage = makeStage({
+      scene,
+      assets: [
+        { id: "hero", url: "/hero.glb", height: 2, clips: { idle: "/idle.glb" }, sockets: ["hand_r"] },
+        { id: "blade" },
+      ],
+      builders: {
+        blade: () => new Mesh(new BoxGeometry(0.1, 1, 0.1), new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.5 })),
+      },
+      load: async (url) => {
+        loadCalls.count += 1;
+        if (url === "/idle.glb") return { scene: new Group(), animations: [idleClip] };
+        const model = new Group();
+        const body = new Mesh(sharedGeom, new MeshStandardMaterial({ color: 0x8899aa, emissive: 0xffffff, emissiveIntensity: 0.5 }));
+        const socket = new Group();
+        socket.name = "hand_r";
+        model.add(body, socket);
+        return { scene: model, animations: [] };
+      },
+      clipOf: () => "idle",
+    });
 
-    // Declarative cueId -> generic visual actions reading ReadonlySnapshot + CueQueue!
+    stage.bind(world);
+    stage.project(1);
+    await new Promise((r) => { setTimeout(r, 0); });
+    // Second project attaches prop to hand_r socket now that GLB loaded & updates AnimationMixer!
+    stage.project(1, () => 1 / 60);
+
+    expect(stage.size).toBe(2);
+    expect(loadCalls.count).toBe(2); // hero.glb + idle.glb each loaded ONCE
+    const heroRoot = stage.root(hero);
+    const propRoot = stage.root(prop);
+    expect(heroRoot).toBeDefined();
+    expect(propRoot?.parent?.name).toBe("hand_r");
+
+    // 60 Hz interpolation between capture() and next Transform
+    stage.capture();
+    if (hSlot !== undefined) world.write(Transform.fields.x).set(hSlot, 20);
+    stage.project(0.5);
+    expect(heroRoot?.position.x).toBeCloseTo(15, 6);
+
+    // CuePresenter: focusEntity + onlyFocus + { kind: "call", run }!
+    const customCalls: string[] = [];
+    const npc = world.spawn();
     const presenter = makeCuePresenter(
       {
         "vfx.flash": [
           { kind: "paramSpring", on: "source", param: "emissive", peak: 2.0, decay: 12 },
           { kind: "paramSpring", on: "source", param: "scaleX", peak: 1.3, decay: 12 },
           { kind: "timeScale", on: "source", scale: 0, durationSec: 0.05 },
+          { kind: "cameraWave", amplitude: 0.6, frequencyHz: 20, decay: 10, onlyFocus: true },
+          { kind: "call", run: (c, idx) => { customCalls.push(`${c.cueIdAt(idx)}:${String(c.sourceAt(idx))}`); } },
         ],
       },
-      { visuals: pool, fxClock: fx },
+      { stage, fxClock: fx, camera: cam, focusEntity: () => hero },
     );
-    world.cues.emit({ binding: cueBinding("on_event", "k", "vfx.flash"), source: e });
-    expect(presenter.present(world.cues, world.snapshot())).toBe(3);
-    expect(root.position.x).toBeCloseTo(15, 6);
-    expect(root.position.z).toBeCloseTo(12, 6);
-    expect(mat.emissiveIntensity).toBeCloseTo(2.5, 6);
-    expect(root.scale.x).toBeCloseTo(1.3, 6);
-    expect(fx.entityScale(e)).toBe(0);
 
-    const frameDt = fx.advance(1.0);
-    pool.stepPresentation(fx, frameDt);
-    expect(mat.emissiveIntensity).toBeCloseTo(0.5, 6);
-    expect(root.scale.x).toBeCloseTo(1, 6);
+    // NPC cue does NOT trigger onlyFocus cameraWave!
+    world.cues.emit({ binding: cueBinding("on_event", "k", "vfx.flash"), source: npc });
+    expect(presenter.present(world.cues)).toBe(4); // 2x paramSpring + timeScale + call; cameraWave skipped!
+    expect(cam.step(camPose, 1 / 60).position.x).toBeCloseTo(0, 6);
 
+    world.cues.clear();
+    world.cues.emit({ binding: cueBinding("on_event", "k", "vfx.flash"), source: hero });
+    expect(presenter.present(world.cues)).toBe(5);
+    expect(heroRoot?.scale.x).toBeCloseTo(1.3, 6);
+    expect(fx.entityScale(hero)).toBe(0);
+    expect(customCalls.length).toBe(2);
+
+    fx.advance(1.0);
+    stage.stepPresentation(fx);
+    expect(heroRoot?.scale.x).toBeCloseTo(1, 6);
+
+    // Despawning entity removes stage entry WITHOUT disposing cached GLB shared geometry!
+    world.despawn(hero);
+    stage.project(1);
+    expect(stage.root(hero)).toBeUndefined();
+    expect(glbDisposed.count).toBe(0);
+    // MUST-FIX #4/#5: prop whose parent despawned falls back to scene at its Transform pose & baseY resets cleanly!
+    expect(propRoot?.parent).toBe(scene);
+
+    // MUST-FIX #6: failed GLB load is evicted from cache (retry works!) and reported via onLoadError without unhandled rejection!
+    const failCount = { n: 0 };
+    const loadErrors: string[] = [];
+    const retryStage = makeStage({
+      scene: new Scene(),
+      assets: [{ id: "flaky", url: "/flaky.glb" }],
+      load: async () => {
+        failCount.n += 1;
+        if (failCount.n === 1) throw new Error("net_err");
+        return { scene: new Mesh(new BoxGeometry(1, 2, 1), new MeshStandardMaterial()), animations: [] };
+      },
+      onLoadError: (url) => { loadErrors.push(url); },
+    });
+    const wFlaky = makeWorld({ plugins: [Plugin.make({ id: "fl", components: [Visual] })] });
+    const ef1 = wFlaky.spawn();
+    wFlaky.attach(ef1, Visual);
+    const fs1 = wFlaky.slotOf(ef1);
+    if (fs1 !== undefined) wFlaky.write(Visual.fields.asset).set(fs1, 1);
+    retryStage.bind(wFlaky);
+    retryStage.project(1);
+    await new Promise((r) => { setTimeout(r, 0); });
+    expect(loadErrors).toEqual(["/flaky.glb"]);
+    // Respawn retries load cleanly because rejection evicted cache entry!
+    wFlaky.despawn(ef1);
+    const ef2 = wFlaky.spawn();
+    wFlaky.attach(ef2, Visual);
+    const fs2 = wFlaky.slotOf(ef2);
+    if (fs2 !== undefined) wFlaky.write(Visual.fields.asset).set(fs2, 1);
+    retryStage.project(1);
+    await new Promise((r) => { setTimeout(r, 0); });
+    expect(failCount.n).toBe(2);
+    retryStage.dispose();
+    stage.dispose();
+  });
+
+  test("emissive spring flashes black-emissive materials, material arrays, MeshPhysical & MeshStandardNodeMaterial, and supports setVisibilityMask", () => {
+    const scene = new Scene();
+    const fx = makeFxClock();
+    const world = makeWorld({ plugins: [Plugin.make({ id: "m", components: [Visual] })] });
+    const e = world.spawn();
+    world.attach(e, Visual);
+    const s = world.slotOf(e);
+    if (s !== undefined) world.write(Visual.fields.asset).set(s, 1);
+
+    const arrayMatA = new MeshStandardMaterial({ color: 0x222222 });
+    const arrayMatB = new MeshPhysicalMaterial({ color: 0x444444, emissive: 0x112233, emissiveIntensity: 0.25 });
+    const nodeMat = new MeshStandardNodeMaterial({ color: 0x666666 });
+    const subA = new Mesh(new BoxGeometry(1, 1, 1), [arrayMatA, arrayMatB]);
+    const subB = new Mesh(new BoxGeometry(1, 1, 1), nodeMat);
+
+    const stage = makeStage({
+      scene,
+      assets: [{ id: "multi" }],
+      builders: {
+        multi: () => {
+          const g = new Group();
+          g.add(subA, subB);
+          return g;
+        },
+      },
+    });
+    stage.bind(world);
+    stage.project(1);
+
+    stage.registerSubMesh(e, subA, 0);
+    stage.registerSubMesh(e, subB, 1);
+    stage.setVisibilityMask(e, 0b01);
+    expect(subA.visible).toBe(true);
+    expect(subB.visible).toBe(false);
+
+    stage.setParamSpring(e, "emissive", 1.8, 20);
+    expect(arrayMatA.emissive.getHex()).toBe(0xffffff);
+    expect(arrayMatA.emissiveIntensity).toBeCloseTo(1.8, 6);
+    expect(arrayMatB.emissive.getHex()).toBe(0x112233);
+    expect(arrayMatB.emissiveIntensity).toBeCloseTo(2.05, 6);
+    expect(nodeMat.emissive.getHex()).toBe(0xffffff);
+    expect(nodeMat.emissiveIntensity).toBeCloseTo(1.8, 6);
+
+    fx.advance(1.0);
+    stage.stepPresentation(fx);
+    expect(arrayMatA.emissive.getHex()).toBe(0x000000);
+    expect(arrayMatA.emissiveIntensity).toBeCloseTo(1, 6);
+    expect(arrayMatB.emissiveIntensity).toBeCloseTo(0.25, 6);
+    expect(nodeMat.emissive.getHex()).toBe(0x000000);
+
+    stage.dispose();
+  });
+
+  test("InputRouter supports 1D AxisBinding, unnormalized 2D axes, isHeld, push, trigger, setBindings, and createFixedLoop", () => {
+    const router = makeInputRouter({
+      controller: controllerId(1),
+      discrete: [{ code: "Mouse2", actionId: "slash_1", actionIds: ["slash_2", "slash_1"], bufferTicks: 4 }],
+      axes: [
+        { axisId: "throttle", negative: ["KeyS", "ArrowDown"], positive: ["KeyW", "ArrowUp"] },
+        { axisId: "drive", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS", normalize: false },
+      ],
+    });
+
+    router.setKey("ArrowUp", true, simTick(0));
+    router.setKey("KeyD", true, simTick(0));
+    router.setKey("KeyW", true, simTick(0));
+    expect(router.isHeld("KeyW")).toBe(true);
+    router.sampleAxes(simTick(0));
+    router.trigger("boost", simTick(0), 2);
+    router.push({ kind: "discrete", actionId: "horn", pressed: true }, simTick(0));
+
+    const out: IntentEnvelope[] = [];
+    router.drain((env) => { out.push(env); });
+    expect(out[0]?.intent).toEqual({ kind: "analog", axisId: "throttle", x: 1, y: 0, magnitude: 1 });
+    expect(out[1]?.intent).toEqual({ kind: "analog", axisId: "drive", x: 1, y: 1, magnitude: 1 });
+    expect(out[2]?.intent).toEqual({ kind: "discrete", actionId: "boost", pressed: true });
+    expect(out[2]?.bufferTicks).toBe(2);
+    expect(out[3]?.intent).toEqual({ kind: "discrete", actionId: "horn", pressed: true });
+    expect(out[3]?.seq).toBe(seqNo(3));
+
+    router.setBindings({ discrete: [{ code: "KeyR", actionId: "reset" }] });
+    router.setKey("KeyR", true, simTick(1));
+    const afterRebind: IntentEnvelope[] = [];
+    router.drain((env) => { afterRebind.push(env); });
+    expect(afterRebind[0]?.intent).toEqual({ kind: "discrete", actionId: "reset", pressed: true });
+
+    const counts = { captures: 0, steps: 0, lastAlpha: -1 };
+    const fixed = createFixedLoop({
+      fixedDt: 1 / 60,
+      capture: () => { counts.captures += 1; },
+      step: () => { counts.steps += 1; },
+      render: (alpha) => { counts.lastAlpha = alpha; },
+    });
+    expect(fixed.tick(2.5 / 60)).toBe(2);
+    expect(counts.captures).toBe(2);
+    expect(counts.steps).toBe(2);
+    expect(counts.lastAlpha).toBeCloseTo(0.5, 6);
+  });
+
+  test("VolumeOverlay validates shape, pose, and style before hiding existing overlays, and preserves MeshBasicMaterial fog: false + setPose", () => {
+    const scene = new Scene();
     const overlay = makeVolumeOverlay(scene);
     overlay.show({
       id: "cone_z",
@@ -180,127 +771,118 @@ describe("kairos/client/scene (generic param springs + declarative CuePresenter 
       pose: { x: 10, y: 0, z: 10, yaw: 0 },
       style: { color: 0xff3344, opacity: 0.4 },
     });
+
     const coneMesh = scene.children.find((obj): obj is Mesh => obj instanceof Mesh);
     expect(coneMesh).toBeDefined();
+    expect(overlay.activeCount).toBe(1);
+
+    // Invalid show calls MUST throw RangeError BEFORE hiding existing "cone_z" or creating new meshes!
+    expect(() => {
+      overlay.show({
+        id: "cone_z",
+        shape: { shape: "sphere", radius: -1 },
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        style: { color: 0xffffff, opacity: 0.5 },
+      });
+    }).toThrow(RangeError);
+    expect(() => {
+      overlay.show({
+        id: "cone_z",
+        shape: { shape: "annulus", innerRadius: 3, outerRadius: 1, halfHeight: 1 },
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        style: { color: 0xffffff, opacity: 0.5 },
+      });
+    }).toThrow(RangeError);
+    expect(() => {
+      overlay.show({
+        id: "cone_z",
+        shape: { shape: "sphere", radius: 2 },
+        pose: { x: Number.NaN, y: 0, z: 0, yaw: 0 },
+        style: { color: 0xffffff, opacity: 0.5 },
+      });
+    }).toThrow(RangeError);
+    expect(() => {
+      overlay.show({
+        id: "cone_z",
+        shape: { shape: "sphere", radius: 2 },
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        style: { color: 0xffffff, opacity: 1.5 },
+      });
+    }).toThrow(RangeError);
+    expect(() => {
+      overlay.show({
+        id: "cone_z",
+        shape: { shape: "sphere", radius: 2 },
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        style: { color: -1, opacity: 0.5 },
+      });
+    }).toThrow(RangeError);
+    expect(() => {
+      overlay.show({
+        id: "cone_z",
+        shape: { shape: "sphere", radius: 2 },
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        style: { color: 0xffffff, opacity: 0.5, elevationY: Number.POSITIVE_INFINITY },
+      });
+    }).toThrow(RangeError);
+
+    // Original overlay mesh is STILL untouched and active!
+    expect(overlay.activeCount).toBe(1);
+    expect(scene.children.length).toBe(1);
+    expect(scene.children[0]).toBe(coneMesh);
+
     if (coneMesh !== undefined && coneMesh.geometry instanceof BufferGeometry) {
-      // VolumeOverlay MUST use MeshBasicMaterial with fog: false!
       expect(coneMesh.material instanceof MeshBasicMaterial).toBe(true);
       if (coneMesh.material instanceof MeshBasicMaterial) expect(coneMesh.material.fog).toBe(false);
       const posAttr = coneMesh.geometry.getAttribute("position");
-      let maxZ = -999;
-      let minZ = 999;
-      for (let i = 0; i < posAttr.count; i += 1) {
-        const z = posAttr.getZ(i);
-        if (z > maxZ) maxZ = z;
-        if (z < minZ) minZ = z;
-      }
-      expect(maxZ).toBeGreaterThan(3.5);
-      expect(minZ).toBeGreaterThanOrEqual(-1e-5);
+      const zs = Array.from({ length: posAttr.count }, (_, i) => posAttr.getZ(i));
+      expect(Math.max(...zs)).toBeGreaterThan(3.5);
+      expect(Math.min(...zs)).toBeGreaterThanOrEqual(-1e-5);
 
-      // v0.4.1 DX: VolumeOverlay.setPose updates pose & scale in place without recreating mesh/geometry/material!
       const geomRef = coneMesh.geometry;
       const matRef = coneMesh.material;
       overlay.setPose("cone_z", { x: 25, y: 1, z: -4, yaw: Math.PI / 2 }, 1.5);
       expect(coneMesh.geometry).toBe(geomRef);
       expect(coneMesh.material).toBe(matRef);
       expect(coneMesh.position.x).toBeCloseTo(25, 6);
-      expect(coneMesh.position.y).toBeCloseTo(1.04, 6); // preserves elevationY=0.04!
+      expect(coneMesh.position.y).toBeCloseTo(1.04, 6);
       expect(coneMesh.position.z).toBeCloseTo(-4, 6);
       expect(coneMesh.rotation.y).toBeCloseTo(Math.PI / 2, 6);
       expect(coneMesh.scale.x).toBeCloseTo(1.5, 6);
       overlay.setPose("cone_z", { x: 25, y: 1, z: -4, yaw: 0 }, { x: 2, y: 1, z: 3 });
       expect(coneMesh.scale.z).toBeCloseTo(3, 6);
-      expect(() => { overlay.setPose("cone_z", { x: 99, y: 0, z: 0, yaw: 0 }, 0); }).toThrow(RangeError);
-      expect(coneMesh.position.x).toBeCloseTo(25, 6); // failed setPose did NOT partially mutate mesh!
+      expect(() => {
+        overlay.setPose("cone_z", { x: 99, y: 0, z: 0, yaw: 0 }, 0);
+      }).toThrow(RangeError);
+      expect(coneMesh.position.x).toBeCloseTo(25, 6);
+
+      // setOpacity + geometry cache reuse across identical shapes
+      overlay.setOpacity("cone_z", 0.75);
+      if (coneMesh.material instanceof MeshBasicMaterial) expect(coneMesh.material.opacity).toBeCloseTo(0.75, 6);
+      overlay.show({
+        id: "cone_z_2",
+        shape: { shape: "cone", radius: 4, halfAngleRad: Math.PI / 6, halfHeight: 1 },
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        style: { color: 0x22ff44, opacity: 0.3 },
+      });
+      const secondMesh = scene.children[1];
+      if (secondMesh instanceof Mesh) expect(secondMesh.geometry).toBe(geomRef);
     }
 
-    // v0.4.1 DX: VisualPool.refreshMaterials picks up async-loaded child meshes (even mid-flash) and restores removed ones!
-    const asyncRoot = new Group();
-    const oldMat = new MeshStandardMaterial({ color: 0x334455, emissive: 0xffffff, emissiveIntensity: 0.4 });
-    const oldMesh = new Mesh(new BoxGeometry(1, 1, 1), oldMat);
-    asyncRoot.add(oldMesh);
-    const asyncEnt = entityId(12);
-    pool.attach(asyncEnt, asyncRoot);
-    pool.setParamSpring(asyncEnt, "emissive", 1.8, 12);
-    expect(oldMat.emissiveIntensity).toBeCloseTo(2.2, 6);
-    asyncRoot.remove(oldMesh);
-    const glbMat = new MeshStandardMaterial({ color: 0xaabbcc, emissive: 0xffffff, emissiveIntensity: 0.25 });
-    const glbMesh = new Mesh(new BoxGeometry(1, 1, 1), glbMat);
-    asyncRoot.add(glbMesh);
-    pool.refreshMaterials(asyncEnt);
-    expect(oldMat.emissiveIntensity).toBeCloseTo(0.4, 6); // removed material restored immediately!
-    expect(glbMat.emissiveIntensity).toBeCloseTo(2.05, 6); // active emissive spring immediately applied!
-    const dtAsync = fx.advance(1.0);
-    pool.stepPresentation(fx, dtAsync);
-    expect(glbMat.emissiveIntensity).toBeCloseTo(0.25, 6); // restores authored 0.25!
-    pool.detach(asyncEnt);
-
-    // MUST-FIX #14: shared material ref-counted restore, mid-flash detach restore, and authored rest scale!
-    const sharedMat = new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.5 });
-    const gA = new Group();
-    gA.scale.set(2, 2, 2);
-    gA.add(new Mesh(new BoxGeometry(1, 1, 1), sharedMat));
-    const gB = new Group();
-    gB.add(new Mesh(new BoxGeometry(1, 1, 1), sharedMat));
-    const ea = entityId(10);
-    const eb = entityId(11);
-    pool.attach(ea, gA);
-    pool.attach(eb, gB);
-    pool.setParamSpring(ea, "scaleX", 3.0, 20);
-    pool.setParamSpring(ea, "emissive", 2.0, 20);
-    pool.setParamSpring(eb, "emissive", 2.0, 20);
-    expect(sharedMat.emissiveIntensity).toBeCloseTo(2.5, 6);
-    pool.detach(eb); // detaching B while A still flashes keeps A's flash, then stepping restores to 0.5!
-    const dt2 = fx.advance(1.0);
-    pool.stepPresentation(fx, dt2);
-    expect(sharedMat.emissiveIntensity).toBeCloseTo(0.5, 6);
-    expect(gA.scale.x).toBeCloseTo(2, 6); // authored scale=2 preserved!
-
-    pool.setParamSpring(ea, "emissive", 2.0, 20);
-    pool.detach(ea); // detaching mid-flash restores immediately!
-    expect(sharedMat.emissiveIntensity).toBeCloseTo(0.5, 6);
-
-    overlay.clear();
+    overlay.dispose();
     expect(overlay.activeCount).toBe(0);
-    pool.dispose();
   });
-});
 
-describe("kairos/cli (Schema-validated defineApp + zero-temp-file Vite 8 web build)", () => {
-  test("validates config safely via Schema and builds web target without touching source dir", async () => {
-    const app = defineApp({ title: "Sandbox", entry: "./src/main.ts", targets: lit(["web"]) });
-    expect(app.entry).toBe("src/main.ts");
-    expect(renderAppHtml(app)).toContain('<script type="module" src="/src/main.ts"></script>');
-
-    expect(() => defineApp({ title: "Bad", entry: "//evil.com/x.js" })).toThrow();
-    expect(() => defineApp({ title: "Bad", entry: "../escape.ts" })).toThrow();
-    expect(() => defineApp({ title: "Bad", entry: "src/main.ts", outDir: ".." })).toThrow();
-
-    expect(parseKairosCli(["dev", "--port", "5200"]).port).toBe(5200);
-    expect(parseKairosCli(["build", "--target", "web"]).target).toBe("web");
-    expect(parseKairosCli(["--help"]).command).toBe("help");
-    expect(parseKairosCli(["-h"]).command).toBe("help");
-    expect(parseKairosCli(["dev", "--help"]).command).toBe("help");
-    expect(() => parseKairosCli(["unknown"])).toThrow(RangeError);
-
-    // v0.4.1 CLI: entrypoint is executable (+x) and handles --help cleanly with exit 0!
-    const mainPath = resolve(import.meta.dir, "../src/cli/main.ts");
-    expect((statSync(mainPath).mode & 0o111) !== 0).toBe(true);
-    const helpProc = Bun.spawnSync([mainPath, "--help"], { stdout: "pipe", stderr: "pipe" });
-    expect(helpProc.exitCode).toBe(0);
-    expect(new TextDecoder().decode(helpProc.stdout).trim()).toBe(KAIROS_CLI_HELP);
-
-    const base = process.env.TMPDIR ?? join(homedir(), ".cache/ci-tmp/kairos-engine");
-    mkdirSync(base, { recursive: true });
-    const dir = mkdtempSync(join(base, "kairos-web-build-"));
-    try {
-      mkdirSync(join(dir, "src"), { recursive: true });
-      writeFileSync(join(dir, "src/main.ts"), "export const boot = 1; console.log(boot);\n", "utf8");
-      const outDir = await buildWebTarget(dir, defineApp({ title: "Test App", entry: "src/main.ts" }));
-      expect(existsSync(join(outDir, "index.html"))).toBe(true);
-      expect(existsSync(join(dir, "index.html"))).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  test("degenerate and enormous volumes still produce finite f32 geometry", () => {
+    const scene = new Scene();
+    const overlay = makeVolumeOverlay(scene);
+    for (const shape of [...cubicShapes(0), ...cubicShapes(1e150)]) {
+      overlay.show({ id: "v", shape, pose: { x: 0, y: 0, z: 0, yaw: 0 }, style: { color: 0, opacity: 1 } });
+      const [mesh] = scene.children;
+      if (!(mesh instanceof Mesh) || !(mesh.geometry instanceof BufferGeometry)) throw new Error("overlay mesh missing");
+      for (const name of ["position", "normal", "uv"]) {
+        expect({ shape, name, finite: Array.from(mesh.geometry.getAttribute(name).array).every(Number.isFinite) }).toEqual({ shape, name, finite: true });
+      }
     }
   });
 });

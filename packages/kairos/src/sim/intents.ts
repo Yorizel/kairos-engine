@@ -3,12 +3,13 @@
 import {
   controllerId,
   entityId,
+  isControllerId,
   type ControllerId,
   type EntityId,
   type SimTick,
 } from "../protocol/ids.ts";
 import { compareIntentEnvelope, type IntentEnvelope } from "../protocol/intent.ts";
-import { fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53 } from "../protocol/snapshot.ts";
+import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32, fnvMixU53, mixUnordered } from "../protocol/snapshot.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 
 export interface Possession {
@@ -19,7 +20,7 @@ export interface Possession {
   hashState(h: number): number;
 }
 
-export interface BufferedIntent {
+interface BufferedIntent {
   readonly envelope: IntentEnvelope;
   readonly expiresAtTick: number;
 }
@@ -31,41 +32,28 @@ export interface IntentScheduler {
   push(envelope: IntentEnvelope): void;
   buffer(envelope: IntentEnvelope, expiresAtTick: number): void;
   clearBuffer(controller: ControllerId): void;
-  drainBuffered(tick: SimTick, tryStart: (envelope: IntentEnvelope) => boolean): number;
-  drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): number;
-  clear(): void;
+  drainBuffered(tick: SimTick, tryStart: (envelope: IntentEnvelope) => boolean): void;
+  drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): void;
   hashState(h: number, scratch: DataView): number;
 }
 
-function sortEnvelopesInPlace(items: IntentEnvelope[]): void {
-  for (let i = 1; i < items.length; i += 1) {
-    const key = items[i];
-    if (key === undefined) continue;
-    let j = i - 1;
-    while (j >= 0) {
-      const prev = items[j];
-      if (prev === undefined || compareIntentEnvelope(prev, key) <= 0) break;
-      items[j + 1] = prev;
-      j -= 1;
-    }
-    items[j + 1] = key;
-  }
-}
-
-export function makePossession(onChange?: (controller: ControllerId) => void): Possession {
+function makePossession(onChange: (controller: ControllerId) => void, isAlive?: (entity: EntityId) => boolean): Possession {
   const controllerToEntity = new Map<number, number>();
   const entityToController = new Map<number, number>();
   return {
     possess(controller: ControllerId, entity: EntityId): void {
+      if (!isControllerId(controller) || (isAlive !== undefined && !isAlive(entity))) {
+        throw new RangeError("possess requires a live entity and valid controller");
+      }
       const previousEntity = controllerToEntity.get(controller);
       if (previousEntity !== undefined && previousEntity !== entity) {
         entityToController.delete(previousEntity);
-        onChange?.(controller);
+        onChange(controller);
       }
       const previousController = entityToController.get(entity);
       if (previousController !== undefined && previousController !== controller) {
         controllerToEntity.delete(previousController);
-        onChange?.(controllerId(previousController));
+        onChange(controllerId(previousController));
       }
       controllerToEntity.set(controller, entity);
       entityToController.set(entity, controller);
@@ -74,7 +62,7 @@ export function makePossession(onChange?: (controller: ControllerId) => void): P
       const entity = controllerToEntity.get(controller);
       if (entity !== undefined) {
         entityToController.delete(entity);
-        onChange?.(controller);
+        onChange(controller);
       }
       controllerToEntity.delete(controller);
     },
@@ -87,12 +75,11 @@ export function makePossession(onChange?: (controller: ControllerId) => void): P
       return controller === undefined ? 0 : controllerId(controller);
     },
     hashState(h: number): number {
-      const controllers = Array.from(controllerToEntity.keys()).toSorted((a, b) => a - b);
-      let acc = fnvMixU32(h, controllers.length);
-      for (const c of controllers) {
-        acc = fnvMixU32(fnvMixU32(acc, c), controllerToEntity.get(c) ?? 0);
+      const acc = { sum: 0 };
+      for (const [controller, entity] of controllerToEntity) {
+        acc.sum = mixUnordered(acc.sum, fnvMixU32(fnvMixU32(FNV_OFFSET_BASIS, controller), entity));
       }
-      return acc;
+      return fnvMixU32(fnvMixU32(h, controllerToEntity.size), acc.sum);
     },
   };
 }
@@ -104,28 +91,28 @@ function hashOptPoint(h: number, pt: Vec3 | undefined, scratch: DataView): numbe
 
 function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number {
   const hasBuf = env.bufferTicks === undefined ? 0 : 1;
-  let acc = fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU53(h, env.tick), env.controller), env.seq), hasBuf), env.bufferTicks ?? 0);
+  const head = fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU32(fnvMixU53(h, env.tick), env.controller), env.seq), hasBuf), env.bufferTicks ?? 0);
   const intent = env.intent;
   switch (intent.kind) {
-    case "discrete":
-      acc = fnvMixU32(fnvMixString(fnvMixU32(acc, 1), intent.actionId), intent.pressed ? 1 : 0);
-      return hashOptPoint(acc, intent.point, scratch);
+    case "discrete": {
+      const base = fnvMixU32(fnvMixString(fnvMixU32(head, 1), intent.actionId), intent.pressed ? 1 : 0);
+      const ids = intent.actionIds;
+      const withIds =
+        ids === undefined
+          ? fnvMixU32(base, 0)
+          : ids.reduce((acc, id) => fnvMixString(acc, id), fnvMixU32(fnvMixU32(base, 1), ids.length));
+      return hashOptPoint(withIds, intent.point, scratch);
+    }
     case "analog":
-      acc = fnvMixF64(fnvMixF64(fnvMixF64(fnvMixString(fnvMixU32(acc, 2), intent.axisId), intent.x, scratch), intent.y, scratch), intent.magnitude, scratch);
-      return hashOptPoint(acc, intent.point, scratch);
+      return hashOptPoint(
+        fnvMixF64(fnvMixF64(fnvMixF64(fnvMixString(fnvMixU32(head, 2), intent.axisId), intent.x, scratch), intent.y, scratch), intent.magnitude, scratch),
+        intent.point,
+        scratch,
+      );
   }
 }
 
-function compactHead(items: IntentEnvelope[], count: number): void {
-  const remaining = items.length - count;
-  for (let i = 0; i < remaining; i += 1) {
-    const moved = items[count + i];
-    if (moved !== undefined) items[i] = moved;
-  }
-  items.length = remaining;
-}
-
-export function makeIntentScheduler(capacity = 512): IntentScheduler {
+export function makeIntentScheduler(capacity = 512, isAlive?: (entity: EntityId) => boolean): IntentScheduler {
   if (!Number.isInteger(capacity) || capacity <= 0) {
     throw new RangeError(`Invalid IntentScheduler capacity: ${String(capacity)}`);
   }
@@ -136,7 +123,7 @@ export function makeIntentScheduler(capacity = 512): IntentScheduler {
       if (buffered[i]?.envelope.controller === controller) buffered.splice(i, 1);
     }
   };
-  const possession = makePossession(clearCtrlBuffer);
+  const possession = makePossession(clearCtrlBuffer, isAlive);
 
   return {
     get size(): number {
@@ -155,6 +142,12 @@ export function makeIntentScheduler(capacity = 512): IntentScheduler {
       if (pt !== undefined && (!Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !Number.isFinite(pt.z))) {
         throw new RangeError("Intent 3D point coordinates must be finite");
       }
+      if (envelope.intent.kind === "analog") {
+        const { x, y, magnitude } = envelope.intent;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(magnitude)) {
+          throw new RangeError("Analog intent x, y, and magnitude must be finite");
+        }
+      }
       items.push(envelope);
     },
     buffer(envelope, expiresAtTick): void {
@@ -162,51 +155,27 @@ export function makeIntentScheduler(capacity = 512): IntentScheduler {
       buffered.push({ envelope, expiresAtTick });
     },
     clearBuffer: clearCtrlBuffer,
-    drainBuffered(tick, tryStart): number {
-      if (buffered.length === 0) return 0;
-      const batch = buffered.splice(0, buffered.length).toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope));
-      let consumed = 0;
+    drainBuffered(tick, tryStart): void {
+      const batch = buffered.splice(0).toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope));
       for (const entry of batch) {
-        if (entry.expiresAtTick < tick) continue;
-        if (tryStart(entry.envelope)) {
-          consumed += 1;
-        } else {
-          buffered.push(entry);
-        }
+        if (entry.expiresAtTick < tick || tryStart(entry.envelope)) continue;
+        // The last retry of an entry is its expiry tick: keeping it longer would only change the hash.
+        if (entry.expiresAtTick > tick) buffered.push(entry);
       }
-      return consumed;
     },
-    drainDue(tick: SimTick, visit: (envelope: IntentEnvelope) => void): number {
-      if (items.length === 0) return 0;
-      sortEnvelopesInPlace(items);
-      let dueCount = 0;
-      try {
-        while (dueCount < items.length) {
-          const item = items[dueCount];
-          if (item === undefined || item.tick > tick) break;
-          dueCount += 1;
-          visit(item);
-        }
-      } finally {
-        if (dueCount > 0) compactHead(items, dueCount);
-      }
-      return dueCount;
+    drainDue(tick, visit): void {
+      if (items.length === 0) return;
+      items.sort(compareIntentEnvelope);
+      const firstFuture = items.findIndex((item) => item.tick > tick);
+      for (const item of items.splice(0, firstFuture === -1 ? items.length : firstFuture)) visit(item);
     },
-    clear(): void {
-      items.length = 0;
-      buffered.length = 0;
-    },
-    hashState(h: number, scratch: DataView): number {
-      let acc = possession.hashState(h);
-      const sorted = items.toSorted(compareIntentEnvelope);
-      acc = fnvMixU32(acc, sorted.length);
-      for (const env of sorted) acc = hashEnvelope(acc, env, scratch);
-      const sortedBuf = buffered.toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope));
-      acc = fnvMixU32(acc, sortedBuf.length);
-      for (const b of sortedBuf) {
-        acc = fnvMixU53(hashEnvelope(acc, b.envelope, scratch), b.expiresAtTick);
-      }
-      return acc;
+    hashState(h, scratch): number {
+      const queued = items
+        .toSorted(compareIntentEnvelope)
+        .reduce((acc, env) => hashEnvelope(acc, env, scratch), fnvMixU32(possession.hashState(h), items.length));
+      return buffered
+        .toSorted((a, b) => compareIntentEnvelope(a.envelope, b.envelope))
+        .reduce((acc, b) => fnvMixU53(hashEnvelope(acc, b.envelope, scratch), b.expiresAtTick), fnvMixU32(queued, buffered.length));
     },
   };
 }

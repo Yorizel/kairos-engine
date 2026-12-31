@@ -1,4 +1,4 @@
-// kairos/testing/scenario — Pure synchronous deterministic Scenario runner (zero fake TestClock/Fiber overhead!).
+// kairos/testing/scenario — Pure synchronous deterministic Scenario runner.
 
 import type { StateHash } from "../protocol/ids.ts";
 import { makeWorld, type World, type WorldOptions } from "../sim/world.ts";

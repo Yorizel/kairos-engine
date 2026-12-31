@@ -1,9 +1,9 @@
-// Internal SoA ActionRuntime active pool & per-window target emission limiter (strictly <= 5 params, zero cycle!).
+// Internal SoA ActionRuntime active pool & per-entity intrusive TargetLimitPool (strictly <= 5 params, zero cycle!).
 
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
-import { fnvMixF64, fnvMixU32 } from "../protocol/snapshot.ts";
+import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
 import { hashActionDef, type ActionDef, type ActiveWindow, type CompiledProfile } from "./_action_patch.ts";
-import { growF64, growU32 } from "./_storage.ts";
+import { growF64, growI32, growU32 } from "./_storage.ts";
 
 export interface WindowHooks {
   onActionStart(entity: EntityId, action: ActionDef, tick: SimTick): void;
@@ -13,85 +13,103 @@ export interface WindowHooks {
   onExit(entity: EntityId, actionId: string, window: ActiveWindow, windowIndex: number, tick: SimTick): void;
 }
 
-export interface TargetLimitPool {
+interface TargetLimitPool {
   record(entity: EntityId, winIdx: number, target: EntityId, maxCount: number): boolean;
   clearWindow(entity: EntityId, winIdx: number): void;
   clearEntity(entity: EntityId): void;
   hashState(h: number): number;
 }
 
-export function makeTargetLimitPool(initialCap = 64): TargetLimitPool {
-  let cap = Math.max(16, initialCap);
-  let count = 0;
-  let entities: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
-  let winIdxArr: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
-  let targets: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
-  let counts: Uint32Array<ArrayBuffer> = new Uint32Array(cap);
+function makeTargetLimitPool(initialCap = 64): TargetLimitPool {
+  const cap = Math.max(16, initialCap);
+  const st = {
+    cap,
+    allocated: 0,
+    freeHead: -1,
+    entities: new Uint32Array(cap),
+    winIdxArr: new Uint32Array(cap),
+    targets: new Uint32Array(cap),
+    counts: new Uint32Array(cap),
+    nextIdx: new Int32Array(cap),
+  };
+  const headByEntity = new Map<number, number>();
 
-  function swapRemove(i: number): void {
-    const last = count - 1;
-    if (i !== last) {
-      entities[i] = entities[last] ?? 0;
-      winIdxArr[i] = winIdxArr[last] ?? 0;
-      targets[i] = targets[last] ?? 0;
-      counts[i] = counts[last] ?? 0;
+  function allocNode(): number {
+    if (st.freeHead !== -1) {
+      const idx = st.freeHead;
+      st.freeHead = st.nextIdx[idx] ?? -1;
+      return idx;
     }
-    count -= 1;
+    if (st.allocated >= st.cap) {
+      st.cap *= 2;
+      st.entities = growU32(st.entities, st.cap);
+      st.winIdxArr = growU32(st.winIdxArr, st.cap);
+      st.targets = growU32(st.targets, st.cap);
+      st.counts = growU32(st.counts, st.cap);
+      st.nextIdx = growI32(st.nextIdx, st.cap);
+    }
+    const idx = st.allocated;
+    st.allocated += 1;
+    return idx;
+  }
+
+  function freeNode(idx: number): void {
+    st.entities[idx] = 0;
+    st.nextIdx[idx] = st.freeHead;
+    st.freeHead = idx;
   }
 
   return {
     record(entity, winIdx, target, maxCount): boolean {
       if (!Number.isInteger(maxCount) || maxCount <= 0) return false;
-      for (let i = 0; i < count; i += 1) {
-        if (entities[i] === entity && winIdxArr[i] === winIdx && targets[i] === target) {
-          const cur = counts[i] ?? 0;
-          if (cur >= maxCount) return false;
-          counts[i] = cur + 1;
-          return true;
-        }
+      const head = headByEntity.get(entity);
+      for (let cur = head ?? -1; cur !== -1; cur = st.nextIdx[cur] ?? -1) {
+        if (st.winIdxArr[cur] !== winIdx || st.targets[cur] !== target) continue;
+        const curCount = st.counts[cur] ?? 0;
+        if (curCount >= maxCount) return false;
+        st.counts[cur] = curCount + 1;
+        return true;
       }
-      if (count >= cap) {
-        cap *= 2;
-        entities = growU32(entities, cap);
-        winIdxArr = growU32(winIdxArr, cap);
-        targets = growU32(targets, cap);
-        counts = growU32(counts, cap);
-      }
-      entities[count] = entity;
-      winIdxArr[count] = winIdx;
-      targets[count] = target;
-      counts[count] = 1;
-      count += 1;
+      const idx = allocNode();
+      st.entities[idx] = entity;
+      st.winIdxArr[idx] = winIdx;
+      st.targets[idx] = target;
+      st.counts[idx] = 1;
+      st.nextIdx[idx] = head ?? -1;
+      headByEntity.set(entity, idx);
       return true;
     },
     clearWindow(entity, winIdx): void {
-      for (let i = count - 1; i >= 0; i -= 1) {
-        if (entities[i] === entity && winIdxArr[i] === winIdx) swapRemove(i);
+      for (let cur = headByEntity.get(entity) ?? -1, prev = -1, nxt = -1; cur !== -1; cur = nxt) {
+        nxt = st.nextIdx[cur] ?? -1;
+        if (st.winIdxArr[cur] !== winIdx) {
+          prev = cur;
+          continue;
+        }
+        if (prev !== -1) st.nextIdx[prev] = nxt;
+        else if (nxt === -1) headByEntity.delete(entity);
+        else headByEntity.set(entity, nxt);
+        freeNode(cur);
       }
     },
     clearEntity(entity): void {
-      for (let i = count - 1; i >= 0; i -= 1) {
-        if (entities[i] === entity) swapRemove(i);
+      const head = headByEntity.get(entity);
+      if (head === undefined) return;
+      headByEntity.delete(entity);
+      for (let cur = head, nxt = -1; cur !== -1; cur = nxt) {
+        nxt = st.nextIdx[cur] ?? -1;
+        freeNode(cur);
       }
     },
     hashState(h: number): number {
-      let acc = fnvMixU32(h, count);
-      if (count === 0) return acc;
-      const order: number[] = [];
-      for (let i = 0; i < count; i += 1) order.push(i);
-      order.sort((a, b) => {
-        const de = (entities[a] ?? 0) - (entities[b] ?? 0);
-        if (de !== 0) return de;
-        const dw = (winIdxArr[a] ?? 0) - (winIdxArr[b] ?? 0);
-        return dw === 0 ? (targets[a] ?? 0) - (targets[b] ?? 0) : dw;
-      });
-      for (const i of order) {
-        acc = fnvMixU32(acc, entities[i] ?? 0);
-        acc = fnvMixU32(acc, winIdxArr[i] ?? 0);
-        acc = fnvMixU32(acc, targets[i] ?? 0);
-        acc = fnvMixU32(acc, counts[i] ?? 0);
+      for (let i = 0, sum = 0, live = 0; ; i += 1) {
+        if (i === st.allocated) return fnvMixU32(fnvMixU32(h, live), sum);
+        const raw = st.entities[i] ?? 0;
+        if (raw === 0) continue;
+        live += 1;
+        const item = fnvMixU32(fnvMixU32(fnvMixU32(FNV_OFFSET_BASIS, raw), st.winIdxArr[i] ?? 0), st.targets[i] ?? 0);
+        sum = mixUnordered(sum, fnvMixU32(item, st.counts[i] ?? 0));
       }
-      return acc;
     },
   };
 }
@@ -100,6 +118,9 @@ export interface ActivePool {
   capacity: number;
   count: number;
   nextGen: number;
+  lastAdvancedTick: number;
+  /** Entity whose action is closing its windows, or 0. */
+  closing: number;
   entityArr: Uint32Array<ArrayBuffer>;
   startTickArr: Float64Array<ArrayBuffer>;
   durationArr: Uint32Array<ArrayBuffer>;
@@ -119,6 +140,8 @@ export function makeActivePool(cap: number, hooks: WindowHooks): ActivePool {
     capacity: cap,
     count: 0,
     nextGen: 1,
+    lastAdvancedTick: -1,
+    closing: 0,
     entityArr: new Uint32Array(cap),
     startTickArr: new Float64Array(cap),
     durationArr: new Uint32Array(cap),
@@ -179,28 +202,23 @@ export function detachPoolAction(p: ActivePool, entity: EntityId, tick: SimTick)
   p.dedup.clearEntity(entity);
 
   if (action === undefined) return;
-  let pending = (entered & ~exited) >>> 0;
-  for (let i = 0; i < action.windows.length && pending !== 0; i += 1) {
-    const bit = (1 << i) >>> 0;
-    if ((pending & bit) === 0) continue;
-    pending = (pending & ~bit) >>> 0;
-    const w = action.windows[i];
-    if (w !== undefined) p.hooks.onExit(entity, action.id, w, i, tick);
+  const open = entered & ~exited;
+  const outer = p.closing;
+  p.closing = entity;
+  try {
+    for (let i = 0; i < action.windows.length; i += 1) {
+      const w = action.windows[i];
+      if (w !== undefined && (open & (1 << i)) !== 0) p.hooks.onExit(entity, action.id, w, i, tick);
+    }
+  } finally {
+    p.closing = outer;
   }
-  if (!p.slotByEntity.has(entity)) p.hooks.onActionEnd(entity, action, tick);
+  p.hooks.onActionEnd(entity, action, tick);
 }
 
 function sameGenSlot(p: ActivePool, entity: EntityId, expectedGen: number): number | undefined {
   const slot = p.slotByEntity.get(entity);
   return slot !== undefined && p.genArr[slot] === expectedGen ? slot : undefined;
-}
-
-interface StepTarget {
-  readonly entity: EntityId;
-  readonly expectedGen: number;
-  readonly action: ActionDef;
-  readonly local: number;
-  readonly tick: SimTick;
 }
 
 function hasBit(arr: Uint32Array, slot: number, bit: number): boolean {
@@ -211,31 +229,57 @@ function setBit(arr: Uint32Array, slot: number, bit: number): void {
   arr[slot] = ((arr[slot] ?? 0) | bit) >>> 0;
 }
 
-function stepWindow(p: ActivePool, t: StepTarget, i: number): boolean {
-  const w = t.action.windows[i];
-  if (w === undefined) return true;
-  const bit = (1 << i) >>> 0;
-  let slot = sameGenSlot(p, t.entity, t.expectedGen);
-  if (slot === undefined) return false;
-
-  if (t.local >= w.fromTick && !hasBit(p.enteredMaskArr, slot, bit)) {
-    setBit(p.enteredMaskArr, slot, bit);
-    p.dedup.clearWindow(t.entity, i);
-    p.hooks.onEnter(t.entity, t.action.id, w, i, t.tick);
-    slot = sameGenSlot(p, t.entity, t.expectedGen);
-    if (slot === undefined) return false;
+function shellPass(entities: Uint32Array, gens: Uint32Array, count: number, gap: number): void {
+  for (let i = gap; i < count; i += 1) {
+    const e = entities[i] ?? 0;
+    const g = gens[i] ?? 0;
+    for (let j = i; ; j -= gap) {
+      const prev = j >= gap ? (entities[j - gap] ?? 0) : 0;
+      if (prev <= e) {
+        entities[j] = e;
+        gens[j] = g;
+        break;
+      }
+      entities[j] = prev;
+      gens[j] = gens[j - gap] ?? 0;
+    }
   }
+}
+
+const shellGap = (count: number, gap = 1): number => (gap * 3 + 1 < count ? shellGap(count, gap * 3 + 1) : gap);
+
+function sortIterPairs(entities: Uint32Array, gens: Uint32Array, count: number): void {
+  for (let gap = shellGap(count); gap > 0; gap = Math.floor(gap / 3)) shellPass(entities, gens, count, gap);
+}
+
+function stepWindow(p: ActivePool, entity: EntityId, expectedGen: number, tick: SimTick, i: number): boolean {
+  const entrySlot = sameGenSlot(p, entity, expectedGen);
+  if (entrySlot === undefined) return false;
+  const action = p.actionRefs[entrySlot];
+  const w = action?.windows[i];
+  if (action === undefined || w === undefined) return true;
+  const local = tick - (p.startTickArr[entrySlot] ?? 0);
+  const bit = (1 << i) >>> 0;
+
+  if (local >= w.fromTick && !hasBit(p.enteredMaskArr, entrySlot, bit)) {
+    setBit(p.enteredMaskArr, entrySlot, bit);
+    p.dedup.clearWindow(entity, i);
+    p.hooks.onEnter(entity, action.id, w, i, tick);
+  }
+  // onEnter may have cancelled, restarted or moved the action.
+  const slot = sameGenSlot(p, entity, expectedGen);
+  if (slot === undefined) return false;
   if (!hasBit(p.enteredMaskArr, slot, bit) || hasBit(p.exitedMaskArr, slot, bit)) return true;
 
   const exitAt = w.fromTick === w.toTick ? w.toTick + 1 : w.toTick;
-  if (t.local < exitAt) {
-    p.hooks.onActive(t.entity, t.action.id, w, i, t.tick);
-    return sameGenSlot(p, t.entity, t.expectedGen) !== undefined;
+  if (local < exitAt) {
+    p.hooks.onActive(entity, action.id, w, i, tick);
+    return sameGenSlot(p, entity, expectedGen) !== undefined;
   }
   setBit(p.exitedMaskArr, slot, bit);
-  p.dedup.clearWindow(t.entity, i);
-  p.hooks.onExit(t.entity, t.action.id, w, i, t.tick);
-  return sameGenSlot(p, t.entity, t.expectedGen) !== undefined;
+  p.dedup.clearWindow(entity, i);
+  p.hooks.onExit(entity, action.id, w, i, tick);
+  return sameGenSlot(p, entity, expectedGen) !== undefined;
 }
 
 function advanceOneEntity(p: ActivePool, entity: EntityId, expectedGen: number, tick: SimTick): void {
@@ -244,35 +288,46 @@ function advanceOneEntity(p: ActivePool, entity: EntityId, expectedGen: number, 
   const action = p.actionRefs[slot];
   if (action === undefined) return;
   const local = tick - (p.startTickArr[slot] ?? 0);
+  if (local < 0) return;
   const duration = p.durationArr[slot] ?? 0;
-  const target: StepTarget = { entity, expectedGen, action, local, tick };
-  let alive = true;
-  for (let i = 0; i < action.windows.length && alive; i += 1) alive = stepWindow(p, target, i);
-  if (alive && local >= duration) detachPoolAction(p, entity, tick);
+  for (let i = 0; i < action.windows.length; i += 1) {
+    if (!stepWindow(p, entity, expectedGen, tick, i)) return;
+  }
+  if (local >= duration) detachPoolAction(p, entity, tick);
+}
+
+// Snapshots the actions to step first: hooks may start, cancel or swap slots while they run.
+function stepActions(p: ActivePool, tick: SimTick, expiredOnly: boolean): void {
+  const iter = { count: 0 };
+  for (let i = 0; i < p.count; i += 1) {
+    if (expiredOnly && tick - (p.startTickArr[i] ?? 0) < (p.durationArr[i] ?? 0)) continue;
+    p.iterEntities[iter.count] = p.entityArr[i] ?? 0;
+    p.iterGens[iter.count] = p.genArr[i] ?? 0;
+    iter.count += 1;
+  }
+  sortIterPairs(p.iterEntities, p.iterGens, iter.count);
+  for (let i = 0; i < iter.count; i += 1) {
+    advanceOneEntity(p, entityId(p.iterEntities[i] ?? 0), p.iterGens[i] ?? 0, tick);
+  }
+}
+
+export function expireActivePool(p: ActivePool, tick: SimTick): void {
+  stepActions(p, tick, true);
 }
 
 export function advanceActivePool(p: ActivePool, tick: SimTick): void {
-  const iterCount = p.count;
-  if (iterCount === 0) return;
-  for (let i = 0; i < iterCount; i += 1) {
-    p.iterEntities[i] = p.entityArr[i] ?? 0;
-    p.iterGens[i] = p.genArr[i] ?? 0;
-  }
-  for (let idx = 0; idx < iterCount; idx += 1) {
-    advanceOneEntity(p, entityId(p.iterEntities[idx] ?? 0), p.iterGens[idx] ?? 0, tick);
-  }
+  p.lastAdvancedTick = tick;
+  stepActions(p, tick, false);
 }
 
 function hashEntitySlot(p: ActivePool, id: number, h: number, scratch: DataView): number {
   const slot = p.slotByEntity.get(id);
   if (slot === undefined) return fnvMixU32(h, 0);
   const action = p.actionRefs[slot];
-  let acc = fnvMixU32(h, id);
-  acc = action === undefined ? fnvMixU32(acc, 0) : hashActionDef(acc, action, scratch);
-  acc = fnvMixF64(acc, p.startTickArr[slot] ?? 0, scratch);
-  acc = fnvMixU32(acc, p.durationArr[slot] ?? 0);
-  acc = fnvMixU32(acc, p.enteredMaskArr[slot] ?? 0);
-  return fnvMixU32(acc, p.exitedMaskArr[slot] ?? 0);
+  const base = fnvMixU32(h, id);
+  const def = action === undefined ? fnvMixU32(base, 0) : hashActionDef(base, action, scratch);
+  const timing = fnvMixU32(fnvMixF64(def, p.startTickArr[slot] ?? 0, scratch), p.durationArr[slot] ?? 0);
+  return fnvMixU32(fnvMixU32(timing, p.enteredMaskArr[slot] ?? 0), p.exitedMaskArr[slot] ?? 0);
 }
 
 export function hashActivePool(
@@ -282,13 +337,9 @@ export function hashActivePool(
   h: number,
   scratch: DataView,
 ): number {
-  let acc = fnvMixU32(h, p.count);
-  for (let i = 0; i < worldEntities.length; i += 1) {
+  for (let i = 0, acc = fnvMixF64(fnvMixU32(h, p.count), p.lastAdvancedTick, scratch); ; i += 1) {
+    if (i === worldEntities.length) return p.dedup.hashState(acc);
     const id = worldEntities[i] ?? 0;
-    if (id === 0) break;
-    acc = hashEntitySlot(p, id, acc, scratch);
-    const profile = profiles.get(id);
-    acc = fnvMixU32(acc, profile === undefined ? 0 : profile.contentHash);
+    acc = fnvMixU32(hashEntitySlot(p, id, acc, scratch), profiles.get(id)?.contentHash ?? 0);
   }
-  return p.dedup.hashState(acc);
 }
