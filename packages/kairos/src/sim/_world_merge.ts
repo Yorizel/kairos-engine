@@ -7,7 +7,7 @@ import type { ColumnEntry } from "./_world_ecs.ts";
 import type { ActionDef, CompiledProfile } from "./actions.ts";
 import type { AnyComponentDef, FieldHandle } from "./columns.ts";
 import type { EffectOp } from "./effects.ts";
-import type { PluginCueRule, PluginDef } from "./plugin.ts";
+import type { PluginCueRule, PluginDef, TableEntry } from "./plugin.ts";
 import type { PrefabDef } from "./prefab.ts";
 import type { Conversion, StatDef, StatEdge, StatStore } from "./stats.ts";
 import type { SystemDef } from "./system.ts";
@@ -23,6 +23,7 @@ export interface MergedPluginConfig {
   readonly actions: ActionDef[];
   readonly prefabs: PrefabDef[];
   readonly cues: PluginCueRule[];
+  readonly tables: TableEntry[];
   readonly components: AnyComponentDef[];
   readonly systems: SystemDef[];
 }
@@ -37,23 +38,15 @@ function appendPlugin(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.actions !== undefined) cfg.actions.push(...p.actions);
   if (p.prefabs !== undefined) cfg.prefabs.push(...p.prefabs);
   if (p.cues !== undefined) cfg.cues.push(...p.cues);
+  if (p.tables !== undefined) cfg.tables.push(...p.tables);
   if (p.components !== undefined) cfg.components.push(...p.components);
   if (p.systems !== undefined) cfg.systems.push(...p.systems);
 }
 
 export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginConfig {
   const cfg: MergedPluginConfig = {
-    tags: [],
-    tagEdges: [],
-    rules: [],
-    stats: [],
-    statEdges: [],
-    conversions: [],
-    actions: [],
-    prefabs: [],
-    cues: [],
-    components: [],
-    systems: [],
+    tags: [], tagEdges: [], rules: [], stats: [], statEdges: [], conversions: [],
+    actions: [], prefabs: [], cues: [], tables: [], components: [], systems: [],
   };
   const seen = new Set<string>();
   for (const p of plugins) {
@@ -88,6 +81,35 @@ function validateSystemAccess(
       read.add(f.key);
     }
   }
+}
+
+export function validateSpawnValuesForStore(
+  compDefByName: ReadonlyMap<string, AnyComponentDef>,
+  columnsByKey: ReadonlyMap<string, ColumnEntry>,
+  values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined,
+): void {
+  if (values === undefined) return;
+  for (const [compName, fieldMap] of Object.entries(values)) {
+    if (!compDefByName.has(compName)) {
+      throw new RangeError(`SpawnOptions.values references unknown component "${compName}"`);
+    }
+    for (const [fieldName, val] of Object.entries(fieldMap)) {
+      const entry = columnsByKey.get(`${compName}.${fieldName}`);
+      if (entry === undefined) throw new RangeError(`SpawnOptions.values references unknown field "${compName}.${fieldName}"`);
+      validateColumnValue(entry.backing.field.kind, val);
+    }
+  }
+}
+
+export function bindStaticTables(entries: ReadonlyArray<TableEntry>): object {
+  const token = {};
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (seen.has(entry.id)) throw new RangeError(`Duplicate static table "${entry.id}"`);
+    seen.add(entry.id);
+    entry.register(token);
+  }
+  return token;
 }
 
 export function registerSystems(
@@ -152,6 +174,7 @@ function validateEffectRefs(effect: EffectOp, env: WorldRefEnv): void {
 
 function validateActionRefs(action: ActionDef, env: WorldRefEnv): void {
   validateActionDef(action, env.tagGraph);
+  for (const fg of action.gate?.fields ?? []) requireRegisteredField(fg.field, env);
   for (const mod of action.statModifiers) env.stats.validateModifier(mod);
   for (const ef of action.effects) validateEffectRefs(ef, env);
   for (const w of action.windows) {

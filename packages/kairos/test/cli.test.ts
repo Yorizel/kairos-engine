@@ -74,11 +74,11 @@ async function readStdoutUntil(
 describe("kairos/cli/app", () => {
   test("defineApp validates config via Schema and rejects unsafe paths", () => {
     const app = defineApp({ title: "Sandbox", entry: "./src/main.ts" });
-    expect(app).toEqual({ title: "Sandbox", entry: "src/main.ts", outDir: "dist", port: 5173 });
+    expect(app).toEqual({ title: "Sandbox", entry: "src/main.ts", lang: "en", outDir: "dist", port: 5173 });
     expect("targets" in app).toBe(false);
 
-    const custom = defineApp({ title: "  Custom  ", entry: "src/app.ts", outDir: "./build/out/", port: 4100 });
-    expect(custom).toEqual({ title: "Custom", entry: "src/app.ts", outDir: "build/out", port: 4100 });
+    const custom = defineApp({ title: "  Custom  ", entry: "src/app.ts", lang: "pt-BR", outDir: "./build/out/", port: 4100 });
+    expect(custom).toEqual({ title: "Custom", entry: "src/app.ts", lang: "pt-BR", outDir: "build/out", port: 4100 });
 
     expect(() => defineApp({ title: "   ", entry: "src/main.ts" })).toThrow(RangeError);
     expect(() => defineApp({ title: "Bad", entry: "//evil.com/x.js" })).toThrow(RangeError);
@@ -97,12 +97,16 @@ describe("kairos/cli/web", () => {
       mkdirSync(join(dir, "src"), { recursive: true });
       writeFileSync(join(dir, "src/main.ts"), "export const boot = 1; console.log(boot);\n", "utf8");
 
-      const cfg = defineApp({ title: "Test App", entry: "src/main.ts" });
+      const cfg = defineApp({ title: "Test App", entry: "src/main.ts", lang: "pt-BR" });
       const outDir = await buildWebTarget(dir, cfg);
       expect(existsSync(join(outDir, "index.html"))).toBe(true);
       expect(existsSync(join(outDir, ".kairos-build"))).toBe(true);
       expect(existsSync(join(dir, "index.html"))).toBe(false);
-      expect(readFileSync(join(outDir, "index.html"), "utf8")).toContain("<title>Test App</title>");
+      const html = readFileSync(join(outDir, "index.html"), "utf8");
+      expect(html).toContain("<title>Test App</title>");
+      expect(html).toContain('<html lang="pt-BR">');
+      expect(html).toContain('<link rel="icon" href="data:," />');
+      expect(html).toContain("html,body,#app{");
 
       // Second build is allowed by the marker, drops stale output and keeps copying public/
       writeFileSync(join(outDir, "stale.txt"), "old", "utf8");
@@ -133,7 +137,7 @@ describe("kairos/cli/web", () => {
         await Promise.all(
           ["src", "src/sub", "src/sub/nested"].map((badOut) =>
             expect(
-              buildWebTarget(dir, { title: "Bad", entry: "src/sub/main.ts", outDir: badOut, port: 5173 }),
+              buildWebTarget(dir, { title: "Bad", entry: "src/sub/main.ts", lang: "en", outDir: badOut, port: 5173 }),
             ).rejects.toThrow(RangeError),
           ),
         );

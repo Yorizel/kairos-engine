@@ -5,6 +5,7 @@ import { Schema } from "effect";
 const KairosAppConfigSchema = Schema.Struct({
   title: Schema.NonEmptyString,
   entry: Schema.NonEmptyString,
+  lang: Schema.optional(Schema.NonEmptyString),
   outDir: Schema.optional(Schema.NonEmptyString),
   port: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
 });
@@ -14,6 +15,7 @@ export type KairosAppInput = typeof KairosAppConfigSchema.Encoded;
 export interface ResolvedAppConfig {
   readonly title: string;
   readonly entry: string;
+  readonly lang: string;
   readonly outDir: string;
   readonly port: number;
 }
@@ -46,9 +48,12 @@ export function parseAppConfig(config: unknown): ResolvedAppConfig {
   const entry = normalizeSafeRelPath(parsed.entry, "entry");
   if (/[?#]/u.test(entry)) throw new RangeError(`entry is served as a URL and cannot contain "?" or "#": "${entry}"`);
   const outDir = normalizeSafeRelPath(parsed.outDir ?? "dist", "outDir");
+  const lang = (parsed.lang ?? "en").trim();
+  if (lang.length === 0) throw new RangeError("KairosAppConfig lang must not be empty");
   return {
     title,
     entry,
+    lang,
     outDir,
     port: parsed.port ?? 5173,
   };

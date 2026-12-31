@@ -46,6 +46,7 @@ export interface SpatialTransform {
 export interface SpatialSource {
   readonly count: number;
   readonly entities: Uint32Array<ArrayBuffer>;
+  readonly presenceLo: Uint32Array<ArrayBuffer>;
   readonly slotByEntity: ReadonlyMap<number, number>;
   readonly stepping: boolean;
   readonly transform: SpatialTransform;
@@ -231,6 +232,16 @@ function compactIncluded(st: SpatialState, arena: ContactArena, start: number, i
   return kept.count;
 }
 
+function wrapContactView(
+  st: SpatialState,
+  arena: ContactArena,
+  start: number,
+  include: ((target: EntityId) => boolean) | undefined,
+): ContactView {
+  const count = include === undefined ? arena.top - start : compactIncluded(st, arena, start, include);
+  return new GuardedContactView(st, arena, start, count);
+}
+
 function scanContacts(
   st: SpatialState,
   shape: VolumeShape,
@@ -238,12 +249,11 @@ function scanContacts(
   filter: ContactFilter | undefined,
   tags: RefTagSet | undefined,
 ): ContactView {
-  // Outside a step nothing resets the shared arena, so each view owns its storage.
   const arena = st.source.stepping ? st.arena : makeContactArena(16);
   const start = arena.top;
   const tx = st.source.transform;
   const { x: xs, y: ys, z: zs } = tx;
-  const { entities, count: entityCount } = st.source;
+  const { entities, presenceLo, count: entityCount } = st.source;
   const { ctx } = st;
   const { ox, oy, oz, halfX, halfY, halfZ } = ctx;
 
@@ -253,7 +263,7 @@ function scanContacts(
     const dz = (zs[slot] ?? 0) - oz;
     if (Math.abs(dz) > halfZ) continue;
     const dy = (ys[slot] ?? 0) - oy;
-    if (Math.abs(dy) > halfY) continue;
+    if (Math.abs(dy) > halfY || ((presenceLo[slot] ?? 0) & 1) === 0) continue;
     ctx.dx = dx;
     ctx.dy = dy;
     ctx.dz = dz;
@@ -262,8 +272,7 @@ function scanContacts(
     if (matchesEntityMeta(st, target, mask, filter, tags)) appendArenaContact(arena, tx, ctx, target, slot);
   }
 
-  const count = filter?.include === undefined ? arena.top - start : compactIncluded(st, arena, start, filter.include);
-  return new GuardedContactView(st, arena, start, count);
+  return wrapContactView(st, arena, start, filter?.include);
 }
 
 function requireTagsFor(filter: ContactFilter | undefined, tags: RefTagSet | undefined): void {
@@ -278,8 +287,16 @@ function requireSlot(source: SpatialSource, entity: EntityId): number {
   return slot;
 }
 
+function requireTransformSlot(source: SpatialSource, entity: EntityId): number {
+  const slot = requireSlot(source, entity);
+  if (((source.presenceLo[slot] ?? 0) & 1) === 0) {
+    throw new RangeError(`Entity ${String(entity)} has no Transform component`);
+  }
+  return slot;
+}
+
 function resolveSocketPos(st: SpatialState, entity: EntityId, socket: SocketId, out: Float64Array): void {
-  const slot = requireSlot(st.source, entity);
+  const slot = requireTransformSlot(st.source, entity);
   const off = st.sockets.get(entity)?.get(socket);
   if (off === undefined) throw new RangeError(`Unknown SocketId "${socket}" on entity ${String(entity)}`);
   const tx = st.source.transform;
@@ -299,7 +316,7 @@ function resolveAnchorPos(st: SpatialState, anchor: VolumeAnchor, out: Float64Ar
       out[2] = anchor.z;
       return;
     case "entity": {
-      const slot = requireSlot(st.source, anchor.entity);
+      const slot = requireTransformSlot(st.source, anchor.entity);
       const tx = st.source.transform;
       out[0] = (tx.x[slot] ?? 0) + anchor.offsetX;
       out[1] = (tx.y[slot] ?? 0) + anchor.offsetY;
@@ -354,7 +371,7 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
     },
     worldPosition(entity, out): void {
       if (out.length < 3) throw new RangeError("worldPosition output must have length >= 3");
-      const slot = requireSlot(source, entity);
+      const slot = requireTransformSlot(source, entity);
       const tx = source.transform;
       out[0] = tx.x[slot] ?? 0;
       out[1] = tx.y[slot] ?? 0;
@@ -393,7 +410,7 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
     },
     queryEntityContacts(originEntity, shape, phaseMask, filter, tags): ContactView {
       requireTagsFor(filter, tags);
-      const slot = requireSlot(source, originEntity);
+      const slot = requireTransformSlot(source, originEntity);
       if (!isValidVolumeShape(shape)) return new GuardedContactView(st, st.arena, 0, 0);
       const tx = source.transform;
       st.ctx.ox = tx.x[slot] ?? 0;

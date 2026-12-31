@@ -6,8 +6,19 @@ import { isSocketId } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixStrings, fnvMixU32 } from "../protocol/snapshot.ts";
 import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
 import { hashEffectOp, hashTagQuery, validateEffectOp, validateTagQuery, type EffectOp } from "./effects.ts";
+import type { FieldHandle } from "./columns.ts";
 import type { StatModifier } from "./stats.ts";
 import type { TagGraph, TagQuery } from "./tags.ts";
+
+export interface FieldGate {
+  readonly field: FieldHandle;
+  readonly min?: number;
+  readonly max?: number;
+}
+
+export interface ActionGate extends TagQuery {
+  readonly fields?: ReadonlyArray<FieldGate>;
+}
 
 export interface ActiveWindow {
   readonly key: string;
@@ -32,7 +43,7 @@ export interface ActiveWindowInput {
 export interface ActionDef {
   readonly id: string;
   readonly duration: number;
-  readonly gate?: TagQuery;
+  readonly gate?: ActionGate;
   readonly grantTags: ReadonlyArray<string>;
   readonly params: Readonly<Record<string, number>>;
   readonly windows: ReadonlyArray<ActiveWindow>;
@@ -169,8 +180,16 @@ const EffectOpSchema = Schema.Union([
   }),
 ]);
 
+const FieldGateSchema = Schema.Struct({
+  field: NumericFieldHandleSchema,
+  min: Schema.optional(Schema.Finite),
+  max: Schema.optional(Schema.Finite),
+});
+
 const decodeStatMod = Schema.decodeUnknownOption(StatModSchema, { onExcessProperty: "error" });
 const decodeVolumeShape = Schema.decodeUnknownOption(VolumeShapeSchema, { onExcessProperty: "error" });
+const decodeFieldGate = Schema.decodeUnknownOption(FieldGateSchema, { onExcessProperty: "error" });
+const isFieldGate = (v: unknown): v is FieldGate => Option.isSome(decodeFieldGate(v));
 const decodeEffectOp = Schema.decodeUnknownOption(EffectOpSchema, { onExcessProperty: "error" });
 
 const isStringList = Schema.is(StringListSchema);
@@ -220,6 +239,7 @@ interface MutableAction {
   gateAll: string[];
   gateAny: string[];
   gateNone: string[];
+  gateFields: FieldGate[];
   grantTags: string[];
   params: Record<string, number>;
   windows: MutableWindow[];
@@ -306,6 +326,10 @@ function applyListPatch<T>(
 }
 
 function applyGateOp(a: MutableAction, sub: string, op: PatchOp): void {
+  if (sub === "fields") {
+    a.gateFields = applyListPatch(a.gateFields, op, isFieldGate);
+    return;
+  }
   const list = sub === "all" ? a.gateAll : sub === "any" ? a.gateAny : sub === "none" ? a.gateNone : undefined;
   if (list === undefined) throw new RangeError(`Unknown gate path "${op.path}"`);
   const next = applyStrListOp(list, op);
@@ -365,12 +389,13 @@ function applyActionOp(a: MutableAction, op: PatchOp, isWildcard: boolean): void
   }
 }
 
-function finalizeGate(a: MutableAction): TagQuery | undefined {
-  if (a.gateAll.length === 0 && a.gateAny.length === 0 && a.gateNone.length === 0) return undefined;
+function finalizeGate(a: MutableAction): ActionGate | undefined {
+  if (a.gateAll.length === 0 && a.gateAny.length === 0 && a.gateNone.length === 0 && a.gateFields.length === 0) return undefined;
   return {
     ...(a.gateAll.length === 0 ? {} : { all: a.gateAll }),
     ...(a.gateAny.length === 0 ? {} : { any: a.gateAny }),
     ...(a.gateNone.length === 0 ? {} : { none: a.gateNone }),
+    ...(a.gateFields.length === 0 ? {} : { fields: a.gateFields }),
   };
 }
 
@@ -380,6 +405,7 @@ function compileSingleAction(base: ActionDef, ordered: ReadonlyArray<ActionPatch
     gateAll: [...(base.gate?.all ?? [])],
     gateAny: [...(base.gate?.any ?? [])],
     gateNone: [...(base.gate?.none ?? [])],
+    gateFields: [...(base.gate?.fields ?? [])],
     grantTags: [...base.grantTags],
     params: { ...base.params },
     windows: base.windows.map((w) => ({
@@ -466,8 +492,18 @@ function hashWindow(h: number, w: ActiveWindow, sc: DataView): number {
   return hashEffects(hashVolumeShape(fnvMixStrings(timing, w.grantTags), w.volume, sc), w.effects, sc);
 }
 
+function hashFieldGates(h: number, fields: ReadonlyArray<FieldGate> | undefined, sc: DataView): number {
+  if (fields === undefined || fields.length === 0) return fnvMixU32(h, 0);
+  return fields.reduce((acc, g) => {
+    const mask = (g.min === undefined ? 0 : 1) | (g.max === undefined ? 0 : 2);
+    const withMask = fnvMixU32(fnvMixString(acc, g.field.key), mask);
+    const withMin = g.min === undefined ? withMask : fnvMixF64(withMask, g.min, sc);
+    return g.max === undefined ? withMin : fnvMixF64(withMin, g.max, sc);
+  }, fnvMixU32(h, fields.length));
+}
+
 export function hashActionDef(h: number, a: ActionDef, sc: DataView): number {
-  const head = hashTagQuery(fnvMixU32(fnvMixString(h, a.id), a.duration), a.gate);
+  const head = hashFieldGates(hashTagQuery(fnvMixU32(fnvMixString(h, a.id), a.duration), a.gate), a.gate?.fields, sc);
   const params = hashParams(fnvMixStrings(head, a.grantTags), a.params, sc);
   const windows = a.windows.reduce((acc, w) => hashWindow(acc, w, sc), fnvMixU32(params, a.windows.length));
   return hashStatMods(hashEffects(windows, a.effects, sc), a.statModifiers, sc);
@@ -497,6 +533,23 @@ function validateWindow(action: ActionDef, w: ActiveWindow, tagGraph: TagGraph |
   for (const ef of w.effects) validateEffectOp(ef, tagGraph);
 }
 
+function validateFieldGates(fields: ReadonlyArray<FieldGate> | undefined, actionId: string): void {
+  if (fields === undefined) return;
+  for (const g of fields) {
+    if (g.field.kind === "vec3" || g.field.kind === "entity") {
+      throw new RangeError(`FieldGate on "${actionId}" cannot target "${g.field.kind}" field "${g.field.key}"`);
+    }
+    if (g.min === undefined && g.max === undefined) {
+      throw new RangeError(`FieldGate on "${actionId}" requires min and/or max for "${g.field.key}"`);
+    }
+    if (g.min !== undefined && !Number.isFinite(g.min)) throw new RangeError(`Non-finite FieldGate min on "${actionId}"`);
+    if (g.max !== undefined && !Number.isFinite(g.max)) throw new RangeError(`Non-finite FieldGate max on "${actionId}"`);
+    if (g.min !== undefined && g.max !== undefined && g.min > g.max) {
+      throw new RangeError(`FieldGate min > max on "${actionId}" for "${g.field.key}"`);
+    }
+  }
+}
+
 export function validateActionDef(action: ActionDef, tagGraph?: TagGraph): void {
   if (action.id.trim().length === 0) throw new RangeError(`Invalid action id: "${action.id}"`);
   if (!isCount(action.duration)) throw new RangeError(`Invalid action duration on "${action.id}": ${String(action.duration)}`);
@@ -504,6 +557,7 @@ export function validateActionDef(action: ActionDef, tagGraph?: TagGraph): void 
     throw new RangeError(`Action "${action.id}" exceeds max ${String(MAX_ACTION_WINDOWS)} windows`);
   }
   validateTagQuery(action.gate, tagGraph);
+  validateFieldGates(action.gate?.fields, action.id);
   validateGrantTags(action.grantTags, action.id, tagGraph);
   for (const [k, v] of Object.entries(action.params)) {
     if (!isParamKey(k) || !Number.isFinite(v)) throw new RangeError(`Invalid action param "${k}" on "${action.id}"`);

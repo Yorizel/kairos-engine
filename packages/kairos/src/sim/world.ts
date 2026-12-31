@@ -8,7 +8,7 @@ import type { PhaseMask } from "../protocol/phase.ts";
 import type { ReadonlySnapshot } from "../protocol/snapshot.ts";
 import type { SpatialVolume, VolumeShape } from "../protocol/volume.ts";
 import { makeCueQueue, type CueEmitSpec, type CueQueue } from "./_cues.ts";
-import { saturateColumnValue, validateColumnValue } from "./_storage.ts";
+import { saturateColumnValue } from "./_storage.ts";
 import { makeTagLeasePool, makeTimedTagPool, makeWindowEventBuffer, type WindowEventPhase, type WindowEventView } from "./_window_leases.ts";
 import {
   attachEcsComponent, buildEcsSnapshot, detachEcsComponent, hasEcsComponent, makeEcsStore,
@@ -16,12 +16,13 @@ import {
   spawnEcsEntity, swapRemoveEcsEntity, type EcsStore,
 } from "./_world_ecs.ts";
 import {
-  compileCueIndex, mergePlugins, registerSystems, validateOrderedSystems, validateProfileRefs,
-  validateWorldDefinitions, type CompiledCueIndex, type TriggerCueIndex, type WorldRefEnv,
+  bindStaticTables, compileCueIndex, mergePlugins, registerSystems, validateOrderedSystems,
+  validateProfileRefs, validateSpawnValuesForStore, validateWorldDefinitions,
+  type CompiledCueIndex, type TriggerCueIndex, type WorldRefEnv,
 } from "./_world_merge.ts";
 import { makeActionRuntime, type ActionDef, type ActionRuntime, type ActiveWindow, type CompiledProfile, type WindowHooks } from "./actions.ts";
 import { makeSimClock, type SimClock } from "./clock.ts";
-import { denseSlot, Transform, type AnyComponentDef, type DenseSlot, type FieldHandle, type ReadonlyNumericColumn, type WriteNumericColumn } from "./columns.ts";
+import { denseSlot, Transform, type AnyComponentDef, type DenseSlot, type FieldHandle, type ReadonlyNumericColumn, type TableKey, type WriteNumericColumn } from "./columns.ts";
 import { evalLinearValue, type EffectOp } from "./effects.ts";
 import { makeIntentScheduler, type IntentScheduler } from "./intents.ts";
 import type { PluginDef } from "./plugin.ts";
@@ -58,7 +59,7 @@ export interface World {
   readonly cues: CueQueue;
   readonly entityCount: number;
   readonly capacity: number;
-  spawn(): EntityId;
+  spawn(opts?: { readonly transform?: boolean }): EntityId;
   spawnPrefab(prefabId: string, opts?: SpawnOptions): EntityId;
   despawn(entity: EntityId): void;
   attach(entity: EntityId, component: AnyComponentDef): void;
@@ -67,6 +68,7 @@ export interface World {
   query(spec: EntityQuerySpec): EntityQueryView;
   read<K extends string>(field: FieldHandle<K>): ReadonlyNumericColumn;
   write<K extends string>(field: FieldHandle<K>): WriteNumericColumn;
+  table<T>(key: TableKey<T>): T;
   slotOf(entity: EntityId): DenseSlot | undefined;
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
@@ -106,6 +108,7 @@ interface WorldInternals {
   readonly rules: ReadonlyArray<InteractionRule>;
   readonly cueIndex: CompiledCueIndex;
   readonly prefabsById: ReadonlyMap<string, PrefabDef>;
+  readonly tableToken: object;
   readonly refEnv: WorldRefEnv;
   readonly defaultBufferTicks: number;
   readonly store: EcsStore;
@@ -134,6 +137,12 @@ interface WorldInternals {
   currentScope: AccessScope | undefined;
 }
 
+function lookupTable<T>(token: object, key: TableKey<T>): T {
+  const found = key.readFrom(token);
+  if (found === undefined) throw new RangeError(`Unknown static table "${key.id}"`);
+  return found;
+}
+
 function requireTransformRead(sysId: string, readsSet: ReadonlySet<string>): void {
   for (const field of Transform.fieldList) {
     if (!readsSet.has(field.key)) {
@@ -142,14 +151,20 @@ function requireTransformRead(sysId: string, readsSet: ReadonlySet<string>): voi
   }
 }
 
+function readEntityPointOrZero(w: WorldInternals, entity: EntityId): void {
+  if (!hasEcsComponent(w.store, entity, Transform)) {
+    w.cuePoint.x = 0; w.cuePoint.y = 0; w.cuePoint.z = 0;
+    return;
+  }
+  w.spatial.worldPosition(entity, w.posBuf);
+  w.cuePoint.x = w.posBuf[0] ?? 0; w.cuePoint.y = w.posBuf[1] ?? 0; w.cuePoint.z = w.posBuf[2] ?? 0;
+}
+
 function emitDeclarativeCues(w: WorldInternals, index: TriggerCueIndex, matchKey: string, source: EntityId): void {
   const exact = index.byKey.get(matchKey);
   const wild = index.wildcard;
   if (exact === undefined && wild.length === 0) return;
-  w.spatial.worldPosition(source, w.posBuf);
-  w.cuePoint.x = w.posBuf[0] ?? 0;
-  w.cuePoint.y = w.posBuf[1] ?? 0;
-  w.cuePoint.z = w.posBuf[2] ?? 0;
+  readEntityPointOrZero(w, source);
   if (exact !== undefined) {
     for (const binding of exact) w.cues.emit({ binding, source, point: w.cuePoint });
   }
@@ -262,29 +277,7 @@ function applySpawnPose(w: WorldInternals, slot: DenseSlot, opts: SpawnOptions |
   if (opts.yaw !== undefined) requireColumnEntry(w.store, Transform.fields.yaw).writeView.set(slot, opts.yaw);
 }
 
-function validateSpawnValuesForStore(
-  store: EcsStore,
-  values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined,
-): void {
-  if (values === undefined) return;
-  for (const [compName, fieldMap] of Object.entries(values)) {
-    if (!store.compDefByName.has(compName)) {
-      throw new RangeError(`SpawnOptions.values references unknown component "${compName}"`);
-    }
-    for (const [fieldName, val] of Object.entries(fieldMap)) {
-      const entry = store.columnsByKey.get(`${compName}.${fieldName}`);
-      if (entry === undefined) throw new RangeError(`SpawnOptions.values references unknown field "${compName}.${fieldName}"`);
-      validateColumnValue(entry.backing.field.kind, val);
-    }
-  }
-}
-
-function applySpawnValues(
-  w: WorldInternals,
-  entity: EntityId,
-  slot: DenseSlot,
-  values: Readonly<Record<string, Readonly<Record<string, number>>>> | undefined,
-): void {
+function applySpawnValues(w: WorldInternals, entity: EntityId, slot: DenseSlot, values: SpawnOptions["values"]): void {
   if (values === undefined) return;
   for (const [compName, fieldMap] of Object.entries(values)) {
     const def = w.store.compDefByName.get(compName);
@@ -311,12 +304,12 @@ function spawnFromPrefab(w: WorldInternals, prefabId: string, opts?: SpawnOption
   const prefab = w.prefabsById.get(prefabId);
   if (prefab === undefined) throw new RangeError(`Unknown Prefab id "${prefabId}"`);
   validateSpawnOptions(opts);
-  validateSpawnValuesForStore(w.store, opts?.values);
-  const entity = spawnEcsEntity(w.store, w.stats);
+  validateSpawnValuesForStore(w.store.compDefByName, w.store.columnsByKey, opts?.values);
+  const entity = spawnEcsEntity(w.store, w.stats, prefab.spatial !== false);
   const slot = denseSlot(w.store.slotByEntity.get(entity) ?? 0);
   applyPrefabComponents(w, entity, slot, prefab);
   applySpawnValues(w, entity, slot, opts?.values);
-  applySpawnPose(w, slot, opts);
+  if (prefab.spatial !== false || hasEcsComponent(w.store, entity, Transform)) applySpawnPose(w, slot, opts);
   if (prefab.ownerField !== undefined && opts?.owner !== undefined) {
     requireColumnEntry(w.store, prefab.ownerField).writeView.set(slot, opts.owner);
   }
@@ -334,6 +327,10 @@ function checkEffectScopes(effects: ReadonlyArray<EffectOp>, scope: AccessScope)
   }
 }
 
+function hasColumnEntry(store: EcsStore, slot: number, entry: { readonly maskLo: number; readonly maskHi: number }): boolean {
+  return (((store.presenceLo[slot] ?? 0) & entry.maskLo) | ((store.presenceHi[slot] ?? 0) & entry.maskHi)) !== 0;
+}
+
 function applyNumericEffect(
   w: WorldInternals,
   source: EntityId,
@@ -347,8 +344,7 @@ function applyNumericEffect(
   }
   const receiver = effect.target === "source" ? source : target;
   const slot = w.store.slotByEntity.get(receiver);
-  if (slot === undefined) return;
-  if (((w.store.presence[slot] ?? 0) & entry.mask) === 0) return;
+  if (slot === undefined || !hasColumnEntry(w.store, slot, entry)) return;
   const ds = denseSlot(slot);
   const val = evalLinearValue(effect.value, w.stats, source, target);
   const next = effect.op === "add" ? col.get(ds) + val : Math.max(col.get(ds), val);
@@ -356,15 +352,15 @@ function applyNumericEffect(
 }
 
 function applySpawnEffect(w: WorldInternals, source: EntityId, effect: Extract<EffectOp, { readonly op: "spawn" }>): void {
-  w.spatial.worldPosition(source, w.posBuf);
+  readEntityPointOrZero(w, source);
   const slot = w.store.slotByEntity.get(source);
-  const baseYaw = slot === undefined ? 0 : (w.store.transform.yaw[slot] ?? 0);
+  const baseYaw = slot !== undefined && hasEcsComponent(w.store, source, Transform) ? (w.store.transform.yaw[slot] ?? 0) : 0;
   const count = effect.count ?? 1;
   const spread = effect.spreadRad ?? 0;
   const off = effect.offset ?? { x: 0, y: 0, z: 0 };
-  const bx = w.posBuf[0] ?? 0;
-  const by = (w.posBuf[1] ?? 0) + off.y;
-  const bz = w.posBuf[2] ?? 0;
+  const bx = w.cuePoint.x;
+  const by = w.cuePoint.y + off.y;
+  const bz = w.cuePoint.z;
   const fullCircle = spread >= Math.PI * 2 - 1e-6;
   for (let i = 0; i < count; i += 1) {
     const offsetAngle = count <= 1 || spread <= 0 ? 0 : fullCircle ? (spread * i) / count : -spread / 2 + (spread * i) / (count - 1);
@@ -376,10 +372,7 @@ function applySpawnEffect(w: WorldInternals, source: EntityId, effect: Extract<E
 }
 
 function applyCueEffect(w: WorldInternals, source: EntityId, target: EntityId, effect: Extract<EffectOp, { readonly op: "cue" }>): void {
-  w.spatial.worldPosition(target, w.posBuf);
-  w.cuePoint.x = w.posBuf[0] ?? 0;
-  w.cuePoint.y = w.posBuf[1] ?? 0;
-  w.cuePoint.z = w.posBuf[2] ?? 0;
+  readEntityPointOrZero(w, target);
   w.cues.emit({
     binding: cueBinding("on_event", effect.key ?? effect.cueId, effect.cueId, effect.socket),
     source,
@@ -419,7 +412,7 @@ interface EmitWindowOpts {
 function emitWindowContactsFor(w: WorldInternals, opts: EmitWindowOpts): number {
   const action = w.actions.activeDef(opts.entity);
   const win = action?.windows[opts.windowIndex];
-  if (action === undefined || win?.volume === undefined) return 0;
+  if (action === undefined || win?.volume === undefined || !hasEcsComponent(w.store, opts.entity, Transform)) return 0;
   if (opts.scope !== undefined) checkEffectScopes(win.effects, opts.scope);
 
   const mergedFilter: ContactFilter = { excludeSource: opts.entity, ...opts.filter };
@@ -436,8 +429,26 @@ function emitWindowContactsFor(w: WorldInternals, opts: EmitWindowOpts): number 
   return emitted.count;
 }
 
+function matchesFieldGates(w: WorldInternals, entity: EntityId, fields: ReadonlyArray<{ readonly field: FieldHandle; readonly min?: number; readonly max?: number }>): boolean {
+  const slot = w.store.slotByEntity.get(entity);
+  if (slot === undefined) return false;
+  const ds = denseSlot(slot);
+  for (const gate of fields) {
+    const entry = requireColumnEntry(w.store, gate.field);
+    if (!hasColumnEntry(w.store, slot, entry)) return false;
+    const v = entry.readView.get(ds);
+    const isF32 = entry.backing.field.kind === "f32";
+    if (gate.min !== undefined && v < (isF32 ? Math.fround(gate.min) : gate.min)) return false;
+    if (gate.max !== undefined && v > (isF32 ? Math.fround(gate.max) : gate.max)) return false;
+  }
+  return true;
+}
+
 function canStartAction(w: WorldInternals, entity: EntityId, action: ActionDef): boolean {
-  return action.gate === undefined || w.tags.matches(entity, action.gate);
+  const gate = action.gate;
+  if (gate === undefined) return true;
+  if (!w.tags.matches(entity, gate)) return false;
+  return gate.fields === undefined || matchesFieldGates(w, entity, gate.fields);
 }
 
 function resolveCandidateActions(w: WorldInternals, entity: EntityId, intent: Extract<IntentEnvelope["intent"], { readonly kind: "discrete" }>): { readonly open?: ActionDef; readonly anyKnown: boolean } {
@@ -475,26 +486,13 @@ function applyWorldIntent(w: WorldInternals, envelope: IntentEnvelope): void {
 
 function executeCommand(w: WorldInternals, cmd: WorldCommand): void {
   switch (cmd.kind) {
-    case "spawn":
-      spawnFromPrefab(w, cmd.prefabId, cmd.opts);
-      return;
-    case "despawn":
-      if (w.isAlive(cmd.entity)) despawnFromWorld(w, cmd.entity);
-      return;
-    case "attach":
-      if (w.isAlive(cmd.entity)) attachEcsComponent(w.store, cmd.entity, cmd.component);
-      return;
-    case "detach":
-      if (w.isAlive(cmd.entity)) detachEcsComponent(w.store, cmd.entity, cmd.component);
-      return;
-    case "addTag":
-      if (w.isAlive(cmd.entity)) addTag(w, cmd.entity, cmd.tag, cmd.ticks);
-      return;
-    case "removeTag":
-      if (w.isAlive(cmd.entity)) w.tags.clearBit(cmd.entity, w.tagGraph.bitOf(cmd.tag));
-      return;
-    case "setProfile":
-      if (w.isAlive(cmd.entity)) applyProfileToEntity(w, cmd.entity, cmd.profile);
+    case "spawn": spawnFromPrefab(w, cmd.prefabId, cmd.opts); return;
+    case "despawn": if (w.isAlive(cmd.entity)) despawnFromWorld(w, cmd.entity); return;
+    case "attach": if (w.isAlive(cmd.entity)) attachEcsComponent(w.store, cmd.entity, cmd.component); return;
+    case "detach": if (w.isAlive(cmd.entity)) detachEcsComponent(w.store, cmd.entity, cmd.component); return;
+    case "addTag": if (w.isAlive(cmd.entity)) addTag(w, cmd.entity, cmd.tag, cmd.ticks); return;
+    case "removeTag": if (w.isAlive(cmd.entity)) w.tags.clearBit(cmd.entity, w.tagGraph.bitOf(cmd.tag)); return;
+    case "setProfile": if (w.isAlive(cmd.entity)) applyProfileToEntity(w, cmd.entity, cmd.profile);
   }
 }
 
@@ -596,6 +594,7 @@ function makeScopedSystemView(w: WorldInternals, sys: SystemDef, scope: AccessSc
       if (!ownsSet.has(field.key)) throw new RangeError(`System "${sys.id}" cannot write undeclared field "${field.key}"`);
       return requireColumnEntry(w.store, field).writeView;
     },
+    table: (key) => lookupTable(w.tableToken, key),
     query: (spec) => runEcsQuery(w.store, spec),
     slotOf(entity): DenseSlot | undefined {
       const slot = w.store.slotByEntity.get(entity);
@@ -727,7 +726,7 @@ function assembleWorld(w: WorldInternals): World {
     tickIntents: w.intentBuf.view, cues: w.cues,
     get entityCount(): number { return w.store.count; },
     get capacity(): number { return w.store.capacity; },
-    spawn: () => spawnEcsEntity(w.store, w.stats),
+    spawn: (opts) => spawnEcsEntity(w.store, w.stats, opts?.transform !== false),
     spawnPrefab: (prefabId, opts) => spawnFromPrefab(w, prefabId, opts),
     despawn(entity): void { despawnFromWorld(w, entity); },
     attach(entity, comp): void { attachEcsComponent(w.store, entity, comp); },
@@ -736,6 +735,7 @@ function assembleWorld(w: WorldInternals): World {
     query: (spec) => runEcsQuery(w.store, spec),
     read: (field) => requireColumnEntry(w.store, field).readView,
     write: (field) => requireColumnEntry(w.store, field).writeView,
+    table: (key) => lookupTable(w.tableToken, key),
     slotOf(entity): DenseSlot | undefined {
       const slot = w.store.slotByEntity.get(entity);
       return slot === undefined ? undefined : denseSlot(slot);
@@ -822,14 +822,16 @@ export function makeWorld(options: WorldOptions = {}): World {
   const actions = makeActionRuntime(cfg.actions, makeWorldHooks(getInternals), capacity, isAlive, () => clock.tick);
   const { systemsById, systems } = registerSystems(cfg.systems, new Set(store.columnsByKey.keys()));
 
+  const tableToken = bindStaticTables(cfg.tables);
+
   const internals: WorldInternals = {
-    rules: cfg.rules, cueIndex: compileCueIndex(cfg.cues), prefabsById, refEnv, defaultBufferTicks,
+    rules: cfg.rules, cueIndex: compileCueIndex(cfg.cues), prefabsById, tableToken, refEnv, defaultBufferTicks,
     store, clock, spatial, tagGraph, tags, stats, intents: makeIntentScheduler(512, isAlive),
     commands: makeCommandQueue(
       () => ref.internals?.currentScope?.sysId ?? "",
       (prefabId, opts) => {
         if (!prefabsById.has(prefabId)) throw new RangeError(`Unknown Prefab id "${prefabId}"`);
-        validateSpawnValuesForStore(store, opts?.values);
+        validateSpawnValuesForStore(store.compDefByName, store.columnsByKey, opts?.values);
       },
     ), actions,
     systemsById, systems, runtimes: new Map<string, { readonly scope: AccessScope; readonly view: SystemView }>(),

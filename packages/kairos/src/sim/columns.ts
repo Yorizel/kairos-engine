@@ -144,3 +144,9 @@ export const Attached = Component.define("attached", {
   parent: Col.entity,
   socket: Col.u8,
 });
+
+export interface TableKey<T = unknown> {
+  readonly id: string;
+  readonly readFrom: (token: object) => T | undefined;
+  readonly bindTo: (token: object, data: T) => void;
+}

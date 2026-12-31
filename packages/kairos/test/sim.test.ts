@@ -7,8 +7,8 @@ import { compileProfile, defineAction, definePatch, makeActionRuntime } from "ka
 import { makeSimClock } from "kairos/sim/clock";
 import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
 import { makeIntentScheduler } from "kairos/sim/intents";
-import { Plugin } from "kairos/sim/plugin";
-import { definePrefab } from "kairos/sim/prefab";
+import { Plugin, Table } from "kairos/sim/plugin";
+import { definePrefab, part } from "kairos/sim/prefab";
 import { Room, RoomStepError } from "kairos/sim/room";
 import { compileStatGraph, makeStatStore } from "kairos/sim/stats";
 import { System, type ValidateDisjoint } from "kairos/sim/system";
@@ -38,18 +38,29 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested arena queries, i
     expect(ok).toBe(true);
     expect(typeof proveOverlapRejected).toBe("function");
 
-    const extraComps = Array.from({ length: 31 }, (_, i) => Component.define(`c_${String(i + 1)}`, { v: Col.u8 }));
+    // 64 components total (Transform = bit 0, c1..c63 = bits 1..63) — both bit 31 AND bit 63 MUST match query()!
+    const extraComps = Array.from({ length: 63 }, (_, i) => Component.define(`c_${String(i + 1)}`, { v: Col.u8 }));
     const c31 = extraComps[30];
+    const c63 = extraComps[62];
     expect(c31).toBeDefined();
-    const w32 = makeWorld({ plugins: [Plugin.make({ id: "p32", components: extraComps })] });
-    const e32 = w32.spawn();
-    if (c31 !== undefined) {
-      w32.attach(e32, c31);
-      expect(w32.has(e32, c31)).toBe(true);
-      const q31 = w32.query({ all: [c31] });
-      expect(q31.count).toBe(1);
-      expect(q31.entityAt(0)).toBe(e32);
+    expect(c63).toBeDefined();
+    const w64 = makeWorld({ plugins: [Plugin.make({ id: "p64", components: extraComps })] });
+    const e64 = w64.spawn();
+    const eOther = w64.spawn();
+    if (c31 !== undefined && c63 !== undefined) {
+      w64.attach(e64, c31);
+      w64.attach(e64, c63);
+      expect(w64.has(e64, c31)).toBe(true);
+      expect(w64.has(e64, c63)).toBe(true);
+      const q63 = w64.query({ all: [c31, c63] });
+      expect(q63.count).toBe(1);
+      expect(q63.entityAt(0)).toBe(e64);
+      const qNone63 = w64.query({ all: [Transform], none: [c63] });
+      expect(qNone63.count).toBe(1);
+      expect(qNone63.entityAt(0)).toBe(eOther);
     }
+    const c65 = Component.define("c_overflow", { v: Col.u8 });
+    expect(() => makeWorld({ plugins: [Plugin.make({ id: "p65", components: [...extraComps, c65] })] })).toThrow(RangeError);
 
     expect(() => Component.define("stat.foo", { v: Col.f64 })).toThrow(RangeError);
     const FakeTransform = Component.define("transform", { extra: Col.f64 });
@@ -83,7 +94,16 @@ describe("kairos/sim unified ECS (32nd component bit 31, nested arena queries, i
     expect(xCol.length).toBe(3);
     expect(xCol.get(denseSlot(0))).toBe(40);
     expect(world.entityAt(denseSlot(0))).toBe(e4);
-    expect(() => { world.detach(e2, Transform); }).toThrow(RangeError);
+    // v0.7.0: detaching Transform turns an entity into a pure data entity excluded from queryContacts!
+    world.detach(e2, Transform);
+    expect(world.has(e2, Transform)).toBe(false);
+    const hitsAtOrigin = world.queryContacts(
+      { shape: { shape: "sphere", radius: 1 }, anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 },
+      phaseMask(0),
+    );
+    const hitIds = Array.from({ length: hitsAtOrigin.count }, (_, i) => hitsAtOrigin.targetAt(i));
+    expect(hitIds.includes(e2)).toBe(false);
+    expect(() => { world.spatial.worldPosition(e2, new Float64Array(3)); }).toThrow(RangeError);
 
     expect(() =>
       makeWorld({
@@ -926,5 +946,109 @@ describe("kairos/sim/tags, stats, Room Layer.sync & per-tick Bun === Node Determ
     expect(proc.exitCode).toBe(0);
     const nodeHashes: unknown = JSON.parse(new TextDecoder().decode(proc.stdout));
     expect(nodeHashes).toEqual(bunHashes);
+  });
+
+  test("v0.7.0 cross-genre primitives: numeric ActionGate.fields (all-or-nothing), non-spatial data Prefabs, typed part(), and static Plugin Tables", () => {
+    const Resources = Component.define("res", { herbs: Col.u16, potions: Col.u16 });
+    const RecipeTable = Table.define<ReadonlyArray<{ readonly id: string; readonly herbCost: number }>>("recipes");
+    const MissingTable = Table.define<number>("missing");
+
+    const brew = defineAction({
+      id: "brew",
+      duration: 2,
+      gate: { fields: [{ field: Resources.fields.herbs, min: 2 }] },
+      effects: [
+        { op: "add", target: "source", field: Resources.fields.herbs, value: -2 },
+        { op: "add", target: "source", field: Resources.fields.potions, value: 1 },
+      ],
+      windows: [],
+    });
+
+    const dataRecipePrefab = definePrefab({
+      id: "recipe_row",
+      spatial: false,
+      components: [part(Resources, { herbs: 2, potions: 1 })],
+    });
+
+    const observedCost = { value: -1 };
+    const world = makeWorld({
+      plugins: [
+        Plugin.make({
+          id: "cross_genre",
+          components: [Resources],
+          actions: [brew],
+          prefabs: [dataRecipePrefab],
+          tables: [Table.entry(RecipeTable, [{ id: "elixir", herbCost: 2 }])],
+          systems: [
+            System.define({
+              id: "read_table",
+              phase: 1,
+              owns: [],
+              reads: [],
+              run(v): void {
+                observedCost.value = v.table(RecipeTable)[0]?.herbCost ?? -1;
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+
+    for (let i = 0; i < 25; i += 1) world.spawnPrefab("recipe_row");
+    for (let i = 0; i < 20; i += 1) world.spawn({ transform: false });
+    const spatialActor = world.spawn();
+    world.attach(spatialActor, Resources);
+    const s = world.slotOf(spatialActor);
+    if (s !== undefined) world.write(Resources.fields.herbs).set(s, 1);
+
+    const contactsAtZero = world.queryContacts(
+      { shape: { shape: "sphere", radius: 5 }, anchor: lit({ kind: "world", x: 0, y: 0, z: 0 }), yaw: 0 },
+      phaseMask(0),
+    );
+    expect(contactsAtZero.count).toBe(1);
+    expect(contactsAtZero.targetAt(0)).toBe(spatialActor);
+
+    world.possess(controllerId(1), spatialActor);
+    world.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "brew", pressed: true } });
+    world.step();
+    expect(world.actions.isActive(spatialActor)).toBe(false);
+    expect(s !== undefined && world.read(Resources.fields.potions).get(s)).toBe(0);
+    expect(observedCost.value).toBe(2);
+    expect(world.table(RecipeTable)[0]?.id).toBe("elixir");
+    expect(() => world.table(MissingTable)).toThrow(RangeError);
+
+    if (s !== undefined) world.write(Resources.fields.herbs).set(s, 3);
+    world.intents.push({ tick: simTick(1), controller: controllerId(1), seq: seqNo(1), intent: { kind: "discrete", actionId: "brew", pressed: true } });
+    world.step();
+    expect(world.actions.isActive(spatialActor)).toBe(true);
+    expect(s !== undefined && world.read(Resources.fields.herbs).get(s)).toBe(1);
+    expect(s !== undefined && world.read(Resources.fields.potions).get(s)).toBe(1);
+
+    const cheapBrew = compileProfile([brew], [definePatch({ id: "cheap", target: "brew", phase: 1, ops: [{ path: "gate.fields", op: "set", value: [{ field: Resources.fields.herbs, min: 1 }] }] })]);
+    expect(cheapBrew.action("brew").gate?.fields?.[0]?.min).toBe(1);
+
+    // MUST-FIX #2 & #3 + f32 gate: spawn effect from non-Transform source & emitWindowContacts after detach(Transform) do NOT brick World!
+    const FloatComp = Component.define("fc", { ratio: Col.f32 });
+    const nonSpatialAct = defineAction({
+      id: "data_spawn",
+      duration: 4,
+      gate: { fields: [{ field: FloatComp.fields.ratio, min: 0.7, max: 0.7 }] },
+      effects: [{ op: "spawn", prefabId: "recipe_row" }],
+      windows: [{ key: "w", fromTick: 0, toTick: 2, volume: { shape: "sphere", radius: 3 } }],
+    });
+    const wSafe = makeWorld({
+      plugins: [Plugin.make({ id: "safe_ns", components: [Resources, FloatComp], prefabs: [dataRecipePrefab], actions: [nonSpatialAct] })],
+    });
+    const ns = wSafe.spawn({ transform: false });
+    wSafe.attach(ns, FloatComp);
+    const nsSlot = wSafe.slotOf(ns);
+    if (nsSlot !== undefined) wSafe.write(FloatComp.fields.ratio).set(nsSlot, 0.7);
+    wSafe.possess(controllerId(1), ns);
+    wSafe.intents.push({ tick: simTick(0), controller: controllerId(1), seq: seqNo(0), intent: { kind: "discrete", actionId: "data_spawn", pressed: true } });
+    wSafe.step(); // f32 0.7 passes min/max 0.7, spawn effect from non-Transform entity succeeds without bricking World!
+    expect(wSafe.actions.isActive(ns)).toBe(true);
+    expect(wSafe.entityCount).toBe(2);
+    expect(wSafe.emitWindowContacts(ns, 0, phaseMask(0))).toBe(0); // returns 0 cleanly without throwing!
+    wSafe.step(); // World still healthy!
   });
 });

@@ -1,4 +1,5 @@
-// kairos/client/input — Genre-agnostic InputRouter (PhysicalCode + pointer bitmask + 1D/2D AxisBinding + combo actionIds + IME/editable guard).
+// kairos/client/input — Genre-agnostic InputRouter: PhysicalCode, pointer bitmask, 1D/2D AxisBinding (space: "basis"|"raw", normalize),
+// pointerLock + relative lookX/lookY + wheel, canvas-scoped pointerdown/wheel isolation, IME/editable guard.
 
 import { Predicate } from "effect";
 import { seqNo, type ControllerId, type SeqNo, type SimTick } from "../protocol/ids.ts";
@@ -7,6 +8,7 @@ import type { Vec3 } from "../protocol/volume.ts";
 import type { InputBasis } from "./camera.ts";
 
 export type KeyCodeList = string | ReadonlyArray<string>;
+export type AxisSpace = "basis" | "raw";
 
 export interface DiscreteBinding {
   readonly code: string;
@@ -19,6 +21,7 @@ export interface Axis1DBinding {
   readonly axisId: string;
   readonly negative: KeyCodeList;
   readonly positive: KeyCodeList;
+  readonly space?: AxisSpace;
 }
 
 export interface Axis2DBinding {
@@ -28,6 +31,7 @@ export interface Axis2DBinding {
   readonly posY: KeyCodeList;
   readonly negY: KeyCodeList;
   readonly normalize?: boolean;
+  readonly space?: AxisSpace;
 }
 
 export type AxisBinding = Axis1DBinding | Axis2DBinding;
@@ -39,22 +43,31 @@ export interface InputBindings {
 
 export interface InputRouterOptions extends InputBindings {
   readonly controller: ControllerId;
+  readonly pointerLock?: boolean;
 }
 
-interface InputWindowTarget {
+export interface InputWindowTarget {
   readonly innerWidth: number;
   readonly innerHeight: number;
+  readonly document?: {
+    readonly pointerLockElement?: unknown;
+    addEventListener(type: string, listener: (ev: Event) => void): void;
+    removeEventListener(type: string, listener: (ev: Event) => void): void;
+  };
   addEventListener(type: string, listener: (ev: Event) => void): void;
   removeEventListener(type: string, listener: (ev: Event) => void): void;
 }
 
-interface InputSurfaceTarget {
+export interface InputSurfaceTarget {
   getBoundingClientRect(): {
     readonly left: number;
     readonly top: number;
     readonly width: number;
     readonly height: number;
   };
+  addEventListener?(type: string, listener: (ev: Event) => void): void;
+  removeEventListener?(type: string, listener: (ev: Event) => void): void;
+  requestPointerLock?(): unknown;
 }
 
 export interface InputRouter {
@@ -65,9 +78,18 @@ export interface InputRouter {
   setBindings(bindings: InputBindings): void;
   setPointerNdc(ndcX: number, ndcY: number): void;
   setWorldPoint(point: Vec3 | undefined): void;
+  addLookDelta(dx: number, dy: number): void;
+  addWheel(delta: number): void;
+  setPointerLocked(locked: boolean, tick?: SimTick): void;
+  consumeLook(): { readonly dx: number; readonly dy: number };
+  consumeWheel(): number;
   readonly pointerNdcX: number;
   readonly pointerNdcY: number;
   readonly worldPoint: Vec3 | undefined;
+  readonly lookX: number;
+  readonly lookY: number;
+  readonly wheel: number;
+  readonly pointerLocked: boolean;
   sampleAxes(tick: SimTick, basis?: InputBasis): void;
   drain(visit: (envelope: IntentEnvelope) => void): number;
   clearKeys(tick?: SimTick): void;
@@ -150,14 +172,32 @@ function readPointerButtons(ev: Event): number | undefined {
   return ev.buttons & 0x1f;
 }
 
-function attachInputListeners(
-  router: InputRouter,
-  windowKeys: Set<string>,
-  target: InputWindowTarget,
-  getTick: () => SimTick,
-  surface: InputSurfaceTarget | undefined,
-): () => void {
+function resolveDocTarget(target: InputWindowTarget): InputWindowTarget["document"] {
+  if (target.document !== undefined) return target.document;
+  if (typeof document !== "undefined") return document;
+  return undefined;
+}
+
+interface AttachContext {
+  readonly router: InputRouter;
+  readonly windowKeys: Set<string>;
+  readonly pointerLock: boolean;
+  readonly target: InputWindowTarget;
+  readonly getTick: () => SimTick;
+  readonly surface: InputSurfaceTarget | undefined;
+}
+
+function attachInputListeners(ctx: AttachContext): () => void {
+  const { router, windowKeys, pointerLock, target, getTick, surface } = ctx;
+  if (pointerLock && surface === undefined) {
+    throw new RangeError("InputRouter with pointerLock: true requires a surface element in attachWindow()");
+  }
   const pointer = { buttons: 0 };
+  const downHost = surface !== undefined && surface.addEventListener !== undefined && surface.removeEventListener !== undefined ? surface : target;
+  const doc = resolveDocTarget(target);
+  const isDocLocked = (): boolean =>
+    doc !== undefined && (surface !== undefined ? doc.pointerLockElement === surface : doc.pointerLockElement !== null && doc.pointerLockElement !== undefined);
+  router.setPointerLocked(isDocLocked());
 
   const syncPointerButtons = (nextMask: number, tick: SimTick, changed = pointer.buttons ^ nextMask): void => {
     if (changed === 0) return;
@@ -167,7 +207,8 @@ function attachInputListeners(
     }
   };
 
-  const releaseWindowKeys = (tick: SimTick): void => {
+  const releaseAll = (tick: SimTick): void => {
+    syncPointerButtons(0, tick);
     for (const code of windowKeys) router.setKey(code, false, tick);
     windowKeys.clear();
   };
@@ -184,49 +225,71 @@ function attachInputListeners(
     if (windowKeys.delete(ev.code)) router.setKey(ev.code, false, getTick());
   };
 
-  const onPointerEvent = (ev: Event): void => {
+  const onPointerMove = (ev: Event): void => {
+    updatePointerFromEvent(router, target, surface, ev);
+    if (Predicate.isObject(ev) && typeof ev.movementX === "number" && typeof ev.movementY === "number") {
+      if (!pointerLock || router.pointerLocked) router.addLookDelta(ev.movementX, ev.movementY);
+    }
+    const mask = readPointerButtons(ev);
+    // Only sync button chords when an accepted pointerdown started the gesture (prevents HUD & lock-click leaks!).
+    if (mask !== undefined && pointer.buttons !== 0 && (!pointerLock || router.pointerLocked)) syncPointerButtons(mask, getTick());
+  };
+
+  const onPointerUpOrLost = (ev: Event): void => {
     updatePointerFromEvent(router, target, surface, ev);
     const mask = readPointerButtons(ev);
-    if (mask !== undefined) syncPointerButtons(mask, getTick());
+    if (mask !== undefined && pointer.buttons !== 0) syncPointerButtons(mask, getTick());
   };
 
   const onPointerDown = (ev: Event): void => {
     updatePointerFromEvent(router, target, surface, ev);
+    if (pointerLock && !router.pointerLocked) {
+      void Promise.resolve(surface?.requestPointerLock?.()).then(undefined, () => undefined);
+      return;
+    }
     const mask = readPointerButtons(ev);
     if (mask !== undefined) syncPointerButtons(mask, getTick(), pointer.buttons | mask);
   };
 
-  const onPointerCancel = (): void => {
-    syncPointerButtons(0, getTick());
+  const onWheel = (ev: Event): void => {
+    if (Predicate.isObject(ev) && typeof ev.deltaY === "number") router.addWheel(ev.deltaY);
   };
 
-  const onBlur = (): void => {
-    const tick = getTick();
-    syncPointerButtons(0, tick);
-    releaseWindowKeys(tick);
+  const onPointerLockChange = (): void => {
+    const locked = isDocLocked();
+    const wasLocked = router.pointerLocked;
+    router.setPointerLocked(locked, getTick());
+    if (wasLocked && !locked) releaseAll(getTick());
   };
+
+  const onPointerCancel = (): void => { syncPointerButtons(0, getTick()); };
+  const onBlur = (): void => { releaseAll(getTick()); };
 
   target.addEventListener("keydown", onKeyDown);
   target.addEventListener("keyup", onKeyUp);
-  target.addEventListener("pointerdown", onPointerDown);
-  target.addEventListener("pointerup", onPointerEvent);
-  target.addEventListener("pointermove", onPointerEvent);
-  target.addEventListener("lostpointercapture", onPointerEvent);
+  downHost.addEventListener?.("pointerdown", onPointerDown);
+  downHost.addEventListener?.("wheel", onWheel);
+  target.addEventListener("pointerup", onPointerUpOrLost);
+  target.addEventListener("pointermove", onPointerMove);
+  target.addEventListener("lostpointercapture", onPointerUpOrLost);
   target.addEventListener("pointercancel", onPointerCancel);
   target.addEventListener("blur", onBlur);
+  doc?.addEventListener("pointerlockchange", onPointerLockChange);
 
   return () => {
     const tick = getTick();
-    syncPointerButtons(0, tick);
-    releaseWindowKeys(tick);
+    releaseAll(tick);
+    router.setPointerLocked(false, tick);
     target.removeEventListener("keydown", onKeyDown);
     target.removeEventListener("keyup", onKeyUp);
-    target.removeEventListener("pointerdown", onPointerDown);
-    target.removeEventListener("pointerup", onPointerEvent);
-    target.removeEventListener("pointermove", onPointerEvent);
-    target.removeEventListener("lostpointercapture", onPointerEvent);
+    downHost.removeEventListener?.("pointerdown", onPointerDown);
+    downHost.removeEventListener?.("wheel", onWheel);
+    target.removeEventListener("pointerup", onPointerUpOrLost);
+    target.removeEventListener("pointermove", onPointerMove);
+    target.removeEventListener("lostpointercapture", onPointerUpOrLost);
     target.removeEventListener("pointercancel", onPointerCancel);
     target.removeEventListener("blur", onBlur);
+    doc?.removeEventListener("pointerlockchange", onPointerLockChange);
   };
 }
 
@@ -242,6 +305,7 @@ function buildDiscreteMap(bindings: ReadonlyArray<DiscreteBinding> | undefined):
 export function makeInputRouter(options: InputRouterOptions): InputRouter {
   const discreteByCode = buildDiscreteMap(options.discrete);
   const axesList: AxisBinding[] = [...(options.axes ?? [])];
+  const pointerLock = options.pointerLock === true;
 
   const held = new Set<string>();
   const windowKeys = new Set<string>();
@@ -251,12 +315,20 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     pointerNdcX: number;
     pointerNdcY: number;
     worldPoint: Vec3 | undefined;
+    lookX: number;
+    lookY: number;
+    wheel: number;
+    pointerLocked: boolean;
   } = {
     queue: [],
     nextSeq: 0,
     pointerNdcX: 0,
     pointerNdcY: 0,
     worldPoint: undefined,
+    lookX: 0,
+    lookY: 0,
+    wheel: 0,
+    pointerLocked: false,
   };
 
   function nextSeqNo(): SeqNo {
@@ -306,9 +378,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       if (binding !== undefined) enqueueDiscrete(binding, pressed, tick);
     },
     isHeld: (code) => held.has(code),
-    push(intent, tick, bufferTicks): void {
-      enqueue(intent, tick, bufferTicks);
-    },
+    push(intent, tick, bufferTicks): void { enqueue(intent, tick, bufferTicks); },
     trigger(actionId, tick, bufferTicks): void {
       const pt = copyPoint();
       enqueue(
@@ -319,7 +389,6 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     },
     setBindings(bindings): void {
       if (bindings.discrete !== undefined) {
-        // Validate atomically before replacing so duplicate codes never wipe prior bindings!
         const next = buildDiscreteMap(bindings.discrete);
         discreteByCode.clear();
         for (const [k, v] of next) discreteByCode.set(k, v);
@@ -339,20 +408,50 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return;
       state.worldPoint = { x: point.x, y: point.y, z: point.z };
     },
+    addLookDelta(dx: number, dy: number): void {
+      if (Number.isFinite(dx)) state.lookX += dx;
+      if (Number.isFinite(dy)) state.lookY += dy;
+    },
+    addWheel(delta: number): void {
+      if (Number.isFinite(delta)) state.wheel += delta;
+    },
+    setPointerLocked(locked: boolean, tick?: SimTick): void {
+      const wasLocked = state.pointerLocked;
+      state.pointerLocked = locked;
+      if (wasLocked && !locked) this.clearKeys(tick);
+    },
+    consumeLook(): { readonly dx: number; readonly dy: number } {
+      const out = { dx: state.lookX, dy: state.lookY };
+      state.lookX = 0;
+      state.lookY = 0;
+      return out;
+    },
+    consumeWheel(): number {
+      const out = state.wheel;
+      state.wheel = 0;
+      return out;
+    },
     get pointerNdcX(): number { return state.pointerNdcX; },
     get pointerNdcY(): number { return state.pointerNdcY; },
     get worldPoint(): Vec3 | undefined { return state.worldPoint; },
+    get lookX(): number { return state.lookX; },
+    get lookY(): number { return state.lookY; },
+    get wheel(): number { return state.wheel; },
+    get pointerLocked(): boolean { return state.pointerLocked; },
     sampleAxes(tick: SimTick, basis?: InputBasis): void {
       const pt = copyPoint();
       for (const axis of axesList) {
         if ("negative" in axis) {
           const v = (anyHeld(held, axis.positive) ? 1 : 0) - (anyHeld(held, axis.negative) ? 1 : 0);
-          enqueue({ kind: "analog", axisId: axis.axisId, x: v, y: 0, magnitude: Math.abs(v), ...(pt === undefined ? {} : { point: pt }) }, tick);
+          // 1D axes default to "raw" (never rotated by camera basis unless space: "basis" is explicitly requested!)
+          const projected = axis.space === "basis" ? projectAxisToBasis(v, 0, basis, false) : { x: v, y: 0, mag: Math.abs(v) };
+          enqueue({ kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
           continue;
         }
         const rx = (anyHeld(held, axis.posX) ? 1 : 0) - (anyHeld(held, axis.negX) ? 1 : 0);
         const ry = (anyHeld(held, axis.posY) ? 1 : 0) - (anyHeld(held, axis.negY) ? 1 : 0);
-        const projected = projectAxisToBasis(rx, ry, basis, axis.normalize !== false);
+        const effectiveBasis = axis.space === "raw" ? undefined : basis;
+        const projected = projectAxisToBasis(rx, ry, effectiveBasis, axis.normalize !== false);
         enqueue(
           { kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) },
           tick,
@@ -377,7 +476,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       windowKeys.clear();
     },
     attachWindow(target: InputWindowTarget, getTick: () => SimTick, surface?: InputSurfaceTarget): () => void {
-      return attachInputListeners(this, windowKeys, target, getTick, surface);
+      return attachInputListeners({ router: this, windowKeys, pointerLock, target, getTick, surface });
     },
   };
 }

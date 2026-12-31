@@ -662,6 +662,26 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     retryStage.project(1);
     await new Promise((r) => { setTimeout(r, 0); });
     expect(failCount.n).toBe(2);
+    // MUST-FIX #6: detaching Transform drops ghost mesh from stage cleanly!
+    const wGhost = makeWorld({ plugins: [Plugin.make({ id: "gh", components: [Visual] })] });
+    const eg = wGhost.spawn();
+    wGhost.attach(eg, Visual);
+    const gs = wGhost.slotOf(eg);
+    if (gs !== undefined) wGhost.write(Visual.fields.asset).set(gs, 1);
+    const ghostStage = makeStage({
+      scene: new Scene(),
+      assets: [{ id: "box" }],
+      builders: { box: () => new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial()) },
+    });
+    ghostStage.bind(wGhost);
+    ghostStage.project(1);
+    expect(ghostStage.size).toBe(1);
+    wGhost.detach(eg, Transform);
+    ghostStage.project(1);
+    expect(ghostStage.size).toBe(0);
+    expect(ghostStage.root(eg)).toBeUndefined();
+    ghostStage.dispose();
+
     retryStage.dispose();
     stage.dispose();
   });
@@ -763,6 +783,103 @@ describe("kairos/client/scene (first-party ECS makeStage + CuePresenter focus/ca
     expect(counts.captures).toBe(2);
     expect(counts.steps).toBe(2);
     expect(counts.lastAlpha).toBeCloseTo(0.5, 6);
+  });
+
+  test("v0.7.0 InputRouter: AxisBinding.space ('raw'|'basis'), pointerLock, relative look/wheel, and canvas-scoped isolation", () => {
+    const rotatedBasis = { forwardX: 1, forwardZ: 0, rightX: 0, rightZ: 1 };
+    const router = makeInputRouter({
+      controller: controllerId(1),
+      pointerLock: true,
+      discrete: [{ code: "Mouse0", actionId: "fire" }, { code: "KeyW", actionId: "fwd" }],
+      axes: [
+        { axisId: "steer_1d", negative: "KeyA", positive: "KeyD" }, // default space: "raw"
+        { axisId: "raw_2d", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS", space: "raw", normalize: false },
+        { axisId: "basis_2d", posX: "KeyD", negX: "KeyA", posY: "KeyW", negY: "KeyS" }, // default space: "basis"
+      ],
+    });
+
+    router.setKey("KeyD", true, simTick(0));
+    router.sampleAxes(simTick(0), rotatedBasis);
+    const axisOut: IntentEnvelope[] = [];
+    router.drain((env) => { axisOut.push(env); });
+    // 1D & raw_2d ignore rotatedBasis; basis_2d rotates right=(0,1)!
+    expect(axisOut[0]?.intent).toEqual({ kind: "analog", axisId: "steer_1d", x: 1, y: 0, magnitude: 1 });
+    expect(axisOut[1]?.intent).toEqual({ kind: "analog", axisId: "raw_2d", x: 1, y: 0, magnitude: 1 });
+    expect(axisOut[2]?.intent).toEqual({ kind: "analog", axisId: "basis_2d", x: 0, y: 1, magnitude: 1 });
+    router.clearKeys();
+
+    // Pointer-lock + canvas-scoped pointerdown/wheel isolation!
+    const doc = new EventTarget();
+    const docObj: { pointerLockElement: unknown; addEventListener: EventTarget["addEventListener"]; removeEventListener: EventTarget["removeEventListener"] } = {
+      pointerLockElement: null,
+      addEventListener: doc.addEventListener.bind(doc),
+      removeEventListener: doc.removeEventListener.bind(doc),
+    };
+    const win = Object.assign(new HeadlessWindow(), { document: docObj });
+    const lockRequests = { count: 0 };
+    const surface = Object.assign(new EventTarget(), {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      requestPointerLock: () => { lockRequests.count += 1; },
+    });
+    const tick = { v: 1 };
+    const detach = router.attachWindow(win, () => simTick(tick.v), surface);
+
+    // Click on window (HUD outside canvas) + drag 1px + pointerup does NOT trigger requestPointerLock or fire!
+    win.dispatchEvent(Object.assign(new Event("pointerdown"), { clientX: 10, clientY: 10, buttons: 1 }));
+    win.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 11, clientY: 10, movementX: 1, movementY: 0, buttons: 1 }));
+    win.dispatchEvent(Object.assign(new Event("pointerup"), { clientX: 11, clientY: 10, buttons: 2 }));
+    expect(lockRequests.count).toBe(0);
+    const hudEvents: IntentEnvelope[] = [];
+    expect(router.drain((env) => { hudEvents.push(env); })).toBe(0);
+
+    // First click on canvas while unlocked requests pointer lock and does NOT fire action (even if pointer moves 1px after lock)!
+    surface.dispatchEvent(Object.assign(new Event("pointerdown"), { clientX: 400, clientY: 300, buttons: 1 }));
+    expect(lockRequests.count).toBe(1);
+    const preLock: IntentEnvelope[] = [];
+    expect(router.drain((env) => { preLock.push(env); })).toBe(0);
+
+    // Lock activates while lock-click button is still held -> moving 1px MUST NOT fire!
+    docObj.pointerLockElement = surface;
+    doc.dispatchEvent(new Event("pointerlockchange"));
+    expect(router.pointerLocked).toBe(true);
+    win.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 401, clientY: 300, movementX: 1, movementY: 0, buttons: 1 }));
+    const leakAfterLock: IntentEnvelope[] = [];
+    expect(router.drain((env) => { leakAfterLock.push(env); })).toBe(0);
+    router.consumeLook();
+
+    win.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 400, clientY: 300, movementX: 12, movementY: -5, buttons: 0 }));
+    surface.dispatchEvent(Object.assign(new Event("wheel"), { deltaY: -120 }));
+    expect(router.consumeLook()).toEqual({ dx: 12, dy: -5 });
+    expect(router.consumeLook()).toEqual({ dx: 0, dy: 0 });
+    expect(router.consumeWheel()).toBe(-120);
+    expect(router.consumeWheel()).toBe(0);
+
+    surface.dispatchEvent(Object.assign(new Event("pointerdown"), { clientX: 400, clientY: 300, buttons: 1 }));
+    win.dispatchEvent(makeKeyEvent("keydown", "KeyW"));
+    const lockedEvents: IntentEnvelope[] = [];
+    expect(router.drain((env) => { lockedEvents.push(env); })).toBe(2);
+
+    // MUST-FIX #5: detaching while locked resets pointerLocked to false, and re-attaching reads doc.pointerLockElement!
+    detach();
+    expect(router.pointerLocked).toBe(false);
+    docObj.pointerLockElement = null;
+    const detach2 = router.attachWindow(win, () => simTick(tick.v), surface);
+    expect(router.pointerLocked).toBe(false);
+    // Re-lock and verify unlock releases held keys cleanly
+    docObj.pointerLockElement = surface;
+    doc.dispatchEvent(new Event("pointerlockchange"));
+    surface.dispatchEvent(Object.assign(new Event("pointerdown"), { clientX: 400, clientY: 300, buttons: 1 }));
+    win.dispatchEvent(makeKeyEvent("keydown", "KeyW"));
+    router.drain(() => {});
+    docObj.pointerLockElement = null;
+    doc.dispatchEvent(new Event("pointerlockchange"));
+    expect(router.pointerLocked).toBe(false);
+    const released: IntentEnvelope[] = [];
+    expect(router.drain((env) => { released.push(env); })).toBe(2);
+    expect(released.every((e) => e.intent.kind === "discrete" && !e.intent.pressed)).toBe(true);
+
+    detach2();
+    expect(() => router.attachWindow(win, () => simTick(1))).toThrow(RangeError);
   });
 
   test("VolumeOverlay validates shape, pose, and style before hiding existing overlays, and preserves MeshBasicMaterial fog: false + setPose", () => {

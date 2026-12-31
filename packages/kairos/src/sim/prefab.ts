@@ -4,7 +4,7 @@ import { isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { PhaseMask } from "../protocol/phase.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { CompiledProfile } from "./_action_patch.ts";
-import type { AnyComponentDef, FieldHandle } from "./columns.ts";
+import type { AnyComponentDef, ComponentDef, ComponentShape, FieldHandle } from "./columns.ts";
 import type { StatModifier } from "./stats.ts";
 
 export interface PrefabComponentSpec {
@@ -12,10 +12,24 @@ export interface PrefabComponentSpec {
   readonly values?: Readonly<Record<string, number>>;
 }
 
+export function part<const Name extends string, const Shape extends ComponentShape>(
+  component: ComponentDef<Name, Shape>,
+  values?: { readonly [K in keyof Shape & string]?: number },
+): PrefabComponentSpec {
+  if (values === undefined) return { component };
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(values)) {
+    if (typeof v === "number") clean[k] = v;
+  }
+  return { component, values: clean };
+}
+
 export type PrefabTagSpec = string | { readonly tag: string; readonly ticks: number };
 
 export interface PrefabDef {
   readonly id: string;
+  /** Set `false` for pure data entities (recipes, species, singletons) so they spawn without Transform and stay out of spatial queries. */
+  readonly spatial?: boolean;
   readonly components?: ReadonlyArray<PrefabComponentSpec>;
   readonly tags?: ReadonlyArray<PrefabTagSpec>;
   readonly stats?: Readonly<Record<string, number>>;

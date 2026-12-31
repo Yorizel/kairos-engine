@@ -14,6 +14,7 @@ import type {
   DenseSlot,
   FieldHandle,
   ReadonlyNumericColumn,
+  TableKey,
   WriteNumericColumn,
 } from "./columns.ts";
 import type { EffectOp } from "./effects.ts";
@@ -133,6 +134,7 @@ export interface SystemView<Owns extends string = string, Reads extends string =
   readonly entityCount: number;
   read<K extends Reads | Owns>(field: FieldHandle<K>): ReadonlyNumericColumn;
   write<K extends Owns>(field: FieldHandle<K>): WriteNumericColumn;
+  table<T>(key: TableKey<T>): T;
   query(spec: EntityQuerySpec): EntityQueryView;
   slotOf(entity: EntityId): DenseSlot | undefined;
   entityAt(slot: DenseSlot): EntityId;

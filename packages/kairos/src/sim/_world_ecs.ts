@@ -1,4 +1,4 @@
-// Internal unified ECS store: dense entities, 32-component presence bitmasks (unsigned bit 31 safe!),
+// Internal unified ECS store: dense entities, 64-component presence bitmasks (2 x u32, zero heap alloc),
 // arena/owned query views + stale-view guard, direct Transform refs, typed FieldHandle columns, lazy memoized StateHash.
 
 import { entityId, type EntityId, type SimTick, type StateHash } from "../protocol/ids.ts";
@@ -42,11 +42,14 @@ import type { EntityQuerySpec, EntityQueryView, TickIntentView } from "./system.
 import type { RefTagSet } from "./tags.ts";
 
 export interface ColumnEntry {
-  readonly mask: number;
+  readonly maskLo: number;
+  readonly maskHi: number;
   readonly backing: LiveColumnBacking;
   readonly readView: ReadonlyNumericColumn;
   readonly writeView: WriteNumericColumn;
 }
+
+export const MAX_ECS_COMPONENTS = 64;
 
 export interface EcsStore {
   capacity: number;
@@ -54,7 +57,8 @@ export interface EcsStore {
   nextEntity: number;
   stepping: boolean;
   entities: Uint32Array<ArrayBuffer>;
-  presence: Uint32Array<ArrayBuffer>;
+  presenceLo: Uint32Array<ArrayBuffer>;
+  presenceHi: Uint32Array<ArrayBuffer>;
   queryArena: Uint32Array<ArrayBuffer>;
   queryTop: number;
   queryEpoch: number;
@@ -134,7 +138,8 @@ export function makeEcsStore(capacity: number): EcsStore {
     nextEntity: 1,
     stepping: false,
     entities: new Uint32Array(capacity),
-    presence: new Uint32Array(capacity),
+    presenceLo: new Uint32Array(capacity),
+    presenceHi: new Uint32Array(capacity),
     queryArena: new Uint32Array(Math.max(256, capacity * 4)),
     queryTop: 0,
     queryEpoch: 0,
@@ -159,15 +164,17 @@ export function registerEcsComponent(s: EcsStore, def: AnyComponentDef): void {
     throw new RangeError(`Duplicate component "${def.name}"`);
   }
   const bit = s.compBitByName.size;
-  if (bit >= 32) throw new RangeError("ECS supports up to 32 components per World");
-  const mask = (1 << bit) >>> 0;
+  if (bit >= MAX_ECS_COMPONENTS) throw new RangeError(`ECS supports up to ${String(MAX_ECS_COMPONENTS)} components per World`);
+  const maskLo = bit < 32 ? (1 << bit) >>> 0 : 0;
+  const maskHi = bit >= 32 ? (1 << (bit - 32)) >>> 0 : 0;
   s.compBitByName.set(def.name, bit);
   s.compDefByName.set(def.name, def);
   for (const field of def.fieldList) {
     if (s.columnsByKey.has(field.key)) throw new RangeError(`Duplicate field "${field.key}"`);
     const backing: LiveColumnBacking = { field, data: allocateTypedArray(field.kind, s.capacity * field.stride) };
     const entry: ColumnEntry = {
-      mask,
+      maskLo,
+      maskHi,
       backing,
       readView: new LiveReadColumn(backing, s),
       writeView: new LiveWriteColumn(backing, s),
@@ -177,18 +184,19 @@ export function registerEcsComponent(s: EcsStore, def: AnyComponentDef): void {
   }
 }
 
-function componentBit(s: EcsStore, def: AnyComponentDef): number {
+function componentBitIndex(s: EcsStore, def: AnyComponentDef): number {
   const registered = s.compDefByName.get(def.name);
   const bit = s.compBitByName.get(def.name);
   if (bit === undefined || registered !== def) throw new RangeError(`Unregistered component "${def.name}"`);
-  return (1 << bit) >>> 0;
+  return bit;
 }
 
-export function spawnEcsEntity(s: EcsStore, stats: StatStore): EntityId {
+export function spawnEcsEntity(s: EcsStore, stats: StatStore, withTransform = true): EntityId {
   if (s.count >= s.capacity) {
     const grown = s.capacity * 2;
     s.entities = growU32(s.entities, grown);
-    s.presence = growU32(s.presence, grown);
+    s.presenceLo = growU32(s.presenceLo, grown);
+    s.presenceHi = growU32(s.presenceHi, grown);
     for (const entry of s.allColumns) {
       entry.backing.data = growNumericArray(entry.backing.data, grown * entry.backing.field.stride);
     }
@@ -199,7 +207,8 @@ export function spawnEcsEntity(s: EcsStore, stats: StatStore): EntityId {
   s.nextEntity += 1;
   const slot = s.count;
   s.entities[slot] = id;
-  s.presence[slot] = 1;
+  s.presenceLo[slot] = withTransform ? 1 : 0;
+  s.presenceHi[slot] = 0;
   s.slotByEntity.set(id, slot);
   s.count += 1;
   if (stats.graph.names.length > 0) stats.ensure(id);
@@ -209,10 +218,12 @@ export function spawnEcsEntity(s: EcsStore, stats: StatStore): EntityId {
 export function attachEcsComponent(s: EcsStore, entity: EntityId, def: AnyComponentDef): void {
   const slot = s.slotByEntity.get(entity);
   if (slot === undefined) throw new RangeError(`Cannot attach "${def.name}" to dead entity ${String(entity)}`);
-  const mask = componentBit(s, def);
-  const cur = s.presence[slot] ?? 0;
+  const bit = componentBitIndex(s, def);
+  const arr = bit < 32 ? s.presenceLo : s.presenceHi;
+  const mask = (1 << (bit & 31)) >>> 0;
+  const cur = arr[slot] ?? 0;
   if (((cur & mask) >>> 0) !== 0) return;
-  s.presence[slot] = (cur | mask) >>> 0;
+  arr[slot] = (cur | mask) >>> 0;
   const ds = denseSlot(slot);
   for (const field of def.fieldList) {
     const entry = s.columnsByKey.get(field.key);
@@ -221,13 +232,12 @@ export function attachEcsComponent(s: EcsStore, entity: EntityId, def: AnyCompon
 }
 
 export function detachEcsComponent(s: EcsStore, entity: EntityId, def: AnyComponentDef): void {
-  if (def === Transform || def.name === Transform.name) {
-    throw new RangeError("Cannot detach built-in Transform component");
-  }
   const slot = s.slotByEntity.get(entity);
   if (slot === undefined) throw new RangeError(`Cannot detach "${def.name}" from dead entity ${String(entity)}`);
-  const mask = componentBit(s, def);
-  s.presence[slot] = ((s.presence[slot] ?? 0) & ~mask) >>> 0;
+  const bit = componentBitIndex(s, def);
+  const arr = bit < 32 ? s.presenceLo : s.presenceHi;
+  const mask = (1 << (bit & 31)) >>> 0;
+  arr[slot] = ((arr[slot] ?? 0) & ~mask) >>> 0;
   const ds = denseSlot(slot);
   for (const field of def.fieldList) {
     const entry = s.columnsByKey.get(field.key);
@@ -238,34 +248,39 @@ export function detachEcsComponent(s: EcsStore, entity: EntityId, def: AnyCompon
 export function hasEcsComponent(s: EcsStore, entity: EntityId, def: AnyComponentDef): boolean {
   const slot = s.slotByEntity.get(entity);
   if (slot === undefined) return false;
-  return (((s.presence[slot] ?? 0) & componentBit(s, def)) >>> 0) !== 0;
+  const bit = componentBitIndex(s, def);
+  const arr = bit < 32 ? s.presenceLo : s.presenceHi;
+  return (((arr[slot] ?? 0) & ((1 << (bit & 31)) >>> 0)) >>> 0) !== 0;
 }
 
-// A view keeps the array it was written to, so an arena regrown by a later query never invalidates it.
 function reserveQuerySlots(s: EcsStore): Uint32Array<ArrayBuffer> {
   const needed = s.queryTop + s.count;
   if (needed > s.queryArena.length) s.queryArena = growU32(s.queryArena, Math.max(needed, s.queryArena.length * 2));
   return s.queryArena;
 }
 
-function componentMask(s: EcsStore, defs: ReadonlyArray<AnyComponentDef>): number {
-  const acc = { mask: 0 };
-  for (const def of defs) acc.mask = (acc.mask | componentBit(s, def)) >>> 0;
-  return acc.mask;
+function componentMasks(s: EcsStore, defs: ReadonlyArray<AnyComponentDef>): { readonly lo: number; readonly hi: number } {
+  const acc = { lo: 0, hi: 0 };
+  for (const def of defs) {
+    const bit = componentBitIndex(s, def);
+    if (bit < 32) acc.lo = (acc.lo | (1 << bit)) >>> 0;
+    else acc.hi = (acc.hi | (1 << (bit - 32))) >>> 0;
+  }
+  return acc;
 }
 
 export function runEcsQuery(s: EcsStore, spec: EntityQuerySpec): EntityQueryView {
-  const allMask = componentMask(s, spec.all);
-  const noneMask = spec.none === undefined ? 0 : componentMask(s, spec.none);
-  // Outside a step nothing resets the shared arena, so each view owns its storage.
+  const allM = componentMasks(s, spec.all);
+  const noneM = spec.none === undefined ? { lo: 0, hi: 0 } : componentMasks(s, spec.none);
   const slots = s.stepping ? reserveQuerySlots(s) : new Uint32Array(s.count);
   const start = s.stepping ? s.queryTop : 0;
-  const { presence, count } = s;
+  const { presenceLo, presenceHi, count } = s;
   const found = { count: 0 };
   for (let slot = 0; slot < count; slot += 1) {
-    const bits = presence[slot] ?? 0;
-    // `>>> 0` keeps bit 31 (the 32nd component) comparable with the unsigned mask.
-    if (((bits & allMask) >>> 0) !== allMask || (bits & noneMask) !== 0) continue;
+    const lo = presenceLo[slot] ?? 0;
+    const hi = presenceHi[slot] ?? 0;
+    if (((lo & allM.lo) >>> 0) !== allM.lo || ((hi & allM.hi) >>> 0) !== allM.hi) continue;
+    if ((lo & noneM.lo) !== 0 || (hi & noneM.hi) !== 0) continue;
     slots[start + found.count] = slot;
     found.count += 1;
   }
@@ -278,14 +293,16 @@ export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number)
   if (slot !== last) {
     const moved = s.entities[last] ?? 0;
     s.entities[slot] = moved;
-    s.presence[slot] = s.presence[last] ?? 0;
+    s.presenceLo[slot] = s.presenceLo[last] ?? 0;
+    s.presenceHi[slot] = s.presenceHi[last] ?? 0;
     s.slotByEntity.set(moved, slot);
     const fromSlot = denseSlot(last);
     const toSlot = denseSlot(slot);
     for (const entry of s.allColumns) copySlot(entry.backing.data, entry.backing.field.stride, fromSlot, toSlot);
   }
   s.entities[last] = 0;
-  s.presence[last] = 0;
+  s.presenceLo[last] = 0;
+  s.presenceHi[last] = 0;
   const clearTarget = denseSlot(last);
   for (const entry of s.allColumns) clearSlot(entry.backing.data, entry.backing.field.stride, clearTarget);
   s.slotByEntity.delete(entity);
@@ -321,7 +338,9 @@ function computeEcsStateHash(
 ): StateHash {
   const s = inp.store;
   const acc = { h: fnvMixU32(FNV_OFFSET_BASIS, s.nextEntity) };
-  for (let slot = 0; slot < entityCount; slot += 1) acc.h = fnvMixU32(acc.h, s.presence[slot] ?? 0);
+  for (let slot = 0; slot < entityCount; slot += 1) {
+    acc.h = fnvMixU32(fnvMixU32(acc.h, s.presenceLo[slot] ?? 0), s.presenceHi[slot] ?? 0);
+  }
   acc.h = inp.clock.hashState(acc.h, s.hashScratch);
   acc.h = inp.spatial.hashState(acc.h, s.hashScratch);
   acc.h = inp.tags.hashState(acc.h, s.entities, entityCount);

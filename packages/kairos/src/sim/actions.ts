@@ -6,10 +6,12 @@ import {
   validateActionDef,
   validateActionPatch,
   type ActionDef,
+  type ActionGate,
   type ActionPatch,
   type ActiveWindow,
   type ActiveWindowInput,
   type CompiledProfile,
+  type FieldGate,
   type PatchOp,
   type PatchOpKind,
 } from "./_action_patch.ts";
@@ -24,15 +26,16 @@ import {
 } from "./_action_pool.ts";
 import type { EffectOp } from "./effects.ts";
 import type { StatModifier } from "./stats.ts";
-import type { TagQuery } from "./tags.ts";
 
 export {
   compileProfile,
   type ActionDef,
+  type ActionGate,
   type ActionPatch,
   type ActiveWindow,
   type ActiveWindowInput,
   type CompiledProfile,
+  type FieldGate,
   type PatchOp,
   type PatchOpKind,
   type WindowHooks,
@@ -41,7 +44,7 @@ export {
 export interface ActionInput {
   readonly id: string;
   readonly duration: number;
-  readonly gate?: TagQuery;
+  readonly gate?: ActionGate;
   readonly grantTags?: ReadonlyArray<string>;
   readonly params?: Readonly<Record<string, number>>;
   readonly windows: ReadonlyArray<ActiveWindowInput>;

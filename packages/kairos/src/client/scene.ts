@@ -8,7 +8,6 @@ import {
   BoxGeometry,
   CapsuleGeometry,
   CircleGeometry,
-  Color,
   CylinderGeometry,
   DoubleSide,
   Group,
@@ -16,7 +15,6 @@ import {
   MeshBasicMaterial,
   PointLight,
   RingGeometry,
-  SkinnedMesh,
   SphereGeometry,
   Vector3,
   type AnimationAction,
@@ -25,6 +23,7 @@ import {
   type Material,
   type Object3D,
   type Scene,
+  type SkinnedMesh,
 } from "three/webgpu";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
@@ -88,8 +87,16 @@ interface ParamSpring {
   decay: number;
 }
 
+interface ThreeColorLike {
+  readonly isColor: true;
+  readonly r: number;
+  readonly g: number;
+  readonly b: number;
+  setRGB(r: number, g: number, b: number): unknown;
+}
+
 interface EmissiveMaterial {
-  readonly emissive: Color;
+  readonly emissive: ThreeColorLike;
   emissiveIntensity: number;
 }
 
@@ -120,14 +127,27 @@ interface StageEntry {
 
 const VISUAL_QUERY = { all: [Visual, Transform] };
 
+// Official Three.js duck-checks (`isColor`, `isMesh`, `isSkinnedMesh`) never break across symlinked `link:` realms!
+function isThreeColor(v: unknown): v is ThreeColorLike {
+  return Predicate.isObject(v) && v.isColor === true && typeof v.r === "number" && typeof v.g === "number" && typeof v.b === "number" && typeof v.setRGB === "function";
+}
+
+function isThreeMesh(node: Object3D): node is Mesh {
+  return "isMesh" in node && node.isMesh === true;
+}
+
+function isThreeSkinnedMesh(node: Object3D): node is SkinnedMesh {
+  return "isSkinnedMesh" in node && node.isSkinnedMesh === true;
+}
+
 function isEmissiveMaterial(mat: unknown): mat is EmissiveMaterial {
-  return Predicate.isObject(mat) && mat.emissive instanceof Color && typeof mat.emissiveIntensity === "number";
+  return Predicate.isObject(mat) && isThreeColor(mat.emissive) && typeof mat.emissiveIntensity === "number";
 }
 
 function collectEmissiveMaterials(root: Object3D): EmissiveMaterial[] {
   const seen = new Set<EmissiveMaterial>();
   root.traverse((node) => {
-    if (!(node instanceof Mesh)) return;
+    if (!isThreeMesh(node)) return;
     const mat: unknown = node.material;
     if (Array.isArray(mat)) {
       for (const item of mat) {
@@ -148,8 +168,8 @@ function cloneMaterialInstance(mat: Material, own: Set<{ dispose(): void }>): Ma
 
 function cloneEntryMaterials(obj: Object3D, own: Set<{ dispose(): void }>): void {
   obj.traverse((node) => {
-    if (node instanceof SkinnedMesh) own.add(node.skeleton);
-    if (!(node instanceof Mesh)) return;
+    if (isThreeSkinnedMesh(node)) own.add(node.skeleton);
+    if (!isThreeMesh(node)) return;
     const mat = node.material;
     if (Array.isArray(mat)) {
       node.material = mat.map((item) => cloneMaterialInstance(item, own));
@@ -161,7 +181,7 @@ function cloneEntryMaterials(obj: Object3D, own: Set<{ dispose(): void }>): void
 
 function collectOwnedResources(obj: Object3D, own: Set<{ dispose(): void }>): void {
   obj.traverse((node) => {
-    if (!(node instanceof Mesh)) return;
+    if (!isThreeMesh(node)) return;
     own.add(node.geometry);
     const mat = node.material;
     if (Array.isArray(mat)) {
@@ -472,7 +492,7 @@ export function makeStage(options: StageOptions): Stage {
       };
       for (const [id, entry] of Array.from(entries)) {
         const s = w.slotOf(id);
-        if (s === undefined || !w.has(id, Visual) || ctx.asset.get(s) !== entry.asset) dropEntry(id, entry);
+        if (s === undefined || !w.has(id, Visual) || !w.has(id, Transform) || ctx.asset.get(s) !== entry.asset) dropEntry(id, entry);
       }
       const q = w.query(VISUAL_QUERY);
       for (let i = 0; i < q.count; i += 1) projectOne(ctx, q.entityAt(i), q.slotAt(i));
