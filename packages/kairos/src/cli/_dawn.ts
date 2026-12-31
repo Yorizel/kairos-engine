@@ -1,6 +1,7 @@
 // Internal shared Dawn (`bun-webgpu`) headless WebGPU host: clean rAF shutdown, frame-id tick helper, PNG encoder/unpacker,
 // raw RGB24 extractor for ffmpeg, and Bun GLB DataTexture (PNG/JPG/WebP + EXT_texture_webp) + Meshopt loader (0 DOM!).
 
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -173,6 +174,10 @@ async function decodeViaBunImage(bytes: Uint8Array): Promise<DecodedRgba> {
   return unpackUnfilteredPng(rawBytes);
 }
 
+export async function decodeImageToRgba(bytes: Uint8Array): Promise<DecodedRgba> {
+  return decodeViaBunImage(bytes);
+}
+
 /** Decodes PNG/JPG/WebP bytes to a DataTexture (leaving colorSpace untouched so GLTFLoader assigns sRGB vs linear accurately!). */
 export async function decodeImageToDataTexture(bytes: Uint8Array): Promise<DataTexture> {
   const decoded = await decodeViaBunImage(bytes);
@@ -280,6 +285,26 @@ function isDawnDevice(v: unknown): v is DawnDeviceLike {
   );
 }
 
+const dedupedRoots = new Set<string>();
+
+/** Deduplicates `three` and `pixi.js` imports to the consumer project's `node_modules` (prevents dual-instance bugs under `link:`!). */
+export function installPeerDedupe(entryPath: string): void {
+  const abs = resolve(entryPath);
+  if (dedupedRoots.has(abs)) return;
+  const bunObj: unknown = globalThis.Bun;
+  if (!Predicate.isObject(bunObj) || typeof bunObj.plugin !== "function") return;
+  const req = createRequire(abs);
+  dedupedRoots.add(abs);
+  bunObj.plugin({
+    name: `kairos-peer-dedupe:${abs}`,
+    setup(build: { onResolve(opts: { filter: RegExp }, cb: (args: { path: string }) => { path: string } | undefined): void }): void {
+      build.onResolve({ filter: /^(three|pixi\.js)(\/.*)?$/u }, (args) => {
+        try { return { path: req.resolve(args.path) }; } catch { return undefined; }
+      });
+    },
+  });
+}
+
 function resolveDawnPath(entryPath: string): string | undefined {
   const pkgName = "bun-webgpu";
   for (const base of [resolve(entryPath), join(process.cwd(), "package.json")]) {
@@ -297,8 +322,59 @@ async function loadBunWebGpu(entryPath: string): Promise<unknown> {
   });
 }
 
+export interface RgbaOverlay {
+  readonly rgba: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface FramebufferTarget {
+  readonly bytes: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+  readonly bgra: boolean;
+  readonly bytesPerRow: number;
+}
+
+/** Straight-alpha composites an RGBA8 overlay (e.g. HUD/SVG raster) over a Dawn BGRA/RGBA framebuffer in-place (zero Chrome!). */
+export function compositeRgbaOver(dst: FramebufferTarget, overlay: RgbaOverlay): void {
+  const maxW = Math.min(dst.width, overlay.width);
+  const maxH = Math.min(dst.height, overlay.height);
+  const rOff = dst.bgra ? 2 : 0;
+  const bOff = dst.bgra ? 0 : 2;
+  for (let y = 0; y < maxH; y += 1) {
+    const dRow = y * dst.bytesPerRow;
+    const sRow = y * overlay.width * 4;
+    for (let x = 0; x < maxW; x += 1) {
+      const s = sRow + x * 4;
+      const sa = (overlay.rgba[s + 3] ?? 0) / 255;
+      if (sa <= 0) continue;
+      const d = dRow + x * 4;
+      const inv = 1 - sa;
+      dst.bytes[d + rOff] = Math.round((overlay.rgba[s] ?? 0) * sa + (dst.bytes[d + rOff] ?? 0) * inv);
+      dst.bytes[d + 1] = Math.round((overlay.rgba[s + 1] ?? 0) * sa + (dst.bytes[d + 1] ?? 0) * inv);
+      dst.bytes[d + bOff] = Math.round((overlay.rgba[s + 2] ?? 0) * sa + (dst.bytes[d + bOff] ?? 0) * inv);
+      dst.bytes[d + 3] = 255;
+    }
+  }
+}
+
+/** Rasterizes an SVG string into RGBA8 pixels via ImageMagick (`magick`) + `decodeViaBunImage` without Chrome! */
+export async function rasterizeSvgToRgba(svg: string, width: number, height: number): Promise<DecodedRgba> {
+  const res = spawnSync("magick", ["-background", "none", "-size", `${String(width)}x${String(height)}`, "svg:-", "png32:-"], {
+    input: Buffer.from(svg, "utf8"),
+    maxBuffer: width * height * 4 + 1_048_576,
+  });
+  if (res.status !== 0 || !(res.stdout instanceof Uint8Array) || res.stdout.byteLength === 0) {
+    const errText = res.stderr instanceof Uint8Array ? Buffer.from(res.stderr).toString("utf8").trim() : "magick failed";
+    throw new RangeError(`SVG overlay rasterization failed (requires ImageMagick 'magick'): ${errText}`);
+  }
+  return decodeViaBunImage(new Uint8Array(res.stdout));
+}
+
 export interface DawnHost {
   readonly canvas: HTMLCanvasElement;
+  readonly adapter: GPUAdapter;
   readonly device: GPUDevice;
   readonly width: number;
   readonly height: number;
@@ -308,6 +384,10 @@ export interface DawnHost {
 
 function isCanvasLike(v: unknown): v is HTMLCanvasElement {
   return Predicate.isObject(v) && typeof v.getContext === "function";
+}
+
+function isGpuAdapterLike(v: unknown): v is GPUAdapter {
+  return Predicate.isObject(v) && typeof v.requestDevice === "function";
 }
 
 function isGpuDeviceLike(v: unknown): v is GPUDevice {
@@ -341,7 +421,7 @@ export async function openDawnHost(resolveFrom: string, width: number, height: n
     throw new RangeError("Dawn WebGPU adapter unavailable on this host");
   }
   const adapter: unknown = await gpuNav.gpu.requestAdapter();
-  if (!Predicate.isObject(adapter) || typeof adapter.requestDevice !== "function") {
+  if (!isGpuAdapterLike(adapter)) {
     throw new RangeError("No WebGPU adapter returned by Dawn");
   }
   const rawDevice: unknown = await adapter.requestDevice();
@@ -367,6 +447,7 @@ export async function openDawnHost(resolveFrom: string, width: number, height: n
 
   return {
     canvas: rawCanvas,
+    adapter,
     device,
     width,
     height,

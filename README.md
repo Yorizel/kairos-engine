@@ -21,7 +21,8 @@ Zero adapters, zero barrel `index.ts`, zero codegen, zero plugins padrão embuti
 - [`skills/kairos-look/SKILL.md`](./skills/kairos-look/SKILL.md) — iluminação (`makeLightRig`), Zero UI Slop, orçamento T480 e portão `preview → doctor → shot`
 - [`skills/kairos-model/SKILL.md`](./skills/kairos-model/SKILL.md) — modelagem 3D declarativa (`buildModel`, bevel/lathe/extrude/tube/`mirror`, variação PBR procedural, `sockets` e `kairos preview`)
 - [`skills/kairos-anim/SKILL.md`](./skills/kairos-anim/SKILL.md) — rigs e animações por poses-chave (`defineRig`, `defineClip`, 1 `SkinnedMesh` por superfície, `makeStage` e `kairos preview --clip`)
-- [`skills/kairos-vfx/SKILL.md`](./skills/kairos-vfx/SKILL.md) — VFX em camadas (`makeVfx`, `ribbon`, decals `align: "normal"`, `vfx.warm`) + Sound Design procedural (`makeSoundBank`, `renderSoundPcm`) e `kairos preview --cue`
+- [`skills/kairos-vfx/SKILL.md`](./skills/kairos-vfx/SKILL.md) — VFX em camadas (`makeVfx`, `ribbon`, decals `align: "normal"`, `forces`, `onEnd`, `vfx.warm`) + Sound Design procedural (`makeSoundBank`, `loop`, `renderSoundPcm`) e `kairos preview --cue`
+- [`skills/kairos-2d/SKILL.md`](./skills/kairos-2d/SKILL.md) — backend 2D oficial sobre PixiJS v8 (`createKairos2dRenderer`, `makeStage2d`, `makeCamera2d`, `makeVfx2d`, `makeTilemap2d`) com 0 bytes de Three.js
 
 ## Documentos
 

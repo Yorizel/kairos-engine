@@ -7,7 +7,7 @@ import { Box3, PerspectiveCamera, Scene, Vector3, type Object3D } from "three/we
 import { makeLightRig } from "../client/light.ts";
 import { auditScene, type SceneAuditIssue, type SceneAuditMetrics } from "../testing/scene.ts";
 import { formatGlbInspection, inspectGlb } from "./inspect.ts";
-import { loadGlbHeadless } from "./_dawn.ts";
+import { installPeerDedupe, loadGlbHeadless } from "./_dawn.ts";
 
 export interface DoctorReport {
   readonly ok: boolean;
@@ -78,6 +78,7 @@ async function doctorSceneFn(createScene: () => unknown): Promise<DoctorReport> 
 }
 
 export async function runDoctor(filePath: string): Promise<DoctorReport> {
+  installPeerDedupe(filePath);
   const abs = resolve(filePath);
   if (abs.toLowerCase().endsWith(".glb")) return doctorGlb(abs);
   const mod: unknown = await import(pathToFileURL(abs).href);

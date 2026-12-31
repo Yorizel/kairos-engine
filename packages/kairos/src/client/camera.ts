@@ -2,19 +2,15 @@
 
 import type { PerspectiveCamera } from "three/webgpu";
 import type { Vec3 } from "../protocol/volume.ts";
+import type { InputBasis } from "./input.ts";
+
+export type { InputBasis };
 
 export interface CameraPose {
   readonly position: Vec3;
   readonly target: Vec3;
   readonly up: Vec3;
   readonly fovDeg: number;
-}
-
-export interface InputBasis {
-  readonly forwardX: number;
-  readonly forwardZ: number;
-  readonly rightX: number;
-  readonly rightZ: number;
 }
 
 export interface CameraLayer {

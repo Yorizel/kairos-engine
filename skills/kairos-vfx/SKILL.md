@@ -13,12 +13,12 @@ Combine layered GPU particles/ribbons, Fresnel rim flashes, and tactile layered 
 
 ## Layering Formula
 - **VFX (`makeVfx`):** stack 2–3 contrasting ops per cue:
-  1. **Directional sparks (`burst`):** `cone`, velocity-aligned `stretch`, relative `floor` bounce, HDR `intensity` (`1.5..4`), real per-instance `opacity: [0.9, 0]`.
+  1. **Directional sparks (`burst`):** `cone`, velocity-aligned `stretch`, relative `floor` bounce, HDR `intensity` (`1.5..4`), real per-instance `opacity: [0.9, 0]`, optional `forces` (`point` attractor/repulsor or `vortex`), and bounded depth-1 `onEnd` sub-emitters.
   2. **Ground/impact shape (`mesh`):** `"disc" | "ring" | "arc" | "tube"` or custom `shapes`, with yaw-composed `tilt`, `hold`, and `align: "normal"` for wall/floor decals.
   3. **Motion ribbon (`vfx.ribbon`):** continuous moving-socket trail fading smoothly by `(1 - age/life) * strength`.
   4. **Pre-warm:** call `vfx.warm(renderer, scene, camera, tables)` on startup to avoid first-hit shader hitches.
-- **Sound (`makeSoundBank`):** stack `Whoosh (bandpass pink noise) + Contact (highpass white) + Sub-Thud (driven sine sweep) + FM Ring (metallic/crystalline ratio)` + feedback micro-reverb + master limiter.
-- **Preview:** `kairos preview <file.ts> --cue impact --frames 6 --out vfx.png` (dark + daylight split).
+- **Sound (`makeSoundBank`):** stack `Whoosh (bandpass pink noise) + Contact (highpass white) + Sub-Thud (driven sine sweep) + FM Ring (metallic/crystalline ratio)` + feedback micro-reverb + master limiter. Use `bank.loop(id, { gain, rate })` for continuous engines/wind/thrusters (check `handle.active` and retry after first user gesture if `AudioContext` starts suspended).
+- **Preview (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --cue impact --frames 6 --out vfx.png` (dark + daylight split).
 
 ```ts
 import { PerspectiveCamera, Scene } from "three/webgpu";

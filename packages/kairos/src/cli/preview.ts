@@ -11,7 +11,7 @@ import {
 import { makeLightRig } from "../client/light.ts";
 import { createKairosRenderer } from "../client/renderer.ts";
 import { makeVfx, type VfxOp } from "../client/vfx.ts";
-import { awaitNextFrame, encodePng, loadGlbHeadless, openDawnHost } from "./_dawn.ts";
+import { awaitNextFrame, encodePng, installPeerDedupe, loadGlbHeadless, openDawnHost } from "./_dawn.ts";
 
 export interface PreviewOptions {
   readonly file: string;
@@ -55,7 +55,13 @@ function extractCueTable(raw: unknown): Readonly<Record<string, ReadonlyArray<Vf
   return out;
 }
 
-async function loadPreviewModule(filePath: string): Promise<{ readonly model?: () => Object3D; readonly cues?: Readonly<Record<string, ReadonlyArray<VfxOp>>> }> {
+interface LoadedPreview {
+  readonly model?: () => Object3D;
+  readonly cues?: Readonly<Record<string, ReadonlyArray<VfxOp>>>;
+  readonly view2d?: () => unknown;
+}
+
+async function loadPreviewModule(filePath: string): Promise<LoadedPreview> {
   const abs = resolve(filePath);
   if (abs.toLowerCase().endsWith(".glb")) {
     const glb = await loadGlbHeadless(abs);
@@ -65,6 +71,7 @@ async function loadPreviewModule(filePath: string): Promise<{ readonly model?: (
   const mod: unknown = await import(pathToFileURL(abs).href);
   if (!Predicate.isObject(mod)) throw new RangeError(`Preview file "${filePath}" did not export an object`);
   const modelFn = typeof mod.model === "function" ? mod.model : typeof mod.default === "function" ? mod.default : undefined;
+  const view2dFn = typeof mod.view2d === "function" ? mod.view2d : undefined;
   const cuesObj = extractCueTable(mod.cues);
   return {
     ...(modelFn === undefined
@@ -76,6 +83,7 @@ async function loadPreviewModule(filePath: string): Promise<{ readonly model?: (
             return res;
           },
         }),
+    ...(view2dFn === undefined ? {} : { view2d: () => view2dFn() }),
     ...(cuesObj === undefined ? {} : { cues: cuesObj }),
   };
 }
@@ -217,8 +225,34 @@ function renderModelSheet(r: Awaited<ReturnType<typeof createKairosRenderer>>["r
   return `[kairos preview model] height=${maxY.toFixed(2)}m radius=${radius.toFixed(2)}m out=${outPath}`;
 }
 
+async function runPreview2d(filePath: string, view2d: () => unknown, outPath: string): Promise<string> {
+  const width = 1024;
+  const height = 576;
+  const host = await openDawnHost(filePath, width, height);
+  const { createKairos2dRenderer } = await import("../client-2d/renderer.ts");
+  const { Container } = await import("pixi.js");
+  const kr = await createKairos2dRenderer({ canvas: host.canvas, gpu: { adapter: host.adapter, device: host.device }, width, height, drs: false });
+  try {
+    const built = await Promise.resolve(view2d());
+    if (!(built instanceof Container)) throw new RangeError("view2d() must return a PixiJS Container");
+    kr.render(built);
+    const { bytes, bgra, bytesPerRow } = await host.readPixels();
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, encodePng(bytes, width, height, bgra, bytesPerRow));
+    return `[kairos preview 2d] ${String(width)}x${String(height)} backend=${kr.backend} out=${outPath}`;
+  } finally {
+    kr.dispose();
+    host.close();
+  }
+}
+
 export async function runPreview(opts: PreviewOptions): Promise<string> {
+  installPeerDedupe(opts.file);
   const loaded = await loadPreviewModule(opts.file);
+  const outPath = resolve(opts.out);
+  if (loaded.view2d !== undefined && opts.clip === undefined && opts.cue === undefined) {
+    return runPreview2d(opts.file, loaded.view2d, outPath);
+  }
   const frames = Math.max(2, Math.min(12, Math.floor(opts.frames ?? 6)));
   const width = opts.clip !== undefined || opts.cue !== undefined ? frames * 256 : 1024;
   const height = opts.clip !== undefined || opts.cue !== undefined ? 256 : 1024;
@@ -231,14 +265,13 @@ export async function runPreview(opts: PreviewOptions): Promise<string> {
     const rig = makeLightRig(scene);
     const cam = new PerspectiveCamera(40, 1, 0.05, 200);
     r.autoClear = false;
-    const outPath = resolve(opts.out);
     const msg = await (async () => {
       if (opts.cue !== undefined) {
         const ops = loaded.cues?.[opts.cue];
         if (ops === undefined) throw new RangeError(`Unknown cue "${opts.cue}" in "${opts.file}"`);
         return renderVfxStrip(r, scene, cam, ops, frames);
       }
-      if (loaded.model === undefined) throw new RangeError(`Preview file "${opts.file}" must export model() or be a .glb`);
+      if (loaded.model === undefined) throw new RangeError(`Preview file "${opts.file}" must export model(), view2d(), or be a .glb`);
       const obj = loaded.model();
       scene.add(obj);
       return opts.clip !== undefined ? await renderAnimStrip({ r, scene, cam }, obj, opts.clip, frames) : renderModelSheet(r, scene, cam, obj, outPath);

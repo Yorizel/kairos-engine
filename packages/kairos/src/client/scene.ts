@@ -3,28 +3,50 @@
 
 import { Predicate } from "effect";
 import {
-  Box3, Color, DoubleSide, Group, Mesh, MeshBasicNodeMaterial, Vector3,
-  type AnimationAction, type AnimationClip, type BufferGeometry, type Material,
-  type Node, type Object3D, type Scene, type SkinnedMesh,
+  Box3, Color, Group, Vector3,
+  type AnimationAction, type AnimationClip, type Material,
+  type Mesh, type Node, type Object3D, type Scene, type SkinnedMesh,
 } from "three/webgpu";
-import { abs, dot, float, normalView, positionViewDirection, pow, select, step, uniform } from "three/tsl";
+import { abs, dot, float, normalView, positionViewDirection, pow, uniform } from "three/tsl";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
-import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
+import type { Vec3 } from "../protocol/volume.ts";
 import type { CueQueue } from "../sim/_cues.ts";
 import { Attached, Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
+import type { AnimGraph, AnimGraphInstance, AnimParams } from "./_anim_graph.ts";
+import { makeInstancePool, type InstancePool, type InstancePoolOptions } from "./_instance_pool.ts";
 import {
-  attachGlbClips, geometryForShape, instanceStatic, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,
-  playClipSpec, shapeCacheKey, shapeFillMetric, stepRecoilPivot, type AnimEntryState,
+  attachGlbClips, instanceStatic, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,
+  playClipSpec, stepAnimGraphEntry, stepRecoilPivot, type AnimEntryState,
   type EntityLightCandidate, type FlashSpec, type FlashState, type RecoilSpec, type RecoilState, type StageClipSpec,
 } from "./_scene_anim.ts";
+import {
+  makeVolumeOverlay,
+  type OverlayScale,
+  type OverlayStyle,
+  type VolumeOverlay,
+  type VolumeOverlaySpec,
+} from "./_volume_overlay.ts";
 import type { CameraStack, SpringSpec } from "./camera.ts";
 import type { FxClock } from "./fx-clock.ts";
 import type { SoundBank } from "./sound.ts";
 import type { VfxOp, VfxSystem } from "./vfx.ts";
 
-export { instanceStatic, type FlashSpec, type RecoilSpec, type StageClipSpec };
+export {
+  instanceStatic,
+  makeInstancePool,
+  makeVolumeOverlay,
+  type FlashSpec,
+  type InstancePool,
+  type InstancePoolOptions,
+  type OverlayScale,
+  type OverlayStyle,
+  type RecoilSpec,
+  type StageClipSpec,
+  type VolumeOverlay,
+  type VolumeOverlaySpec,
+};
 export type VisualParam = "scaleX" | "scaleY" | "scaleZ" | "emissive" | "offsetY";
 export interface VisualPose { readonly x: number; readonly y: number; readonly z: number; readonly yaw: number }
 export interface LoadedModel { readonly scene: Object3D; readonly animations: ReadonlyArray<AnimationClip> }
@@ -36,6 +58,8 @@ export interface VisualAsset {
   readonly url?: string;
   readonly height?: number;
   readonly clips?: Readonly<Record<string, ClipSourceSpec>>;
+  /** Optional declarative Animation State Graph (mutually exclusive with `clipOf` on this asset). */
+  readonly graph?: AnimGraph;
   readonly upperBone?: string;
   readonly sockets?: ReadonlyArray<string>;
   readonly shadows?: boolean;
@@ -49,14 +73,21 @@ export interface StageOptions {
   readonly load?: (url: string) => Promise<LoadedModel>;
   readonly onLoadError?: (url: string, error: unknown) => void;
   readonly clipOf?: (world: World, entity: EntityId) => StageClipSpec | undefined;
+  readonly paramsOf?: (world: World, entity: EntityId) => AnimParams;
+  readonly onAnimEvent?: (entity: EntityId, eventId: string) => void;
+  /** Optional floating origin subtracted in f64 before assigning Three.js f32 root positions (prevents jitter in >5km worlds). */
+  readonly origin?: Vec3;
   readonly focusPoint?: () => { readonly x: number; readonly z: number };
   /** Fixed PointLight pool size for VisualAsset.light (default 2 for T480 budget; 2 stage + 2 VFX = 4 total). */
   readonly maxLights?: number;
 }
 
 export interface Stage {
+  readonly origin?: Vec3;
   bind(world: World): void;
   root(entity: EntityId): Object3D | undefined;
+  /** Returns the built or loaded model Object3D inside the entity's pivot (undefined while still loading or unknown). */
+  model(entity: EntityId): Object3D | undefined;
   readonly size: number;
   capture(): void;
   project(alpha: number, dtOf?: (entity: EntityId) => number): void;
@@ -96,6 +127,7 @@ interface StageEntry extends AnimEntryState {
   parent: number;
   baseY: number;
   materials: EmissiveMaterial[];
+  graphInst: AnimGraphInstance | undefined;
 }
 
 const isThreeColor = (v: unknown): v is ThreeColorLike => Predicate.isObject(v) && v.isColor === true && typeof v.setRGB === "function";
@@ -415,7 +447,7 @@ export function makeStage(options: StageOptions): Stage {
       prev: { x: 0, y: 0, z: 0, yaw: 0 }, subMeshes: [], springs: new Map(),
       actions: new Map<string, AnimationAction>(), upperActions: new Map<string, AnimationAction>(), lowerActions: new Map<string, AnimationAction>(),
       mixer: undefined, activeAction: undefined, clipLoop: true, clipPlay: undefined, lowerClip: "",
-      recoil: undefined, flash: undefined, loadError: undefined, parent: 0, baseY: 0, materials: [],
+      recoil: undefined, flash: undefined, loadError: undefined, parent: 0, baseY: 0, materials: [], graphInst: undefined,
     };
     entries.set(id, entry);
     options.scene.add(root);
@@ -490,13 +522,32 @@ export function makeStage(options: StageOptions): Stage {
   function projectDetachedPose(ctx: ProjectContext, entry: StageEntry, slot: ReturnType<World["slotOf"]> & number): void {
     if (entry.parent !== 0) { options.scene.add(entry.root); entry.parent = 0; }
     const p = entry.prev;
-    const ix = p.x + (ctx.x.get(slot) - p.x) * ctx.alpha;
-    const iy = p.y + (ctx.y.get(slot) - p.y) * ctx.alpha;
-    const iz = p.z + (ctx.z.get(slot) - p.z) * ctx.alpha;
+    const orig = options.origin;
+    const ix = p.x + (ctx.x.get(slot) - p.x) * ctx.alpha - (orig?.x ?? 0);
+    const iy = p.y + (ctx.y.get(slot) - p.y) * ctx.alpha - (orig?.y ?? 0);
+    const iz = p.z + (ctx.z.get(slot) - p.z) * ctx.alpha - (orig?.z ?? 0);
     entry.baseY = iy;
     const oy = entry.springs.get("offsetY")?.value ?? 0;
     entry.root.position.set(ix, iy + oy, iz);
     entry.root.rotation.y = lerpYaw(p.yaw, ctx.yaw.get(slot), ctx.alpha);
+  }
+
+  function stepEntryAnimation(ctx: ProjectContext, entry: StageEntry, id: EntityId, assetIdx: number): void {
+    if (entry.mixer === undefined) return;
+    const assetDef = options.assets[assetIdx - 1];
+    const assetId = assetDef?.id ?? `#${String(assetIdx)}`;
+    const dt = ctx.dtOf === undefined ? 0 : ctx.dtOf(id);
+    if (assetDef?.graph !== undefined) {
+      if (options.clipOf?.(ctx.world, id) !== undefined) {
+        throw new RangeError(`Asset "${assetId}" cannot use both VisualAsset.graph and StageOptions.clipOf`);
+      }
+      const onEv = options.onAnimEvent === undefined ? undefined : (evId: string): void => { options.onAnimEvent?.(id, evId); };
+      stepAnimGraphEntry(entry, assetDef.graph, options.paramsOf?.(ctx.world, id) ?? {}, dt, onEv);
+      entry.mixer.update(0);
+      return;
+    }
+    if (options.clipOf !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id), assetId);
+    entry.mixer.update(dt);
   }
 
   function projectOne(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number): void {
@@ -518,17 +569,17 @@ export function makeStage(options: StageOptions): Stage {
       attachEntryToSocket(entry, ctx.attached.parent.get(slot), ctx.attached.socket.get(slot));
     if (!didAttach) projectDetachedPose(ctx, entry, slot);
     pushEntityLight(entry, id, assetIdx, didAttach);
-    const assetId = options.assets[assetIdx - 1]?.id ?? `#${String(assetIdx)}`;
-    if (options.clipOf !== undefined && entry.mixer !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id), assetId);
-    if (entry.mixer !== undefined) entry.mixer.update(ctx.dtOf === undefined ? 0 : ctx.dtOf(id));
+    stepEntryAnimation(ctx, entry, id, assetIdx);
   }
 
   return {
+    ...(options.origin === undefined ? {} : { origin: options.origin }),
     bind(nextWorld: World): void {
       for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
       ref.world = nextWorld;
     },
     root: (id) => entries.get(id)?.root,
+    model: (id) => entries.get(id)?.pivot.children[0],
     get size(): number { return entries.size; },
     capture(): void {
       const w = ref.world;
@@ -562,7 +613,8 @@ export function makeStage(options: StageOptions): Stage {
         if (ctx.asset.get(s) !== 0) projectOne(ctx, q.entityAt(i), s);
       }
       const focus = options.focusPoint?.() ?? { x: 0, z: 0 };
-      lightPool.sync(lightCandidates, focus.x, focus.z);
+      const orig = options.origin;
+      lightPool.sync(lightCandidates, focus.x - (orig?.x ?? 0), focus.z - (orig?.z ?? 0));
     },
     registerSubMesh(entity, subMesh, zoneBit): void {
       if (!Number.isInteger(zoneBit) || zoneBit < 0 || zoneBit > 31) throw new RangeError(`Invalid zoneBit: ${String(zoneBit)}`);
@@ -626,6 +678,8 @@ export interface CuePresenterTargets {
   readonly camera?: CameraStack;
   readonly vfx?: VfxSystem;
   readonly sound?: SoundBank;
+  /** Optional floating origin (defaults to `stage.origin`) subtracted from cue world coordinates before spawning VFX. */
+  readonly origin?: Vec3;
   readonly focusEntity?: () => EntityId | 0;
 }
 
@@ -669,8 +723,11 @@ function runEntityCueAction(
 function runVfxCue(action: Extract<CueVisualAction, { readonly kind: "vfx" }>, cues: CueQueue, index: number, targets: CuePresenterTargets): boolean {
   if (targets.vfx === undefined) return false;
   const srcRoot = targets.stage?.root(cues.sourceAt(index));
+  const orig = targets.origin ?? targets.stage?.origin;
   targets.vfx.play(action.ops, {
-    x: cues.pointXAt(index), y: cues.pointYAt(index), z: cues.pointZAt(index),
+    x: cues.pointXAt(index) - (orig?.x ?? 0),
+    y: cues.pointYAt(index) - (orig?.y ?? 0),
+    z: cues.pointZAt(index) - (orig?.z ?? 0),
     normal: { x: cues.normalXAt(index), y: cues.normalYAt(index), z: cues.normalZAt(index) },
     ...(srcRoot === undefined ? {} : { yaw: srcRoot.rotation.y }),
     ...(action.tint === undefined ? {} : { tint: action.tint }),
@@ -680,9 +737,12 @@ function runVfxCue(action: Extract<CueVisualAction, { readonly kind: "vfx" }>, c
 
 function runSoundCue(action: Extract<CueVisualAction, { readonly kind: "sound" }>, cues: CueQueue, index: number, targets: CuePresenterTargets): boolean {
   if (targets.sound === undefined) return false;
+  const orig = targets.origin ?? targets.stage?.origin;
   targets.sound.play(action.id, {
     ...(action.gain === undefined ? {} : { gain: action.gain }),
-    ...(action.positional === true ? { x: cues.pointXAt(index), y: cues.pointYAt(index), z: cues.pointZAt(index) } : {}),
+    ...(action.positional === true
+      ? { x: cues.pointXAt(index) - (orig?.x ?? 0), y: cues.pointYAt(index) - (orig?.y ?? 0), z: cues.pointZAt(index) - (orig?.z ?? 0) }
+      : {}),
   });
   return true;
 }
@@ -716,145 +776,5 @@ export function makeCuePresenter(table: Readonly<Record<string, ReadonlyArray<Cu
       }
       return applied.count;
     },
-  };
-}
-
-export interface OverlayStyle { readonly color: number; readonly opacity: number; readonly fill?: number; readonly elevationY?: number }
-export interface VolumeOverlaySpec { readonly id: string; readonly shape: VolumeShape; readonly pose: VisualPose; readonly style: OverlayStyle }
-export type OverlayScale = number | { readonly x: number; readonly y: number; readonly z: number };
-
-export interface VolumeOverlay {
-  show(spec: VolumeOverlaySpec): void;
-  setPose(id: string, pose: VisualPose, scale?: OverlayScale): void;
-  setOpacity(id: string, opacity: number): void;
-  setFill(id: string, fill: number): void;
-  setVisible(id: string, visible: boolean): void;
-  hide(id: string): void;
-  clear(): void;
-  dispose(): void;
-  readonly activeCount: number;
-}
-
-const assertUnit = (v: number, label: string): void => {
-  if (!Number.isFinite(v) || v < 0 || v > 1) throw new RangeError(`Invalid overlay ${label}: ${String(v)}`);
-};
-
-function validateOverlayScale(scale: OverlayScale | undefined): void {
-  if (scale === undefined) return;
-  if (typeof scale === "number") {
-    if (!Number.isFinite(scale) || scale <= 0) throw new RangeError(`Invalid overlay scale: ${String(scale)}`);
-    return;
-  }
-  if (!Number.isFinite(scale.x) || !Number.isFinite(scale.y) || !Number.isFinite(scale.z) || scale.x <= 0 || scale.y <= 0 || scale.z <= 0) {
-    throw new RangeError("Invalid overlay scale vector");
-  }
-}
-
-const MAX_OVERLAY_GEOM_CACHE = 64;
-
-function evictUnusedGeoms(geomCache: Map<string, { readonly geom: BufferGeometry; refs: number }>): void {
-  for (const [k, entry] of geomCache) {
-    if (entry.refs !== 0) continue;
-    entry.geom.dispose();
-    geomCache.delete(k);
-    if (geomCache.size < MAX_OVERLAY_GEOM_CACHE) return;
-  }
-}
-
-export function makeVolumeOverlay(scene: Scene): VolumeOverlay {
-  const overlays = new Map<string, { readonly mesh: Mesh; readonly material: MeshBasicNodeMaterial; readonly uOpacity: { value: number }; readonly uFill: { value: number }; readonly key: string; readonly elevationY: number }>();
-  const geomCache = new Map<string, { readonly geom: BufferGeometry; refs: number }>();
-
-  function acquireGeometry(shape: VolumeShape): { readonly key: string; readonly geom: BufferGeometry } {
-    const key = shapeCacheKey(shape);
-    const existing = geomCache.get(key);
-    if (existing !== undefined) { existing.refs += 1; return { key, geom: existing.geom }; }
-    if (geomCache.size >= MAX_OVERLAY_GEOM_CACHE) evictUnusedGeoms(geomCache);
-    const created = geometryForShape(shape);
-    geomCache.set(key, { geom: created, refs: 1 });
-    return { key, geom: created };
-  }
-
-  return {
-    show(spec): void {
-      if (!isValidVolumeShape(spec.shape)) throw new RangeError(`Invalid overlay VolumeShape "${spec.shape.shape}"`);
-      if (!Number.isFinite(spec.pose.x) || !Number.isFinite(spec.pose.y) || !Number.isFinite(spec.pose.z) || !Number.isFinite(spec.pose.yaw)) {
-        throw new RangeError("Overlay pose coordinates must be finite");
-      }
-      assertUnit(spec.style.opacity, "opacity");
-      const fill = spec.style.fill ?? 1;
-      assertUnit(fill, "fill");
-      if (!Number.isInteger(spec.style.color) || spec.style.color < 0 || spec.style.color > 0xffffff) {
-        throw new RangeError(`Invalid overlay color: ${String(spec.style.color)}`);
-      }
-      const elevationY = spec.style.elevationY ?? 0.04;
-      if (!Number.isFinite(elevationY)) throw new RangeError(`Invalid overlay elevationY: ${String(elevationY)}`);
-      this.hide(spec.id);
-      const uOpacity = uniform(spec.style.opacity);
-      const uFill = uniform(fill);
-      const mat = new MeshBasicNodeMaterial({
-        color: spec.style.color,
-        transparent: true,
-        opacity: spec.style.opacity,
-        depthWrite: false,
-        side: DoubleSide,
-        fog: false,
-      });
-      // Single-mesh 0..1 progress fill + outer border rim using local-space shape metric (exact for all 6 VolumeShapes).
-      const metric = shapeFillMetric(spec.shape);
-      const insideFill = step(metric, uFill);
-      const rim = step(float(0.92), metric);
-      mat.opacityNode = select(uFill.greaterThanEqual(0.999), uOpacity, uOpacity.mul(insideFill.mul(0.85).add(rim.mul(0.9)).add(0.15).clamp(0, 1)));
-      const { key, geom } = acquireGeometry(spec.shape);
-      const mesh = new Mesh(geom, mat);
-      mesh.position.set(spec.pose.x, spec.pose.y + elevationY, spec.pose.z);
-      mesh.rotation.y = spec.pose.yaw;
-      mesh.renderOrder = 10;
-      scene.add(mesh);
-      overlays.set(spec.id, { mesh, material: mat, uOpacity, uFill, key, elevationY });
-    },
-    setPose(id, pose, scale): void {
-      if (!Number.isFinite(pose.x) || !Number.isFinite(pose.y) || !Number.isFinite(pose.z) || !Number.isFinite(pose.yaw)) {
-        throw new RangeError("Overlay pose coordinates must be finite");
-      }
-      validateOverlayScale(scale);
-      const existing = overlays.get(id);
-      if (existing === undefined) return;
-      existing.mesh.position.set(pose.x, pose.y + existing.elevationY, pose.z);
-      existing.mesh.rotation.y = pose.yaw;
-      if (scale === undefined) return;
-      if (typeof scale === "number") existing.mesh.scale.set(scale, scale, scale);
-      else existing.mesh.scale.set(scale.x, scale.y, scale.z);
-    },
-    setOpacity(id, opacity): void {
-      assertUnit(opacity, "opacity");
-      const existing = overlays.get(id);
-      if (existing !== undefined) { existing.material.opacity = opacity; existing.uOpacity.value = opacity; }
-    },
-    setFill(id, fill): void {
-      assertUnit(fill, "fill");
-      const existing = overlays.get(id);
-      if (existing !== undefined) existing.uFill.value = fill;
-    },
-    setVisible(id, visible): void {
-      const existing = overlays.get(id);
-      if (existing !== undefined) existing.mesh.visible = visible;
-    },
-    hide(id): void {
-      const existing = overlays.get(id);
-      if (existing === undefined) return;
-      scene.remove(existing.mesh);
-      existing.material.dispose();
-      const cached = geomCache.get(existing.key);
-      if (cached !== undefined && cached.refs > 0) cached.refs -= 1;
-      overlays.delete(id);
-    },
-    clear(): void { for (const id of Array.from(overlays.keys())) this.hide(id); },
-    dispose(): void {
-      this.clear();
-      for (const entry of geomCache.values()) entry.geom.dispose();
-      geomCache.clear();
-    },
-    get activeCount(): number { return overlays.size; },
   };
 }

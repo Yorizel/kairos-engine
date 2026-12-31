@@ -15,7 +15,7 @@ Build rich, silhouette-first 3D models directly in TypeScript with **zero extern
 - **Winding-safe `mirror: "x"`:** mirrors positions, normals, and flips triangle winding (`det = +1`) — never uses negative scale!
 - **Never flat plastic:** add `variation: { amount: 0.14..0.28, scale: 1.5..4, seed }` on `SurfaceSpec` for box-projected procedural PBR colour + roughness micro-grain (shared 128px `DataTexture`).
 - **Model in real metres:** pass `ground: true` to align `minY = 0` and declare named `sockets` (`hand_r`, `mount`, `tip`).
-- **Visual loop:** `kairos preview <file.ts> --out preview.png` (4 views + height ruler + 64px silhouette) → `kairos doctor <file.ts>` (T480 budget check).
+- **Visual loop (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --out preview.png` (4 views + height ruler + 64px silhouette) → `kairos doctor <file.ts>` (T480 budget check).
 
 ```ts
 import { buildModel, type ModelSpec } from "kairos/client/model";

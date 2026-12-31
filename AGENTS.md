@@ -8,7 +8,7 @@ Regras invioláveis de `Yorizel/kairos-engine` (complementa `/home/yorizel/AGENT
 - **Type-checker:** sempre **`effect-tsgo tsrs --noEmit`**. **NUNCA** `tsc`.
 - **Workspaces:** `bun` com `linker = "isolated"` (`bunfig.toml`) e `catalog` no `package.json` raiz.
 - **Hardware local:** GPU **AMD** (nunca assuma NVIDIA/CUDA).
-- **Testes e playtest de agente 100% headless:** ZERO Chrome, ZERO Playwright, ZERO navegador headless, ZERO mocks — agentes validam tudo em código/bot headless com `kairos/testing/*` e `effect@4.2.1`; só o dono abre o navegador (`kairos dev`) para jogar.
+- **🚫 BANIMENTO ABSOLUTO DE CHROME/PLAYWRIGHT/PUPPETEER:** é **PROIBIDO** abrir Chrome, Chromium, Playwright, Puppeteer ou qualquer navegador headless para testes, playtests, Hill-Climb, screenshots, vídeos `.mp4` ou benchmarks! Agentes validam lógica com `bun test` + `kairos/testing/*` + `effect@4.2.1` (ZERO mocks) e 100% do ciclo visual/GPU (3D e 2D) via CLI nativo Dawn sem Chrome: **`kairos preview`**, **`kairos shot` (PNG / `.mp4` + overlay SVG/PNG)**, **`kairos doctor`** e **`kairos bench`**. Só o dono abre o navegador (`kairos dev`) para jogar.
 - **Isolamento:** esta repo mexe apenas em `/home/yorizel/Documents/kairos-engine`.
 
 ## Regras Anti-Bloat

@@ -1,13 +1,31 @@
-// @kairos/oxlint/preset — Shareable Oxlint preset factory for Kairos consumer games (eliminates copy-pasted .oxlintrc.json files!).
+// @kairos/oxlint/preset — Shareable Oxlint preset factory for Kairos consumer games (typed literals compatible with `defineConfig`).
+
+export type OxlintRuleSeverity = "off" | "warn" | "error";
+export type OxlintRuleEntry = OxlintRuleSeverity | [OxlintRuleSeverity, ...unknown[]];
+export type OxlintBuiltinPlugin = "eslint" | "typescript" | "unicorn" | "oxc" | "import" | "promise";
+
+export interface KairosOxlintOverride {
+  files: string[];
+  rules: Record<string, OxlintRuleEntry>;
+}
+
+export interface KairosOxlintConfig {
+  plugins: OxlintBuiltinPlugin[];
+  jsPlugins: Array<{ name: string; specifier: string }>;
+  categories: Record<"correctness" | "suspicious" | "perf", OxlintRuleSeverity>;
+  ignorePatterns: string[];
+  rules: Record<string, OxlintRuleEntry>;
+  overrides: KairosOxlintOverride[];
+}
 
 export interface KairosOxlintPresetOptions {
   readonly pluginSpecifier?: string;
   readonly strict?: boolean;
 }
 
-export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}) {
+export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}): KairosOxlintConfig {
   const pluginSpecifier = options.pluginSpecifier ?? "@kairos/oxlint/plugin";
-  const strictRules = options.strict === true
+  const strictRules: Record<string, OxlintRuleEntry> = options.strict === true
     ? {
         "kairos/no-boxed-let": "error",
         "kairos/no-window-index": "error",
@@ -56,8 +74,12 @@ export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}
           "no-restricted-imports": [
             "error",
             {
-              paths: ["three", "vite", "fs", "path", "os", "crypto"],
-              patterns: ["node:*", "three/*", "../sim/*", "../client/*", "../cli/*", "kairos/sim/*", "kairos/client/*", "kairos/cli/*"],
+              paths: ["three", "pixi.js", "vite", "fs", "path", "os", "crypto"],
+              patterns: [
+                "node:*", "three/*", "pixi.js/*",
+                "../sim/*", "../client/*", "../client-2d/*", "../cli/*",
+                "kairos/sim/*", "kairos/client/*", "kairos/client-2d/*", "kairos/cli/*",
+              ],
             },
           ],
           "kairos/no-nondeterministic-sim": "error",
@@ -70,8 +92,12 @@ export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}
           "no-restricted-imports": [
             "error",
             {
-              paths: ["three", "vite", "fs", "path", "os", "crypto"],
-              patterns: ["node:*", "three/*", "../client/*", "../cli/*", "kairos/client/*", "kairos/cli/*"],
+              paths: ["three", "pixi.js", "vite", "fs", "path", "os", "crypto"],
+              patterns: [
+                "node:*", "three/*", "pixi.js/*",
+                "../client/*", "../client-2d/*", "../cli/*",
+                "kairos/client/*", "kairos/client-2d/*", "kairos/cli/*",
+              ],
             },
           ],
           "kairos/no-nondeterministic-sim": "error",

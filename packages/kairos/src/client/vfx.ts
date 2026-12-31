@@ -9,7 +9,6 @@ import {
   Color,
   CylinderGeometry,
   DoubleSide,
-  DynamicDrawUsage,
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
@@ -20,6 +19,7 @@ import {
   PointLight,
   Quaternion,
   RingGeometry,
+  StaticDrawUsage,
   Vector3,
   type Material,
   type PerspectiveCamera,
@@ -48,39 +48,61 @@ interface VfxLook {
   readonly life: number;
 }
 
+export interface VfxForce {
+  readonly kind: "point" | "vortex";
+  /** Position relative to the burst spawn point (negative strength repels!). */
+  readonly at: Vec3;
+  readonly strength: number;
+  readonly radius: number;
+}
+
+export type VfxMeshOp = VfxLook & {
+  readonly kind: "mesh";
+  readonly geo: VfxMeshGeo;
+  readonly radius: number;
+  readonly grow: VfxCurve;
+  readonly height?: VfxCurve;
+  readonly spin?: number;
+  readonly tilt?: number;
+  readonly hold?: number;
+  readonly align?: "up" | "normal";
+};
+
+export type VfxLightOp = {
+  readonly kind: "light";
+  readonly color: number | "tint";
+  readonly intensity: number;
+  readonly range: number;
+  readonly yOffset?: number;
+  readonly life: number;
+};
+
+export type VfxBurstBaseOp = VfxLook & {
+  readonly kind: "burst";
+  readonly count: number;
+  readonly speed: number;
+  readonly size: VfxCurve;
+  readonly up?: number;
+  readonly gravity?: number;
+  readonly drag?: number;
+  readonly cone?: number;
+  readonly stretch?: number;
+  /** Ground bounce offset relative to spawn Y (e.g., 0 bounces at spawn height, -1 bounces 1m below spawn). */
+  readonly floor?: number;
+  /** Optional point/vortex attractors or repulsors (negative strength repels) relative to spawn position. */
+  readonly forces?: ReadonlyArray<VfxForce>;
+};
+
+/** Leaf VFX operation without nested `onEnd` (guarantees max sub-emitter depth = 1 by construction). */
+export type VfxLeafOp = VfxBurstBaseOp | VfxMeshOp | VfxLightOp;
+
 export type VfxOp =
-  | (VfxLook & {
-      readonly kind: "burst";
-      readonly count: number;
-      readonly speed: number;
-      readonly size: VfxCurve;
-      readonly up?: number;
-      readonly gravity?: number;
-      readonly drag?: number;
-      readonly cone?: number;
-      readonly stretch?: number;
-      /** Ground bounce offset relative to spawn Y (e.g., 0 bounces at spawn height, -1 bounces 1m below spawn). */
-      readonly floor?: number;
+  | (VfxBurstBaseOp & {
+      /** Optional bounded sub-emitter ops fired when a particle expires naturally (never on clear or eviction). */
+      readonly onEnd?: ReadonlyArray<VfxLeafOp>;
     })
-  | (VfxLook & {
-      readonly kind: "mesh";
-      readonly geo: VfxMeshGeo;
-      readonly radius: number;
-      readonly grow: VfxCurve;
-      readonly height?: VfxCurve;
-      readonly spin?: number;
-      readonly tilt?: number;
-      readonly hold?: number;
-      readonly align?: "up" | "normal";
-    })
-  | {
-      readonly kind: "light";
-      readonly color: number | "tint";
-      readonly intensity: number;
-      readonly range: number;
-      readonly yOffset?: number;
-      readonly life: number;
-    };
+  | VfxMeshOp
+  | VfxLightOp;
 
 export interface VfxAt {
   readonly x: number;
@@ -112,6 +134,9 @@ export interface VfxRibbonSpec {
 
 export interface VfxRibbon {
   step(a: Vec3, b: Vec3, strength: number, dtSec: number): void;
+  /** Starts a clean break so the next stroke does not bridge from the previous stroke while older samples keep fading. */
+  cut(): void;
+  shiftOrigin(dx: number, dy: number, dz: number): void;
   clear(): void;
   dispose(): void;
   readonly pointCount: number;
@@ -124,6 +149,8 @@ export interface VfxOptions {
   readonly capacityPerBatch?: number;
   /** Fixed PointLight pool size (default 2 for Intel UHD 620 / low-end GPU efficiency). */
   readonly maxLights?: number;
+  /** Optional floating origin subtracted from ECS Transform positions inside `stepTrails`. */
+  readonly origin?: Vec3;
   readonly seed?: number;
 }
 
@@ -131,11 +158,26 @@ export interface VfxSystem {
   play(ops: ReadonlyArray<VfxOp>, at: VfxAt): void;
   step(dtSec: number, camera: PerspectiveCamera): void;
   stepTrails(world: World, dtSec: number, rules: ReadonlyArray<VfxTrailRule>): void;
+  /** Shifts all live particles, attractors, ribbons, and VFX PointLights by `(dx, dy, dz)` when a floating origin rebases. */
+  shiftOrigin(dx: number, dy: number, dz: number): void;
   ribbon(spec: VfxRibbonSpec): VfxRibbon;
   warm(renderer: WebGPURenderer, scene: Scene, camera: PerspectiveCamera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
   readonly live: number;
   clear(): void;
   dispose(): void;
+}
+
+interface ResolvedForce {
+  readonly kind: "point" | "vortex";
+  x: number; y: number; z: number;
+  readonly strength: number;
+  readonly radiusSq: number;
+}
+
+interface PendingSubEmit {
+  readonly ops: ReadonlyArray<VfxLeafOp>;
+  readonly x: number; readonly y: number; readonly z: number;
+  readonly tint: number;
 }
 
 interface Particle {
@@ -148,9 +190,12 @@ interface Particle {
   readonly a0: number; readonly a1: number;
   readonly spin: number; readonly tilt: number; readonly hold: number;
   readonly gravity: number; readonly drag: number;
-  readonly stretch: number; readonly floor: number | undefined;
+  readonly stretch: number; floor: number | undefined;
   readonly nx: number; readonly ny: number; readonly nz: number;
   readonly alignNormal: boolean; readonly billboard: boolean;
+  readonly forces: ReadonlyArray<ResolvedForce> | undefined;
+  readonly onEnd: ReadonlyArray<VfxLeafOp> | undefined;
+  readonly tint: number;
 }
 
 interface VfxBatch {
@@ -217,7 +262,22 @@ function validateVfxLook(op: VfxLook, textures: Readonly<Record<string, Texture>
   assertFinite(op.yOffset, "yOffset");
 }
 
-function validateVfxOp(op: VfxOp, textures: Readonly<Record<string, Texture>>, shapes: Readonly<Record<string, BufferGeometry>>): void {
+const MAX_SUB_EMITS_PER_STEP = 32;
+const MAX_FORCE_DV = 40;
+
+function validateBurstForcesAndSub(op: Extract<VfxOp, { readonly kind: "burst" }>, textures: Readonly<Record<string, Texture>>, shapes: Readonly<Record<string, BufferGeometry>>, depth: number): void {
+  for (const f of op.forces ?? []) {
+    assertFinite(f.at.x, "force.at.x"); assertFinite(f.at.y, "force.at.y"); assertFinite(f.at.z, "force.at.z");
+    assertFinite(f.strength, "force.strength");
+    assertPositiveFinite(f.radius, "force.radius");
+  }
+  if (op.onEnd !== undefined) {
+    if (depth > 0) throw new RangeError("VFX onEnd sub-emitters cannot nest deeper than depth 1");
+    for (const sub of op.onEnd) validateVfxOp(sub, textures, shapes, depth + 1);
+  }
+}
+
+function validateVfxOp(op: VfxOp, textures: Readonly<Record<string, Texture>>, shapes: Readonly<Record<string, BufferGeometry>>, depth = 0): void {
   assertPositiveFinite(op.life, "life");
   if (op.kind === "light") {
     assertFinite(op.intensity, "light.intensity");
@@ -248,6 +308,7 @@ function validateVfxOp(op: VfxOp, textures: Readonly<Record<string, Texture>>, s
   assertFinite(op.cone, "burst.cone");
   assertFinite(op.stretch, "burst.stretch");
   assertFinite(op.floor, "burst.floor");
+  validateBurstForcesAndSub(op, textures, shapes, depth);
 }
 
 function computeConeVelocity(normal: Vec3 | undefined, cone: number, spd: number, rnd: () => number, sc: VfxScratch): { readonly vx: number; readonly vy: number; readonly vz: number } {
@@ -295,12 +356,39 @@ function orientParticle(p: Particle, s: number, t: number, camera: PerspectiveCa
   sc.scl.set(s, p.h0 + (p.h1 - p.h0) * t, s);
 }
 
-function stepBatch(batch: VfxBatch, dt: number, camera: PerspectiveCamera, sc: VfxScratch): void {
+function applyParticleForces(p: Particle, dt: number): void {
+  if (p.forces === undefined) return;
+  for (const f of p.forces) {
+    const dx = f.x - p.x; const dy = f.y - p.y; const dz = f.z - p.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > f.radiusSq) continue;
+    const dist = Math.sqrt(d2 + 0.04); // soften near d=0 to prevent singularity explosions!
+    const falloff = 1 - Math.sqrt(d2 / f.radiusSq);
+    const mag = Math.max(-MAX_FORCE_DV, Math.min(MAX_FORCE_DV, f.strength * falloff * dt));
+    if (f.kind === "point") {
+      p.vx += (dx / dist) * mag;
+      p.vy += (dy / dist) * mag;
+      p.vz += (dz / dist) * mag;
+    } else {
+      // Vortex: tangential swirl around Y + gentle inward pull!
+      const hd = Math.hypot(dx, dz) + 0.08;
+      p.vx += (-dz / hd) * mag + (dx / dist) * mag * 0.3;
+      p.vz += (dx / hd) * mag + (dz / dist) * mag * 0.3;
+    }
+  }
+}
+
+function stepBatch(batch: VfxBatch, dt: number, camera: PerspectiveCamera, sc: VfxScratch, subQueue: PendingSubEmit[]): void {
   const { mesh, live, opacityAttr } = batch;
   const cursor = { write: 0 };
   for (const p of live) {
     p.age += dt;
-    if (p.age >= p.life) continue;
+    if (p.age >= p.life) {
+      if (p.onEnd !== undefined && subQueue.length < MAX_SUB_EMITS_PER_STEP) {
+        subQueue.push({ ops: p.onEnd, x: p.x, y: p.y, z: p.z, tint: p.tint });
+      }
+      continue;
+    }
     const k = Math.exp(-p.drag * dt);
     const t = p.age / p.life;
     const s = p.s0 + (p.s1 - p.s0) * t;
@@ -309,6 +397,7 @@ function stepBatch(batch: VfxBatch, dt: number, camera: PerspectiveCamera, sc: V
     p.vx *= k;
     p.vz *= k;
     p.vy = p.vy * k - p.gravity * dt;
+    applyParticleForces(p, dt);
     p.x += p.vx * dt;
     p.y += p.vy * dt;
     p.z += p.vz * dt;
@@ -348,6 +437,7 @@ interface RibbonSample {
   bx: number; by: number; bz: number;
   strength: number;
   age: number;
+  broken: boolean;
 }
 
 function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon) => void): VfxRibbon {
@@ -358,23 +448,16 @@ function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon)
   const uvs = new Float32Array(maxPts * 2 * 2);
   const strengths = new Float32Array(maxPts * 2);
   const indices = new Uint16Array((maxPts - 1) * 6);
-  for (let i = 0; i < maxPts - 1; i += 1) {
-    const v = i * 2;
-    const o = i * 6;
-    indices[o] = v; indices[o + 1] = v + 1; indices[o + 2] = v + 2;
-    indices[o + 3] = v + 1; indices[o + 4] = v + 3; indices[o + 5] = v + 2;
-  }
   const geo = new BufferGeometry();
+  // Keep StaticDrawUsage (default) so WebGPURenderer uploads ONLY when `needsUpdate = true` (never full-buffer every idle frame on T480!).
   const posAttr = new BufferAttribute(positions, 3);
-  posAttr.setUsage(DynamicDrawUsage);
   const uvAttr = new BufferAttribute(uvs, 2);
-  uvAttr.setUsage(DynamicDrawUsage);
   const strAttr = new BufferAttribute(strengths, 1);
-  strAttr.setUsage(DynamicDrawUsage);
+  const idxAttr = new BufferAttribute(indices, 1);
   geo.setAttribute("position", posAttr);
   geo.setAttribute("uv", uvAttr);
   geo.setAttribute("aStrength", strAttr);
-  geo.setIndex(new BufferAttribute(indices, 1));
+  geo.setIndex(idxAttr);
   geo.setDrawRange(0, 0);
 
   const ownedMat = spec.material === undefined;
@@ -387,18 +470,19 @@ function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon)
       side: DoubleSide,
       blending: spec.blend === "normal" ? NormalBlending : AdditiveBlending,
     });
-    // Fade smoothly by age (1 - uv.x) * per-sample strength!
     m.opacityNode = float(1).sub(uv().x).mul(attribute("aStrength")).clamp(0, 1);
     return m;
   })();
   const mesh = new Mesh(geo, mat);
   mesh.frustumCulled = false;
+  mesh.visible = false; // never issue a WebGPU draw call with index count 0!
   scene.add(mesh);
 
   const samples: RibbonSample[] = [];
+  const cutState = { pending: false };
   function syncGeo(): void {
     const n = samples.length;
-    if (n < 2) { geo.setDrawRange(0, 0); return; }
+    if (n < 2) { geo.setDrawRange(0, 0); mesh.visible = false; return; }
     for (let i = 0; i < n; i += 1) {
       const s = samples[i];
       if (s === undefined) continue;
@@ -407,15 +491,24 @@ function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon)
       positions[pOff + 3] = s.bx; positions[pOff + 4] = s.by; positions[pOff + 5] = s.bz;
       const u = Math.min(1, s.age / spec.life);
       const uvOff = i * 4;
-      uvs[uvOff] = u; uvs[uvOff + 1] = 0;
-      uvs[uvOff + 2] = u; uvs[uvOff + 3] = 1;
+      uvs[uvOff] = u; uvs[uvOff + 1] = 0; uvs[uvOff + 2] = u; uvs[uvOff + 3] = 1;
       strengths[i * 2] = s.strength;
       strengths[i * 2 + 1] = s.strength;
+    }
+    const idxCursor = { count: 0 };
+    for (let i = 0; i < n - 1; i += 1) {
+      if (samples[i + 1]?.broken === true) continue; // skip bridge across cut()!
+      const v = i * 2; const o = idxCursor.count;
+      indices[o] = v; indices[o + 1] = v + 1; indices[o + 2] = v + 2;
+      indices[o + 3] = v + 1; indices[o + 4] = v + 3; indices[o + 5] = v + 2;
+      idxCursor.count += 6;
     }
     posAttr.needsUpdate = true;
     uvAttr.needsUpdate = true;
     strAttr.needsUpdate = true;
-    geo.setDrawRange(0, (n - 1) * 6);
+    idxAttr.needsUpdate = true;
+    geo.setDrawRange(0, idxCursor.count);
+    mesh.visible = idxCursor.count > 0;
   }
 
   const handle: VfxRibbon = {
@@ -431,18 +524,22 @@ function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon)
       const clampedStr = Number.isFinite(strength) ? Math.max(0, Math.min(1, strength)) : 0;
       if (clampedStr > 0.01) {
         const last = samples[samples.length - 1];
-        const mx = (a.x + b.x) * 0.5;
-        const my = (a.y + b.y) * 0.5;
-        const mz = (a.z + b.z) * 0.5;
-        const movedSq = last === undefined ? Infinity : ((last.ax + last.bx) * 0.5 - mx) ** 2 + ((last.ay + last.by) * 0.5 - my) ** 2 + ((last.az + last.bz) * 0.5 - mz) ** 2;
+        const mx = (a.x + b.x) * 0.5; const my = (a.y + b.y) * 0.5; const mz = (a.z + b.z) * 0.5;
+        const movedSq = last === undefined || cutState.pending ? Infinity : ((last.ax + last.bx) * 0.5 - mx) ** 2 + ((last.ay + last.by) * 0.5 - my) ** 2 + ((last.az + last.bz) * 0.5 - mz) ** 2;
         if (movedSq >= minStepSq) {
           if (samples.length >= maxPts) samples.shift();
-          samples.push({ ax: a.x, ay: a.y, az: a.z, bx: b.x, by: b.y, bz: b.z, strength: clampedStr, age: 0 });
+          samples.push({ ax: a.x, ay: a.y, az: a.z, bx: b.x, by: b.y, bz: b.z, strength: clampedStr, age: 0, broken: cutState.pending });
+          cutState.pending = false;
         }
       }
       syncGeo();
     },
-    clear(): void { samples.length = 0; geo.setDrawRange(0, 0); },
+    cut(): void { cutState.pending = true; },
+    shiftOrigin(dx, dy, dz): void {
+      for (const s of samples) { s.ax += dx; s.ay += dy; s.az += dz; s.bx += dx; s.by += dy; s.bz += dz; }
+      syncGeo();
+    },
+    clear(): void { samples.length = 0; cutState.pending = false; geo.setDrawRange(0, 0); mesh.visible = false; },
     dispose(): void {
       onDispose(handle);
       scene.remove(mesh);
@@ -452,6 +549,13 @@ function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon)
   };
   return handle;
 }
+
+function resolveForces(forces: ReadonlyArray<VfxForce> | undefined, atX: number, py: number, atZ: number): ReadonlyArray<ResolvedForce> | undefined {
+  if (forces === undefined || forces.length === 0) return undefined;
+  return forces.map((f) => ({ kind: f.kind, x: atX + f.at.x, y: py + f.at.y, z: atZ + f.at.z, strength: f.strength, radiusSq: f.radius * f.radius }));
+}
+
+const DEFAULT_NORMAL: Vec3 = { x: 0, y: 1, z: 0 };
 
 export function makeVfx(options: VfxOptions): VfxSystem {
   const cap = options.capacityPerBatch ?? 256;
@@ -485,7 +589,6 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     const map = tex === undefined ? undefined : textures[tex];
     const isNormal = blend === "normal";
     const opacityAttr = new InstancedBufferAttribute(new Float32Array(cap), 1);
-    opacityAttr.setUsage(DynamicDrawUsage);
     const material = new MeshBasicNodeMaterial({
       transparent: true,
       depthWrite: false,
@@ -497,8 +600,11 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     material.opacityNode = instancedBufferAttribute(opacityAttr);
     const { geometry, owned } = makeUnitGeometry(geo, shapes);
     const mesh = new InstancedMesh(geometry, material, cap);
-    mesh.instanceMatrix.setUsage(DynamicDrawUsage);
+    // Explicitly force StaticDrawUsage because InstancedMesh defaults to DynamicDrawUsage, which WebGPURenderer re-uploads every idle frame!
+    mesh.instanceMatrix.setUsage(StaticDrawUsage);
+    opacityAttr.setUsage(StaticDrawUsage);
     mesh.setColorAt(0, sc.col.set(0));
+    mesh.instanceColor?.setUsage(StaticDrawUsage);
     mesh.count = 0;
     mesh.frustumCulled = false;
     options.scene.add(mesh);
@@ -513,6 +619,12 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     batch.live.push({ ...p, r: sc.col.r * intensity, g: sc.col.g * intensity, b: sc.col.b * intensity, age: 0 });
   }
 
+  function sampleBurstVel(op: Extract<VfxOp, { readonly kind: "burst" }>, at: VfxAt, spd: number): { readonly vx: number; readonly vy: number; readonly vz: number } {
+    if (op.cone !== undefined) return computeConeVelocity(at.normal, op.cone, spd, rnd, sc);
+    const angle = rnd() * Math.PI * 2;
+    return { vx: Math.cos(angle) * spd, vy: (op.up ?? 0) * (0.5 + rnd()), vz: Math.sin(angle) * spd };
+  }
+
   function emitBurst(op: Extract<VfxOp, { readonly kind: "burst" }>, at: VfxAt, color: number): void {
     const batch = batchFor("quad", op.tex, op.blend ?? "additive");
     const count = Math.max(0, Math.floor(op.count));
@@ -521,22 +633,21 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     const a0 = op.opacity?.[0] ?? (op.blend === "normal" ? 0.85 : 1);
     const a1 = op.opacity?.[1] ?? 0;
     const absFloor = op.floor === undefined ? undefined : py + op.floor;
+    const resolvedForces = resolveForces(op.forces, at.x, py, at.z);
+    const tint = at.tint ?? color;
+    const grav = op.gravity ?? 0;
+    const drag = op.drag ?? 0;
+    const stretch = op.stretch ?? 0;
     for (let i = 0; i < count; i += 1) {
-      const spd = op.speed * (0.45 + rnd() * 0.8);
-      const vel =
-        op.cone !== undefined
-          ? computeConeVelocity(at.normal, op.cone, spd, rnd, sc)
-          : (() => {
-              const angle = rnd() * Math.PI * 2;
-              return { vx: Math.cos(angle) * spd, vy: (op.up ?? 0) * (0.5 + rnd()), vz: Math.sin(angle) * spd };
-            })();
+      const vel = sampleBurstVel(op, at, op.speed * (0.45 + rnd() * 0.8));
       pushParticle(
         batch,
         {
           x: at.x, y: py, z: at.z, vx: vel.vx, vy: vel.vy, vz: vel.vz, yaw: 0, spinAngle: 0,
           life: op.life * (0.7 + rnd() * 0.6), s0: op.size[0], s1: op.size[1], h0: 1, h1: 1, a0, a1,
-          spin: 0, tilt: 0, hold: 0, gravity: op.gravity ?? 0, drag: op.drag ?? 0,
-          stretch: op.stretch ?? 0, floor: absFloor, nx: 0, ny: 1, nz: 0, alignNormal: false, billboard: true,
+          spin: 0, tilt: 0, hold: 0, gravity: grav, drag,
+          stretch, floor: absFloor, nx: 0, ny: 1, nz: 0, alignNormal: false, billboard: true,
+          forces: resolvedForces, onEnd: op.onEnd, tint,
         },
         color,
         intensity,
@@ -545,18 +656,19 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   }
 
   function emitMesh(op: Extract<VfxOp, { readonly kind: "mesh" }>, at: VfxAt, color: number): void {
-    const a0 = op.opacity?.[0] ?? (op.blend === "normal" ? 0.85 : 1);
-    const a1 = op.opacity?.[1] ?? 0;
-    const h = op.height ?? [1, 1];
-    const n = at.normal ?? { x: 0, y: 1, z: 0 };
+    const blend = op.blend ?? "additive";
+    const [a0, a1] = op.opacity ?? [blend === "normal" ? 0.85 : 1, 0];
+    const [h0, h1] = op.height ?? [1, 1];
+    const n = at.normal ?? DEFAULT_NORMAL;
     pushParticle(
-      batchFor(op.geo, op.tex, op.blend ?? "additive"),
+      batchFor(op.geo, op.tex, blend),
       {
         x: at.x, y: at.y + (op.yOffset ?? 0), z: at.z, vx: 0, vy: 0, vz: 0, yaw: at.yaw ?? 0, spinAngle: 0,
         life: op.life, s0: op.grow[0] * op.radius, s1: op.grow[1] * op.radius,
-        h0: h[0], h1: h[1], a0, a1, spin: op.spin ?? 0, tilt: op.tilt ?? 0,
+        h0, h1, a0, a1, spin: op.spin ?? 0, tilt: op.tilt ?? 0,
         hold: Math.max(0, Math.min(0.95, op.hold ?? 0)), gravity: 0, drag: 0, stretch: 0, floor: undefined,
         nx: n.x, ny: n.y, nz: n.z, alignNormal: op.align === "normal", billboard: false,
+        forces: undefined, onEnd: undefined, tint: at.tint ?? color,
       },
       color,
       op.intensity ?? 1,
@@ -589,6 +701,10 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     for (const op of ops) emitOneOp(op, at);
   }
 
+  function trailOrigin(): { readonly ox: number; readonly oy: number; readonly oz: number } {
+    return { ox: options.origin?.x ?? 0, oy: options.origin?.y ?? 0, oz: options.origin?.z ?? 0 };
+  }
+
   function stepOneTrailRule(
     world: World,
     dt: number,
@@ -601,6 +717,8 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     const perEntity = existingMap ?? new Map<EntityId, number>();
     if (existingMap === undefined) trailTimers.set(rule, perEntity);
     const activeEntities = new Set<EntityId>();
+    const { ox, oy, oz } = trailOrigin();
+    const yOff = rule.yOffset ?? 0;
     const q = world.query({ all: rule.component === undefined ? [Transform] : [Transform, rule.component] });
     for (let i = 0; i < q.count; i += 1) {
       const ent = q.entityAt(i);
@@ -612,7 +730,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       perEntity.set(ent, next - Math.floor(next / rule.everySec) * rule.everySec);
       const s = q.slotAt(i);
       const tint = typeof rule.tint === "function" ? rule.tint(world, ent) : (rule.tint ?? 0xffffff);
-      const at = { x: cols.x.get(s), y: cols.y.get(s) + (rule.yOffset ?? 0), z: cols.z.get(s), yaw: cols.yaw.get(s), tint };
+      const at = { x: cols.x.get(s) - ox, y: cols.y.get(s) - oy + yOff, z: cols.z.get(s) - oz, yaw: cols.yaw.get(s), tint };
       for (let f = 0; f < fires; f += 1) playOps(rule.ops, at);
     }
     for (const ent of Array.from(perEntity.keys())) {
@@ -624,7 +742,12 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     play: playOps,
     step(dtSec, camera): void {
       const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
-      for (const batch of batches.values()) stepBatch(batch, dt, camera, sc);
+      const subQueue: PendingSubEmit[] = [];
+      for (const batch of batches.values()) stepBatch(batch, dt, camera, sc, subQueue);
+      // Flush queued onEnd sub-emitters AFTER all batches finish stepping (never during stepBatch!).
+      for (const item of subQueue) {
+        for (const op of item.ops) emitOneOp(op, { x: item.x, y: item.y, z: item.z, tint: item.tint });
+      }
       for (const slot of lights) {
         slot.age += dt;
         slot.light.intensity = slot.peak * Math.max(0, 1 - slot.age / slot.life);
@@ -636,17 +759,46 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       const cols = { x: world.read(Transform.fields.x), y: world.read(Transform.fields.y), z: world.read(Transform.fields.z), yaw: world.read(Transform.fields.yaw) };
       for (const rule of rules) stepOneTrailRule(world, dt, rule, cols);
     },
+    shiftOrigin(dx, dy, dz): void {
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) return;
+      const shiftedForces = new Set<ResolvedForce>();
+      const shiftForces = (forces: ReadonlyArray<ResolvedForce> | undefined): void => {
+        for (const f of forces ?? []) {
+          if (shiftedForces.has(f)) continue;
+          shiftedForces.add(f);
+          f.x += dx; f.y += dy; f.z += dz;
+        }
+      };
+      for (const batch of batches.values()) {
+        for (const p of batch.live) {
+          p.x += dx; p.y += dy; p.z += dz;
+          if (p.floor !== undefined) p.floor += dy;
+          shiftForces(p.forces);
+        }
+      }
+      for (const r of ribbons) r.shiftOrigin(dx, dy, dz);
+      for (const slot of lights) {
+        slot.light.position.x += dx; slot.light.position.y += dy; slot.light.position.z += dz;
+      }
+    },
     ribbon(spec): VfxRibbon {
       const r = makeRibbon(options.scene, spec, (dropped) => { ribbons.delete(dropped); });
       ribbons.add(r);
       return r;
     },
     async warm(renderer, scene, camera, tables): Promise<void> {
+      const warmOp = (op: VfxOp): void => {
+        if (op.kind === "burst") {
+          batchFor("quad", op.tex, op.blend ?? "additive");
+          for (const sub of op.onEnd ?? []) warmOp(sub);
+        } else if (op.kind === "mesh") {
+          batchFor(op.geo, op.tex, op.blend ?? "additive");
+        }
+      };
       for (const ops of tables) {
         for (const op of ops) {
           validateVfxOp(op, textures, shapes);
-          if (op.kind === "burst") batchFor("quad", op.tex, op.blend ?? "additive");
-          else if (op.kind === "mesh") batchFor(op.geo, op.tex, op.blend ?? "additive");
+          warmOp(op);
         }
       }
       if (typeof renderer.compileAsync === "function") await renderer.compileAsync(scene, camera);

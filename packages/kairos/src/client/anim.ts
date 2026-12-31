@@ -20,6 +20,19 @@ import {
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { buildPartGeometries, buildSurfaceMaterial, type ModelPart, type SurfaceSpec, type Vec3Tuple } from "./model.ts";
+export {
+  defineAnimGraph,
+  type AnimEventSpec,
+  type AnimGraph,
+  type AnimGraphInstance,
+  type AnimGraphSpec,
+  type AnimParams,
+  type AnimParamValue,
+  type AnimStateMotion,
+  type AnimTransitionSpec,
+  type Blend1dPoint,
+  type Blend2dPoint,
+} from "./_anim_graph.ts";
 
 export interface JointSpec {
   readonly name: string;

@@ -59,6 +59,8 @@ export type SoundDef = LayeredSoundDef | UrlSoundDef;
 
 export interface SoundPlayOptions {
   readonly gain?: number;
+  /** Optional playback rate multiplier per call (e.g., pentatonic scales/melodies without duplicating sound defs). */
+  readonly rate?: number;
   readonly x?: number;
   readonly y?: number;
   readonly z?: number;
@@ -73,10 +75,26 @@ export interface SoundBankOptions {
   readonly onLoadError?: (url: string, error: unknown) => void;
 }
 
+export interface SoundLoopOptions {
+  readonly gain?: number;
+  readonly rate?: number;
+  readonly x?: number;
+  readonly y?: number;
+  readonly z?: number;
+}
+
+export interface SoundLoopHandle {
+  readonly active: boolean;
+  set(opts: SoundLoopOptions): void;
+  stop(fadeSec?: number): void;
+}
+
 export interface SoundBank {
   readonly output: GainNode | undefined;
   readonly activeVoices: number;
   play(id: string, opts?: SoundPlayOptions): void;
+  /** Starts a continuous looping voice (engines, thrusters, wind, ambiance) with smooth gain & rate modulation. */
+  loop(id: string, opts?: SoundLoopOptions): SoundLoopHandle;
   setListener(pos: Vec3, forward: Vec3): void;
   dispose(): void;
 }
@@ -250,6 +268,53 @@ export function renderSoundPcm(def: Extract<SoundDef, { readonly layers: Readonl
   return out;
 }
 
+export interface SoundTrackEvent {
+  readonly id: string;
+  readonly atSec: number;
+  readonly gain?: number;
+  readonly rate?: number;
+}
+
+const safePosRate = (rate: number | undefined): number => (rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : 1);
+const safeGain = (gain: number | undefined): number => (gain !== undefined && Number.isFinite(gain) && gain >= 0 ? gain : 1);
+
+function mixResampledInto(out: Float32Array, pcm: Float32Array, start: number, rate: number, gain: number): void {
+  const outLen = Math.floor(pcm.length / rate);
+  for (let i = 0; i < outLen; i += 1) {
+    const dst = start + i;
+    if (dst >= out.length) break;
+    const srcF = i * rate;
+    const s0 = Math.floor(srcF);
+    const frac = srcF - s0;
+    const sample = (pcm[s0] ?? 0) * (1 - frac) + (pcm[Math.min(pcm.length - 1, s0 + 1)] ?? 0) * frac;
+    out[dst] = (out[dst] ?? 0) + sample * gain;
+  }
+}
+
+/** Mixes timed procedural SoundBank cues into one mono PCM track (pair with `encodeWav` for Chrome-free `.mp4` film audio!). */
+export function mixSoundTrackPcm(
+  defs: Readonly<Record<string, SoundDef>>,
+  events: ReadonlyArray<SoundTrackEvent>,
+  durationSec: number,
+  sampleRate = 44100,
+): Float32Array {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) throw new RangeError(`Invalid soundtrack durationSec: ${String(durationSec)}`);
+  if (!Number.isFinite(sampleRate) || sampleRate < 8000) throw new RangeError(`Invalid soundtrack sampleRate: ${String(sampleRate)}`);
+  const out = new Float32Array(Math.max(1, Math.ceil(durationSec * sampleRate)));
+  const cache = new Map<string, Float32Array>();
+  for (const [idx, ev] of events.entries()) {
+    const def = defs[ev.id];
+    if (def === undefined || !("layers" in def) || !Number.isFinite(ev.atSec) || ev.atSec < 0) continue;
+    const pcm = cache.get(ev.id) ?? (() => { const p = renderSoundPcm(def, sampleRate, 1 + idx); cache.set(ev.id, p); return p; })();
+    mixResampledInto(out, pcm, Math.floor(ev.atSec * sampleRate), safePosRate(ev.rate), safeGain(ev.gain));
+  }
+  for (let i = 0; i < out.length; i += 1) {
+    const v = out[i] ?? 0;
+    out[i] = Math.abs(v) > 1 ? Math.tanh(v) : v;
+  }
+  return out;
+}
+
 export function encodeWav(pcm: Float32Array, sampleRate = 44100): Uint8Array {
   const bytes = new ArrayBuffer(44 + pcm.length * 2);
   const view = new DataView(bytes);
@@ -276,6 +341,8 @@ export function encodeWav(pcm: Float32Array, sampleRate = 44100): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+const NOOP_LOOP: SoundLoopHandle = { active: false, set(): void {}, stop(): void {} };
+
 export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options: SoundBankOptions = {}): SoundBank {
   const maxVoices = Math.max(1, Math.floor(options.maxVoices ?? 16));
   const sampleRate = options.sampleRate ?? 44100;
@@ -300,6 +367,7 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
   };
   const bufferCache = new Map<string, AudioBuffer>();
   const urlPending = new Map<string, Promise<AudioBuffer | undefined>>();
+  const activeLoops = new Set<SoundLoopHandle>();
 
   function ensureContext(): AudioContext | undefined {
     if (audio.disposed) return undefined;
@@ -358,7 +426,7 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
     src.buffer = buf;
     const pj = def.pitchJitter ?? 0.04;
     const gj = def.gainJitter ?? 0.05;
-    src.playbackRate.value = Math.max(0.25, 1 + (nextRnd() * 2 - 1) * pj);
+    src.playbackRate.value = Math.max(0.1, safePosRate(opts?.rate) * (1 + (nextRnd() * 2 - 1) * pj));
     const gainNode = ctx.createGain();
     // Procedural PCM already baked `def.gain`; apply `def.gain` here ONLY for URL audio (prevents double attenuation!).
     const baseGain = "url" in def ? (def.gain ?? 1) : 1;
@@ -376,6 +444,72 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
     audio.active += 1;
     src.addEventListener("ended", () => { audio.active = Math.max(0, audio.active - 1); }, { once: true });
     src.start();
+  }
+
+  function startLoopVoice(ctx: AudioContext, out: GainNode, buf: AudioBuffer, def: SoundDef, opts?: SoundLoopOptions): SoundLoopHandle {
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const baseGain = "url" in def ? (def.gain ?? 1) : 1;
+    src.playbackRate.value = Math.max(0.1, opts?.rate ?? 1);
+    const gainNode = ctx.createGain();
+    gainNode.gain.value = Math.max(0, (opts?.gain ?? 1) * baseGain);
+    src.connect(gainNode);
+    const panner =
+      opts?.x !== undefined && opts.y !== undefined && opts.z !== undefined && typeof ctx.createPanner === "function"
+        ? (() => {
+            const p = ctx.createPanner();
+            p.panningModel = "HRTF";
+            p.positionX.value = opts.x; p.positionY.value = opts.y; p.positionZ.value = opts.z;
+            gainNode.connect(p);
+            p.connect(out);
+            return p;
+          })()
+        : (() => { gainNode.connect(out); return undefined; })();
+    audio.active += 1;
+    const st = { active: true };
+    src.addEventListener("ended", () => {
+      if (st.active) { st.active = false; audio.active = Math.max(0, audio.active - 1); }
+      activeLoops.delete(handle);
+    }, { once: true });
+    src.start();
+    const handle: SoundLoopHandle = {
+      get active(): boolean { return st.active; },
+      set(next): void {
+        if (!st.active || audio.disposed) return;
+        const t = ctx.currentTime;
+        if (next.gain !== undefined && Number.isFinite(next.gain)) {
+          const g = Math.max(0, next.gain * baseGain);
+          if (typeof gainNode.gain.setTargetAtTime === "function") gainNode.gain.setTargetAtTime(g, t, 0.025);
+          else gainNode.gain.value = g;
+        }
+        if (next.rate !== undefined && Number.isFinite(next.rate)) {
+          const r = Math.max(0.1, next.rate);
+          if (typeof src.playbackRate.setTargetAtTime === "function") src.playbackRate.setTargetAtTime(r, t, 0.025);
+          else src.playbackRate.value = r;
+        }
+        if (panner !== undefined && next.x !== undefined && next.y !== undefined && next.z !== undefined) {
+          panner.positionX.value = next.x; panner.positionY.value = next.y; panner.positionZ.value = next.z;
+        }
+      },
+      stop(fadeSec = 0): void {
+        if (!st.active) return;
+        st.active = false;
+        audio.active = Math.max(0, audio.active - 1);
+        activeLoops.delete(handle);
+        const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
+        if (fade > 0 && typeof gainNode.gain.linearRampToValueAtTime === "function") {
+          const t = ctx.currentTime;
+          if (typeof gainNode.gain.setValueAtTime === "function") gainNode.gain.setValueAtTime(gainNode.gain.value, t);
+          gainNode.gain.linearRampToValueAtTime(0, t + fade);
+          try { src.stop(t + fade); } catch { /* already stopped */ }
+        } else {
+          try { src.stop(); } catch { /* already stopped */ }
+        }
+      },
+    };
+    activeLoops.add(handle);
+    return handle;
   }
 
   return {
@@ -399,6 +533,20 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
       const buf = bufferFor(ctx, id, def);
       if (buf !== undefined) startVoice(ctx, audio.out, buf, def, opts);
     },
+    loop(id, opts): SoundLoopHandle {
+      if (audio.disposed) return NOOP_LOOP;
+      const def = defs[id];
+      if (def === undefined) throw new RangeError(`Unknown sound id "${id}"`);
+      if (audio.active >= maxVoices) return NOOP_LOOP;
+      const ctx = ensureContext();
+      if (ctx === undefined || audio.out === undefined) return NOOP_LOOP;
+      if (ctx.state !== "running") {
+        if (ctx.state === "suspended") void ctx.resume();
+        return NOOP_LOOP;
+      }
+      const buf = bufferFor(ctx, id, def);
+      return buf === undefined ? NOOP_LOOP : startLoopVoice(ctx, audio.out, buf, def, opts);
+    },
     setListener(pos, forward): void {
       const ctx = audio.ctx;
       if (ctx === undefined || audio.disposed) return;
@@ -409,6 +557,8 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
       }
     },
     dispose(): void {
+      for (const h of Array.from(activeLoops)) h.stop(0);
+      activeLoops.clear();
       audio.disposed = true;
       bufferCache.clear();
       urlPending.clear();

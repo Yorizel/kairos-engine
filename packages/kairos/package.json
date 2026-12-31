@@ -1,8 +1,8 @@
 {
   "name": "kairos",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "private": false,
-  "description": "Data-oriented, Effect v4-native, genre-agnostic 3D & simulation engine (SoA ECS + WebGPU client + Vite 8 CLI).",
+  "description": "Data-oriented, Effect v4-native, genre-agnostic 3D & 2D simulation engine (SoA ECS + WebGPU Three.js/PixiJS v8 clients + Vite 8 CLI).",
   "license": "MIT",
   "homepage": "https://github.com/Yorizel/kairos-engine",
   "repository": {
@@ -56,6 +56,10 @@
     "./client/anim": "./src/client/anim.ts",
     "./client/vfx": "./src/client/vfx.ts",
     "./client/ui": "./src/client/ui.ts",
+    "./client-2d/renderer": "./src/client-2d/renderer.ts",
+    "./client-2d/stage": "./src/client-2d/stage.ts",
+    "./client-2d/vfx": "./src/client-2d/vfx.ts",
+    "./client-2d/tilemap": "./src/client-2d/tilemap.ts",
     "./cli/app": "./src/cli/app.ts"
   },
   "dependencies": {
@@ -64,15 +68,20 @@
     "vite": "8.4.6"
   },
   "peerDependencies": {
+    "pixi.js": "^8.24.0",
     "three": "^0.188.0"
   },
   "peerDependenciesMeta": {
+    "pixi.js": {
+      "optional": true
+    },
     "three": {
       "optional": true
     }
   },
   "devDependencies": {
     "@types/three": "0.188.0",
+    "pixi.js": "8.24.0",
     "three": "0.188.0"
   }
 }

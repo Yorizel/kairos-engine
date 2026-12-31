@@ -8,7 +8,7 @@ description: Build genre-agnostic 3D skeletal rigs and keyframe pose animations 
 Author expressive, non-robotic 3D animations declaratively with **1 `SkinnedMesh` per surface** (T480 draw-call friendly) and degree-based keyframe poses compiled into real `THREE.AnimationClip`s that run straight inside `makeStage`.
 
 ## Subpath Map
-- `kairos/client/anim`: `defineRig`, `defineClip`
+- `kairos/client/anim`: `defineRig`, `defineClip`, `defineAnimGraph`
 
 ## Core Principles (Zero Stiff Statues / Zero Robotic `sin(t)`)
 - **Rig (`defineRig`):** tree of named joints (`[A-Za-z0-9_]+`) with `parts` (same shapes/surfaces as `buildModel`) and `sockets` parented directly to joints. Compiles into **one `SkinnedMesh` per surface**.
@@ -18,8 +18,9 @@ Author expressive, non-robotic 3D animations declaratively with **1 `SkinnedMesh
   3. `hold` (brief beat so the silhouette reads!)
   4. `followThrough` (overshoot past rest)
   5. `settle` (return cleanly to rest pose)
-- **Sim-driven playback in `makeStage`:** attach clips via `rig.instantiate([idle, swing])`, then drive `clipOf` with `play`, `atSec`, `fade`, and `upperBone` + `lower` split-body blends + boneless `recoil`.
-- **Verify:** `kairos preview <file.ts> --clip swing --frames 6 --out anim.png` + `measurePoseJump` (`kairos/testing/motion`).
+- **State Graph (`defineAnimGraph`):** declare `states` (`clip`, `blend1d`, `blend2d`), crossfade `transitions`, and timestamped `events` (dominant-clip SFX/VFX triggers). Attach via `VisualAsset.graph` + `StageOptions.paramsOf` + `onAnimEvent` (mutually exclusive with `clipOf`).
+- **Sim-driven playback in `makeStage`:** attach clips via `rig.instantiate([idle, swing])`, then drive `clipOf` (`play`, `atSec`, `fade`, `upperBone` + `lower` split-body blends) OR `graph` + `paramsOf` + boneless `recoil`.
+- **Verify (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --clip pulse --frames 6 --out anim.png` + `measurePoseJump` (`kairos/testing/motion`).
 
 ```ts
 import { defineClip, defineRig } from "kairos/client/anim";

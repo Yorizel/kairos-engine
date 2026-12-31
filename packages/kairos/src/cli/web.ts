@@ -8,7 +8,7 @@ import { build, createServer, searchForWorkspaceRoot, type Plugin as VitePlugin 
 import type { ResolvedAppConfig } from "./app.ts";
 
 const BUILD_MARKER_FILE = ".kairos-build";
-const SHARED_VITE_RESOLVE = { dedupe: ["three", "effect"] };
+const SHARED_VITE_RESOLVE = { dedupe: ["three", "pixi.js", "effect"] };
 export const DEV_OPTIMIZE_DEPS = {
   include: [
     "three/webgpu",
@@ -135,13 +135,20 @@ function makeOutDirPlugin(outDir: string): VitePlugin {
   };
 }
 
-function hasResolvableThree(absRoot: string): boolean {
+function hasResolvablePkg(absRoot: string, spec: string): boolean {
   try {
-    createRequire(join(absRoot, "package.json")).resolve("three/webgpu");
+    createRequire(join(absRoot, "package.json")).resolve(spec);
     return true;
   } catch {
     return false;
   }
+}
+
+function buildOptimizeDeps(absRoot: string): { include: string[] } | undefined {
+  const inc: string[] = [];
+  if (hasResolvablePkg(absRoot, "three/webgpu")) inc.push(...DEV_OPTIMIZE_DEPS.include);
+  if (hasResolvablePkg(absRoot, "pixi.js")) inc.push("pixi.js");
+  return inc.length > 0 ? { include: inc } : undefined;
 }
 
 export async function startWebDev(
@@ -149,11 +156,12 @@ export async function startWebDev(
   config: ResolvedAppConfig,
 ): Promise<{ readonly url: string; close(): Promise<void> }> {
   const absRoot = resolve(rootDir);
+  const optDeps = buildOptimizeDeps(absRoot);
   const server = await createServer({
     root: absRoot,
     configFile: false,
     resolve: SHARED_VITE_RESOLVE,
-    ...(hasResolvableThree(absRoot) ? { optimizeDeps: DEV_OPTIMIZE_DEPS } : {}),
+    ...(optDeps === undefined ? {} : { optimizeDeps: optDeps }),
     server: {
       port: config.port,
       strictPort: false,

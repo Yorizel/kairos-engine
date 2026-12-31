@@ -5,15 +5,15 @@ description: Build a Kairos Engine WebGPU 3D client and HUD using three/webgpu, 
 
 # Kairos Client (WebGPU + Stage + VFX + Input + `effect/ui`)
 
-All client modules live under `kairos/client/*` and import `three/webgpu` (`peerDependency`) directly — **zero `adapters/`**, **zero geometry/material recreation per frame**, **zero custom UI framework** (`effect/ui` directly).
+All client modules live under `kairos/client/*` and import `three/webgpu` (`peerDependency`) directly — **zero `adapters/`**, **zero geometry/material recreation per frame**, **zero custom UI framework** (`effect/ui` directly). **ABSOLUTE CHROME BAN:** never launch Chrome, Playwright, or Puppeteer for testing, Hill-Climb, screenshots, video, or benchmarks — use `kairos preview`, `kairos shot` (with optional SVG/PNG HUD overlays), `kairos doctor`, and `kairos bench`.
 
 ## Subpath Map
 - `kairos/client/renderer`: `createKairosRenderer`, `createFixedLoop`
 - `kairos/client/light`: `makeLightRig`
 - `kairos/client/sound`: `makeSoundBank`, `renderSoundPcm`, `encodeWav`
-- `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `makeVolumeOverlay`, `instanceStatic`
+- `kairos/client/scene`: `makeStage`, `makeCuePresenter`, `makeVolumeOverlay`, `instanceStatic`, `makeInstancePool`
 - `kairos/client/model`: `buildModel`, `buildPartGeometries`, `buildSurfaceMaterial`
-- `kairos/client/anim`: `defineRig`, `defineClip`
+- `kairos/client/anim`: `defineRig`, `defineClip`, `defineAnimGraph`
 - `kairos/client/vfx`: `makeVfx`
 - `kairos/client/camera`: `makeCameraStack`, `syncThreeCamera`
 - `kairos/client/input`: `makeInputRouter`, `intersectHorizontalPlane`
@@ -23,12 +23,12 @@ All client modules live under `kairos/client/*` and import `three/webgpu` (`peer
 ## Renderer, Fixed Loop, Stage, VFX, Camera & Input
 
 - **`createKairosRenderer`**: WebGPU-first with WebGL2 fallback, shadows + ACES Filmic tone mapping on by default, optional native r188 `bloom: true | { strength, radius, threshold }`, and post-bloom `compose(frame)`.
-- **`makeStage`**: projects ECS `Visual` + `Transform` + `Attached` into Three.js with shadow defaults and a fixed 8-PointLight pool.
+- **`makeStage`**: projects ECS `Visual` + `Transform` + `Attached` (+ optional `origin` floating origin) into Three.js with shadow defaults and a fixed PointLight pool (default 2 for T480 budget). Use `stage.model(entity)` to inspect the built/loaded model directly inside the entity pivot.
   - Share builder geometry/materials safely via `resource.userData.shared = true` or multi-instance sharing — `makeStage` disposes only single-entity owned resources.
   - For `url` + embedded or external `clips` assets, `clipOf(world, entity)` may return `"idle"`, `{ clip: "fall", loop: false, play?, atSec?, fade?, lower? }` (with `upperBone` split-body support), or `undefined` (hold). Pass `(e) => fxClock.entityDt(e)` as the second argument to `stage.project(alpha, dtOf)` so `AnimationMixer` advances each frame.
 - **`makeVfx`**: 3 ops (`burst` | `mesh` | `light`) + `stepTrails`. Supports `blend: "additive" | "normal"` (pooled by `(geo, tex, blend)`), HDR `intensity > 1.0`, and `yOffset`.
 - **`makeVolumeOverlay`**: cached geometry with `setPose`, `setOpacity`, and `setVisible(id, boolean)` (toggles visibility without disposing).
-- **`makeInputRouter`**: 1D/2D `AxisBinding` (`space: "basis" | "raw"`), `DiscreteBinding` (`actionIds` priority fallback + `bufferTicks`), `pointerLock`, `consumeLook()`, `consumeWheel()`, canvas-scoped `attachWindow(window, getTick, canvas)`.
+- **`makeInputRouter`**: 1D/2D `AxisBinding` (`space: "basis" | "raw"`), `DiscreteBinding` (`actions` priority fallback + `bufferTicks`), `pointerLock`, `consumeLook()`, `consumeWheel()`, canvas-scoped `attachWindow(window, getTick, canvas)`.
 
 ```ts
 import { AnimationClip, BoxGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene } from "three/webgpu";

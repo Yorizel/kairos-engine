@@ -8,7 +8,7 @@ description: Craft high-impact 3D lighting, materials, bloom, hit-feel, animatio
 Every Kairos 3D game ships with intentional lighting, grounded PBR materials, crisp hit-feel, forged diegetic UI, layered procedural audio, and a mandatory **Chrome-free CLI visual gate**.
 
 ## 1. Base Lighting, Materials & Zero UI Slop
-- Mount `makeLightRig(scene, { sun, sky, ground, fog, shadowReach })` and call `rig.follow(x, z)` every frame (`createKairosRenderer` turns shadows + ACES Filmic on by default).
+- Mount `makeLightRig(scene, { sun, sky, ground, fog, shadowReach, env: true })` (`env: true` adds lightweight 0 KB procedural studio IBL for crisp metallics!) and call `rig.follow(x, z)` or `rig.follow(pos, up)` every frame (`createKairosRenderer` turns shadows + ACES Filmic on by default).
 - Never flat plastic: use `variation` on `buildModel`/`defineRig` surfaces (`skills/kairos-model/SKILL.md`), albedo away from pure `#000`/`#fff`, bloom ceiling `emissive * emissiveIntensity <= 4.0` on characters and `<= 8.0` on peak VFX.
 - **ZERO UI SLOP (Sacred Rule):** generic SaaS dashboard cards, plain rounded boxes, emoji icons, and walls of prose are **FORBIDDEN**. Forge cohesive, world-grounded diegetic HUDs in `effect/ui` with crisp custom inline SVG icons, high-contrast typography, and tight screen-edge framing.
 
@@ -19,12 +19,13 @@ Every Kairos 3D game ships with intentional lighting, grounded PBR materials, cr
   - **PointLights:** `<= 4` total (`makeStage` defaults to `2` + `makeVfx` defaults to `2`).
   - **Textures:** `<= 1024×1024` WebP inside GLBs.
 
-## 3. Game Hill-Climb Loop & Chrome-Free Visual Gate
-Iterate quickly without opening Chrome:
-1. **Build:** `buildModel` + `defineRig`/`defineClip` + `makeVfx` + `makeSoundBank`.
-2. **Preview (`< 1s` Dawn):** `kairos preview <file.ts> --out preview.png` (4-view + ruler + 64px silhouette), `--clip <name>` (6-frame anim strip), `--cue <id>` (dark/light VFX strip).
+## 3. Game Hill-Climb Loop & Mandatory Chrome-Free Visual Gate
+**ABSOLUTE CHROME BAN:** Chrome, Chromium, Playwright, and Puppeteer are **STRICTLY FORBIDDEN** for tests, Hill-Climb, screenshots, video, or benchmarks. Run 100% of the visual & performance loop natively on Dawn (3D and 2D):
+1. **Build:** `buildModel` + `defineRig`/`defineClip`/`defineAnimGraph` + `makeVfx` + `makeSoundBank` (or `kairos/client-2d/*` for 2D).
+2. **Preview (`< 1s` Dawn):** `kairos preview <file.ts> --out preview.png` (3D 4-view + ruler + 64px silhouette, `--clip <name>`, `--cue <id>`, or 2D `view2d()`).
 3. **Doctor (`< 2s`, 0 GPU):** `kairos doctor <file.ts|file.glb>` — enforces `auditScene` + T480 budget (draws/lights/textures) + GLB `inspect`.
-4. **Capture Film (0 Chrome):** `kairos shot --entry <shot.ts> --out film.mp4 --fps 30 [--wav sfx.wav]` — review frames/video, fix the #1 visible defect, repeat!
+4. **Capture Stills / Film + Optional HUD Overlay (0 Chrome):** `kairos shot --entry <shot.ts> --out film.mp4 --fps 30 [--wav sfx.wav]` — `saveFrame(name, { svg | png | rgba })` composites crisp HUD overlays natively without a browser.
+5. **Benchmark GPU (0 Chrome):** `kairos bench <bench.ts> --frames 60` (works locally and `--on notebook` on ThinkPad T480) — measures real GPU-synced p50/p95/max `ms/frame`, draws, and triangles.
 
 ```ts
 import { PerspectiveCamera, Scene } from "three/webgpu";

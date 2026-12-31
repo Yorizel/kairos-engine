@@ -1,13 +1,29 @@
 // kairos/cli/shot — Headless WebGPU PNG or .mp4 film capture via Dawn (`bun-webgpu` + `ffmpeg` + optional padded WAV) — ZERO Chrome, clean exit!
 
-import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { awaitNextFrame, encodePng, openDawnHost, stripRowPaddingRgb } from "./_dawn.ts";
+import { encodeWav, mixSoundTrackPcm, type SoundDef, type SoundTrackEvent } from "../client/sound.ts";
+import {
+  awaitNextFrame,
+  compositeRgbaOver,
+  decodeImageToRgba,
+  encodePng,
+  installPeerDedupe,
+  openDawnHost,
+  rasterizeSvgToRgba,
+  stripRowPaddingRgb,
+  type RgbaOverlay,
+} from "./_dawn.ts";
 
 export { encodePng };
+
+export type ShotOverlay =
+  | RgbaOverlay
+  | { readonly png: Uint8Array }
+  | { readonly svg: string };
 
 export interface DawnShotOptions {
   readonly entry: string;
@@ -82,15 +98,87 @@ export function startFfmpegMuxer(outMp4: string, width: number, height: number, 
   };
 }
 
+async function resolveOverlayRgba(overlay: ShotOverlay, width: number, height: number): Promise<RgbaOverlay> {
+  if ("rgba" in overlay) return overlay;
+  const dec = "svg" in overlay ? await rasterizeSvgToRgba(overlay.svg, width, height) : await decodeImageToRgba(overlay.png);
+  return { rgba: dec.data, width: dec.width, height: dec.height };
+}
+
+export interface ShotAudioSpec {
+  readonly defs: Readonly<Record<string, SoundDef>>;
+  readonly events: ReadonlyArray<SoundTrackEvent>;
+  readonly durationSec?: number;
+  readonly sampleRate?: number;
+}
+
+function isSoundDefLike(v: unknown): v is SoundDef {
+  return Predicate.isObject(v) && ((Array.isArray(v.layers)) || typeof v.url === "string");
+}
+
+function extractShotAudio(result: unknown): ShotAudioSpec | undefined {
+  if (!Predicate.isObject(result) || !Predicate.isObject(result.audio)) return undefined;
+  const a = result.audio;
+  if (!Predicate.isObject(a.defs) || !Array.isArray(a.events)) return undefined;
+  const defs: Record<string, SoundDef> = {};
+  for (const [k, v] of Object.entries(a.defs)) {
+    if (isSoundDefLike(v)) defs[k] = v;
+  }
+  const events: SoundTrackEvent[] = [];
+  for (const item of a.events) {
+    if (Predicate.isObject(item) && typeof item.id === "string" && typeof item.atSec === "number") {
+      events.push({
+        id: item.id,
+        atSec: item.atSec,
+        ...(typeof item.gain === "number" ? { gain: item.gain } : {}),
+        ...(typeof item.rate === "number" ? { rate: item.rate } : {}),
+      });
+    }
+  }
+  return {
+    defs,
+    events,
+    ...(typeof a.durationSec === "number" ? { durationSec: a.durationSec } : {}),
+    ...(typeof a.sampleRate === "number" ? { sampleRate: a.sampleRate } : {}),
+  };
+}
+
+function muxAudioOntoMp4(mp4Path: string, audio: ShotAudioSpec, frameCount: number, fps: number): void {
+  const sr = audio.sampleRate ?? 44100;
+  const dur = audio.durationSec ?? Math.max(0.1, frameCount / Math.max(1, fps));
+  const wavBytes = encodeWav(mixSoundTrackPcm(audio.defs, audio.events, dur, sr), sr);
+  const tmpWav = `${mp4Path}.tmp.wav`;
+  const tmpMp4 = `${mp4Path}.tmp.mp4`;
+  writeFileSync(tmpWav, wavBytes);
+  try {
+    const res = spawnSync("ffmpeg", ["-y", "-i", mp4Path, "-i", tmpWav, "-c:v", "copy", "-af", "apad", "-c:a", "aac", "-shortest", "-movflags", "+faststart", tmpMp4]);
+    if (res.status !== 0) {
+      const err = res.stderr instanceof Uint8Array ? Buffer.from(res.stderr).toString("utf8").slice(-400).trim() : "ffmpeg audio mux failed";
+      throw new Error(`ffmpeg audio mux failed: ${err}`);
+    }
+    renameSync(tmpMp4, mp4Path);
+  } finally {
+    rmSync(tmpWav, { force: true });
+    rmSync(tmpMp4, { force: true });
+  }
+}
+
 export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<string>> {
+  installPeerDedupe(opts.entry);
   const host = await openDawnHost(opts.entry, opts.width, opts.height);
   const isFilm = opts.out.toLowerCase().endsWith(".mp4");
-  const muxer = isFilm ? startFfmpegMuxer(opts.out, opts.width, opts.height, opts.fps ?? 30, opts.wav) : undefined;
+  const fps = opts.fps ?? 30;
+  const muxer = isFilm ? startFfmpegMuxer(opts.out, opts.width, opts.height, fps, opts.wav) : undefined;
   const saved: string[] = [];
+  const frames = { count: 0 };
   if (!isFilm) mkdirSync(resolve(opts.out), { recursive: true });
 
-  async function saveFrame(name: string): Promise<string> {
+  async function saveFrame(name: string, overlay?: ShotOverlay): Promise<string> {
     const { bytes, bgra, bytesPerRow } = await host.readPixels();
+    if (overlay !== undefined) {
+      const ov = await resolveOverlayRgba(overlay, opts.width, opts.height);
+      compositeRgbaOver({ bytes, width: opts.width, height: opts.height, bgra, bytesPerRow }, ov);
+    }
+    frames.count += 1;
     // Advance one rAF tick so Three.js nodeFrame.frameId bumps and SkinnedMesh skeletons re-upload on the next frame!
     await awaitNextFrame();
     if (muxer !== undefined) {
@@ -106,12 +194,15 @@ export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<
   try {
     const loaded: unknown = await import(pathToFileURL(resolve(opts.entry)).href);
     if (!Predicate.isObject(loaded) || typeof loaded.default !== "function") {
-      throw new RangeError(`Shot entry "${opts.entry}" must default-export async ({ canvas, device, width, height, saveFrame }) => void`);
+      throw new RangeError(`Shot entry "${opts.entry}" must default-export async ({ canvas, adapter, device, width, height, saveFrame }) => void`);
     }
-    await loaded.default({ canvas: host.canvas, device: host.device, width: opts.width, height: opts.height, saveFrame });
+    const result: unknown = await loaded.default({ canvas: host.canvas, adapter: host.adapter, device: host.device, width: opts.width, height: opts.height, saveFrame });
     if (muxer !== undefined) {
       await muxer.finish();
-      saved.push(resolve(opts.out));
+      const outMp4 = resolve(opts.out);
+      const inlineAudio = opts.wav === undefined ? extractShotAudio(result) : undefined;
+      if (inlineAudio !== undefined && inlineAudio.events.length > 0) muxAudioOntoMp4(outMp4, inlineAudio, frames.count, fps);
+      saved.push(outMp4);
     }
     return saved;
   } finally {

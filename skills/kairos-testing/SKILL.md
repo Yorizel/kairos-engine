@@ -3,9 +3,9 @@ name: kairos-testing
 description: Write 100% headless tests, bots, schedule-invariance proofs, property checks, headless Three.js Stage/VFX tests, and headless effect/ui HUD tests for Kairos games. Zero Chrome, zero Playwright, zero mocks.
 ---
 
-# Kairos Testing (100% Headless, Zero Mocks, Zero Browsers)
+# Kairos Testing (100% Headless, Zero Mocks, ABSOLUTE CHROME BAN)
 
-Every Kairos game and client system is verified **100% headlessly** under `bun test` — **zero Chrome, zero Playwright, zero jsdom, zero mocks**. Only the human opens `kairos dev` in a browser to play.
+**ABSOLUTE CHROME BAN:** Chrome, Chromium, Playwright, and Puppeteer are **STRICTLY FORBIDDEN** for any purpose — never for tests, Hill-Climb, screenshots, video, or benchmarks. Verify logic under `bun test` (zero jsdom, zero mocks) and run 100% of visual/GPU checks natively via `kairos preview`, `kairos shot` (with optional SVG/PNG HUD overlays), `kairos doctor`, and `kairos bench`. Only the human opens `kairos dev` in a browser to play.
 
 ## Subpath Map
 - `kairos/testing/scenario`: `runScenario` — pure synchronous deterministic runner returning `stateHash`, `entityCount`, and `ctx`

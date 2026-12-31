@@ -73,6 +73,12 @@ export function makeFxClock(): FxClock {
         st.globalRemaining = 0;
         return;
       }
+      // Never let a shorter/weaker dilation overwrite or shorten a stronger/longer active dilation!
+      if (st.globalRemaining > 0) {
+        st.globalScale = Math.min(st.globalScale, scale);
+        st.globalRemaining = Math.max(st.globalRemaining, durationSec);
+        return;
+      }
       st.globalScale = scale;
       st.globalRemaining = durationSec;
     },
@@ -85,8 +91,8 @@ export function makeFxClock(): FxClock {
       const existing = entityScales.get(entity);
       if (existing === undefined) entityScales.set(entity, { scale, remainingSec: durationSec });
       else {
-        existing.scale = scale;
-        existing.remainingSec = durationSec;
+        existing.scale = Math.min(existing.scale, scale);
+        existing.remainingSec = Math.max(existing.remainingSec, durationSec);
       }
     },
     entityScale: (entity) => entityScales.get(entity)?.scale ?? 1,

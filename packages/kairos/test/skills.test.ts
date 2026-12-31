@@ -18,6 +18,7 @@ const EXPECTED_SKILLS = [
   "kairos-model",
   "kairos-anim",
   "kairos-vfx",
+  "kairos-2d",
 ] as const;
 
 const PackageExportsSchema = Schema.Struct({
@@ -121,7 +122,7 @@ function parseFrontmatter(markdown: string): { readonly name?: string; readonly 
 
 describe("Official Kairos Skills anti-drift verification (exports + symbols + rules + tsrs + oxlint + runtime)", () => {
   test(
-    "all 7 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
+    "all 8 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
     async () => {
       const pkgJson = decodePackageExports(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
       const exportMap = pkgJson.exports;
@@ -138,6 +139,11 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
         expect(readme).toContain(`skills/${skill}/SKILL.md`);
 
         const content = readFileSync(skillPath, "utf8");
+        // Mechanical guard: removed/obsolete symbols must never creep back into official skills!
+        const staleMatch = /\bCol\.f32\b|\bRoom\b|\bactionIds\b|\b8[- ]PointLight/u.exec(content);
+        if (staleMatch !== null) {
+          throw new Error(`Obsolete symbol "${staleMatch[0]}" found in skills/${skill}/SKILL.md`);
+        }
         const fm = parseFrontmatter(content);
         expect(fm.name).toBe(skill);
         expect((fm.description ?? "").length).toBeGreaterThan(20);
@@ -257,6 +263,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `import { model as buildLantern } from "./src/client/kairos-model-0.ts";`,
           `import { model as buildTurret } from "./src/client/kairos-anim-0.ts";`,
           `import { verifyVfxAndAudio } from "./src/client/kairos-vfx-0.ts";`,
+          `import { verify2dHeadless } from "./src/client/kairos-2d-0.ts";`,
           `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
           `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
           ``,
@@ -271,6 +278,7 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           `expect(buildLantern().children.length).toBeGreaterThan(0);`,
           `expect(buildTurret().animations.length).toBe(1);`,
           `verifyVfxAndAudio();`,
+          `verify2dHeadless();`,
           `await verifySimulation();`,
           `await verifyClientHeadless();`,
         ].join("\n");

@@ -5,7 +5,7 @@ description: Build a genre-agnostic, deterministic Kairos Engine game (protocol,
 
 # Kairos Game (`protocol` + `sim` + `cli`)
 
-Kairos is a data-oriented SoA ECS + `effect@4.2.1` engine with **zero barrel `index.ts`** (explicit subpaths only), **zero adapters**, **zero default plugins**, and **100% deterministic `sim/`** (Bun === Node bit-identical).
+Kairos is a data-oriented SoA ECS + `effect@4.2.1` engine with **zero barrel `index.ts`** (explicit subpaths only), **zero adapters**, **zero default plugins**, **100% deterministic `sim/`** (Bun === Node bit-identical), and an **ABSOLUTE CHROME BAN** (never open Chrome, Playwright, or Puppeteer — verify with `bun test`, `kairos preview`, `kairos shot`, `kairos doctor`, and `kairos bench`).
 
 ## Subpath Map (use exact imports)
 - `kairos/protocol/*`: `ids`, `math`, `phase`, `volume`, `intent`, `cue`, `snapshot` (0 runtime deps)

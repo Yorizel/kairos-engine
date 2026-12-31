@@ -385,3 +385,90 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
     hashState: (h) => hashSpatialEntries(st, h),
   };
 }
+
+export interface Grid2d {
+  readonly cols: number;
+  readonly rows: number;
+  inBounds(col: number, row: number): boolean;
+  get(col: number, row: number): number;
+  put(col: number, row: number, value: number): boolean;
+  take(col: number, row: number): number;
+  canFit(col: number, row: number, w: number, h: number): boolean;
+  placeRect(col: number, row: number, w: number, h: number, value: number): boolean;
+  clearRect(col: number, row: number, w: number, h: number): void;
+  neighbors4(col: number, row: number, out: Uint32Array): number;
+  clear(): void;
+  hashState(h: number): number;
+}
+
+/** Genre-agnostic deterministic 2D cell-occupancy grid (`Uint32Array`, 0 = empty) for grids, boards, factories, and tile logic. */
+export function makeGrid2d(cols: number, rows: number): Grid2d {
+  if (!Number.isInteger(cols) || cols <= 0 || !Number.isInteger(rows) || rows <= 0) {
+    throw new RangeError(`Invalid Grid2d size: ${String(cols)}x${String(rows)}`);
+  }
+  const cells = new Uint32Array(cols * rows);
+  const inBounds = (c: number, r: number): boolean => (c | 0) === c && (r | 0) === r && c >= 0 && c < cols && r >= 0 && r < rows;
+
+  function canFit(col: number, row: number, w: number, h: number): boolean {
+    if (w <= 0 || h <= 0 || !inBounds(col, row) || !inBounds(col + w - 1, row + h - 1)) return false;
+    for (let dy = 0; dy < h; dy += 1) {
+      const base = (row + dy) * cols + col;
+      for (let dx = 0; dx < w; dx += 1) {
+        if ((cells[base + dx] ?? 0) !== 0) return false;
+      }
+    }
+    return true;
+  }
+
+  return {
+    cols,
+    rows,
+    inBounds,
+    get: (c, r) => (inBounds(c, r) ? (cells[r * cols + c] ?? 0) : 0),
+    put(c, r, value): boolean {
+      if (!inBounds(c, r) || (cells[r * cols + c] ?? 0) !== 0) return false;
+      cells[r * cols + c] = value >>> 0;
+      return true;
+    },
+    take(c, r): number {
+      if (!inBounds(c, r)) return 0;
+      const idx = r * cols + c;
+      const prev = cells[idx] ?? 0;
+      cells[idx] = 0;
+      return prev;
+    },
+    canFit,
+    placeRect(col, row, w, h, value): boolean {
+      if (!canFit(col, row, w, h)) return false;
+      const v = value >>> 0;
+      for (let dy = 0; dy < h; dy += 1) {
+        const base = (row + dy) * cols + col;
+        for (let dx = 0; dx < w; dx += 1) cells[base + dx] = v;
+      }
+      return true;
+    },
+    clearRect(col, row, w, h): void {
+      if (w <= 0 || h <= 0 || !inBounds(col, row) || !inBounds(col + w - 1, row + h - 1)) return;
+      for (let dy = 0; dy < h; dy += 1) {
+        const base = (row + dy) * cols + col;
+        for (let dx = 0; dx < w; dx += 1) cells[base + dx] = 0;
+      }
+    },
+    neighbors4(c, r, out): number {
+      const k = { n: 0 };
+      const dirs: ReadonlyArray<readonly [number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      for (const [dc, dr] of dirs) {
+        if (!inBounds(c + dc, r + dr) || k.n >= out.length) continue;
+        const v = cells[(r + dr) * cols + (c + dc)] ?? 0;
+        if (v !== 0) { out[k.n] = v; k.n += 1; }
+      }
+      return k.n;
+    },
+    clear(): void { cells.fill(0); },
+    hashState(h): number {
+      const acc = { h: fnvMixU32(fnvMixU32(h, cols), rows) };
+      for (let i = 0; i < cells.length; i += 1) acc.h = fnvMixU32(acc.h, cells[i] ?? 0);
+      return acc.h;
+    },
+  };
+}

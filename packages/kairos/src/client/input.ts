@@ -5,7 +5,13 @@ import { Predicate } from "effect";
 import { seqNo, type ControllerId, type SeqNo, type SimTick } from "../protocol/ids.ts";
 import type { Intent, IntentEnvelope } from "../protocol/intent.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { InputBasis } from "./camera.ts";
+
+export interface InputBasis {
+  readonly forwardX: number;
+  readonly forwardZ: number;
+  readonly rightX: number;
+  readonly rightZ: number;
+}
 
 export type KeyCodeList = string | ReadonlyArray<string>;
 export type AxisSpace = "basis" | "raw";

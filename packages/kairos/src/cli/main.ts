@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 // kairos CLI — `kairos dev`, `kairos build --target web`, `kairos inspect <glb>`, `kairos preview`, `kairos shot` (PNG / .mp4), and `kairos doctor`.
+// 3D-specific commands (`inspect`, `preview`, `shot`, `doctor`) are lazily imported so 2D-only projects run `kairos dev` / `build` without `three`!
 
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,10 +10,6 @@ import { Console, Effect, FileSystem, Option, Predicate, Schema } from "effect";
 import { Argument, CliError, Command, Flag } from "effect/cli";
 import pkg from "../../package.json" with { type: "json" };
 import { parseAppConfig } from "./app.ts";
-import { runDoctor } from "./doctor.ts";
-import { formatGlbInspection, inspectGlb } from "./inspect.ts";
-import { runPreview } from "./preview.ts";
-import { runDawnShot } from "./shot.ts";
 import { buildWebTarget, startWebDev } from "./web.ts";
 
 const oneLine = (cause: unknown): string =>
@@ -59,8 +56,14 @@ const build = Command.make("build", { root, target }, Effect.fnUntraced(function
 
 const glbFile = Argument.String("glb").pipe(Argument.withDescription("Path to a .glb asset"));
 const inspect = Command.make("inspect", { glb: glbFile }, Effect.fnUntraced(function*(args) {
-  const info = yield* Effect.try({ try: () => inspectGlb(resolve(args.glb)), catch: userError("Failed to inspect GLB: ") });
-  yield* Console.log(formatGlbInspection(info));
+  const out = yield* Effect.tryPromise({
+    try: async () => {
+      const { formatGlbInspection, inspectGlb } = await import("./inspect.ts");
+      return formatGlbInspection(inspectGlb(resolve(args.glb)));
+    },
+    catch: userError("Failed to inspect GLB: "),
+  });
+  yield* Console.log(out);
 })).pipe(Command.withDescription("Inspect a GLB asset (clips, bones, bounds, triangles, emissive) without DOM"));
 
 const previewFile = Argument.String("file").pipe(Argument.withDescription("Path to a .ts model/cues module or .glb asset"));
@@ -76,7 +79,10 @@ const preview = Command.make(
     const clip = Option.getOrUndefined(args.clip);
     const cue = Option.getOrUndefined(args.cue);
     const msg = yield* Effect.tryPromise({
-      try: () => runPreview({ file: args.file, out: args.out, frames: args.frames, ...(clip === undefined ? {} : { clip }), ...(cue === undefined ? {} : { cue }) }),
+      try: async () => {
+        const { runPreview } = await import("./preview.ts");
+        return runPreview({ file: args.file, out: args.out, frames: args.frames, ...(clip === undefined ? {} : { clip }), ...(cue === undefined ? {} : { cue }) });
+      },
       catch: userError("kairos preview failed: "),
     });
     yield* Console.log(msg);
@@ -93,7 +99,10 @@ const shotWav = Flag.String("wav").pipe(Flag.withDescription("Optional WAV audio
 const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW, height: shotH, fps: shotFps, wav: shotWav }, Effect.fnUntraced(function*(flags) {
   const wav = Option.getOrUndefined(flags.wav);
   const saved = yield* Effect.tryPromise({
-    try: () => runDawnShot({ entry: flags.entry, out: flags.out, width: flags.width, height: flags.height, fps: flags.fps, ...(wav === undefined ? {} : { wav }) }),
+    try: async () => {
+      const { runDawnShot } = await import("./shot.ts");
+      return runDawnShot({ entry: flags.entry, out: flags.out, width: flags.width, height: flags.height, fps: flags.fps, ...(wav === undefined ? {} : { wav }) });
+    },
     catch: userError("kairos shot failed: "),
   });
   yield* Console.log(`[kairos shot] saved ${String(saved.length)} artifact(s): ${saved.join(", ")}`);
@@ -101,13 +110,34 @@ const shot = Command.make("shot", { entry: shotEntry, out: shotOut, width: shotW
 
 const doctorFile = Argument.String("file").pipe(Argument.withDescription("Path to a .ts scene/model module or .glb asset"));
 const doctor = Command.make("doctor", { file: doctorFile }, Effect.fnUntraced(function*(args) {
-  const report = yield* Effect.tryPromise({ try: () => runDoctor(args.file), catch: userError("kairos doctor failed: ") });
+  const report = yield* Effect.tryPromise({
+    try: async () => {
+      const { runDoctor } = await import("./doctor.ts");
+      return runDoctor(args.file);
+    },
+    catch: userError("kairos doctor failed: "),
+  });
   yield* Console.log(report.summary);
   for (const issue of report.issues) yield* Console.log(`  - [${issue.code}] ${issue.object}: ${issue.message}`);
   if (!report.ok) return yield* userError("kairos doctor found issues: ")(`${String(report.issues.length)} defect(s)`);
 })).pipe(Command.withDescription("Audit scene/model/GLB against T480 budget and visual invariants without GPU"));
 
-const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, preview, shot, doctor]));
+const benchEntry = Argument.String("entry").pipe(Argument.withDescription("Bench script default-exporting async ({ canvas, adapter, device, width, height }) => { render(i), dispose?() }"));
+const benchFrames = Flag.Int("frames").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 5, maximum: 600 }))), Flag.withDefault(60));
+const benchWarmup = Flag.Int("warmup").pipe(Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 120 }))), Flag.withDefault(10));
+
+const bench = Command.make("bench", { entry: benchEntry, width: shotW, height: shotH, frames: benchFrames, warmup: benchWarmup }, Effect.fnUntraced(function*(args) {
+  const report = yield* Effect.tryPromise({
+    try: async () => {
+      const { runDawnBench } = await import("./bench.ts");
+      return runDawnBench({ entry: args.entry, width: args.width, height: args.height, frames: args.frames, warmup: args.warmup });
+    },
+    catch: userError("kairos bench failed: "),
+  });
+  yield* Console.log(report.summary);
+})).pipe(Command.withDescription("Measure native Dawn WebGPU ms/frame (p50/p95/max), draws & triangles for 3D or 2D (0 Chrome)"));
+
+const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, preview, shot, doctor, bench]));
 
 if (import.meta.main) {
   Command.run(kairos, { version: pkg.version }).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
