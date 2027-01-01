@@ -19,11 +19,28 @@ export interface DoctorIssue {
   readonly message: string;
 }
 
+export interface DoctorAudioSoundMetrics {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly issues: ReadonlyArray<string>;
+  readonly metrics?: {
+    readonly rmsDb: number;
+    readonly peakDb: number;
+    readonly crest: number;
+    readonly dc: number;
+    readonly zcrHz: number;
+    readonly bands: { readonly sub: number; readonly low: number; readonly mid: number; readonly high: number };
+    readonly durationSec: number;
+  };
+}
+
 export interface DoctorReport {
   readonly ok: boolean;
   readonly summary: string;
   readonly issues: ReadonlyArray<DoctorIssue>;
   readonly metrics?: { readonly drawCalls: number; readonly pointLights?: number; readonly maxTextureDim: number };
+  /** Per-sound structured audio metrics returned by `kairos doctor --audio` (includes clean sounds too!). */
+  readonly sounds?: ReadonlyArray<DoctorAudioSoundMetrics>;
 }
 
 const DEFAULT_BUDGET: { readonly maxDraws: number; readonly maxLights: number; readonly maxTextureSize: number } = {

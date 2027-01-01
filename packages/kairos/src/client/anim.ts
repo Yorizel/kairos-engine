@@ -241,26 +241,42 @@ const lerpTuple = (a: Vec3Tuple, b: Vec3Tuple, e: number): Vec3Tuple => [
   a[2] + (b[2] - a[2]) * e,
 ];
 
+function degTupleToQuat(r: Vec3Tuple, euler: Euler, out: Quaternion): Quaternion {
+  euler.set(r[0] * DEG_TO_RAD, r[1] * DEG_TO_RAD, r[2] * DEG_TO_RAD, "YXZ");
+  return out.setFromEuler(euler);
+}
+
 function bakeRotTrack(jointName: string, keys: ReadonlyArray<{ readonly at: number; readonly val: Vec3Tuple; readonly ease: ClipEase }>, duration: number): QuaternionKeyframeTrack {
   const times: number[] = [];
   const quats: number[] = [];
   const euler = new Euler(0, 0, 0, "YXZ");
-  const q = new Quaternion();
-  const push = (t: number, r: Vec3Tuple): void => {
+  const qA = new Quaternion();
+  const qB = new Quaternion();
+  const qCur = new Quaternion();
+  const pushQuat = (t: number, q: Quaternion): void => {
     times.push(t);
-    euler.set(r[0] * DEG_TO_RAD, r[1] * DEG_TO_RAD, r[2] * DEG_TO_RAD, "YXZ");
-    q.setFromEuler(euler);
     quats.push(q.x, q.y, q.z, q.w);
   };
   const first = keys[0];
-  if (first !== undefined) push(first.at, first.val);
+  if (first !== undefined) pushQuat(first.at, degTupleToQuat(first.val, euler, qCur));
   for (let i = 1; i < keys.length; i += 1) {
     const a = keys[i - 1]; const b = keys[i];
     if (a === undefined || b === undefined) continue;
     const dt = Math.max(0, Math.min(duration, b.at) - a.at);
     const maxDeg = Math.max(Math.abs(b.val[0] - a.val[0]), Math.abs(b.val[1] - a.val[1]), Math.abs(b.val[2] - a.val[2]));
     const steps = b.ease === "linear" && maxDeg < 150 ? 1 : EASE_SUBSAMPLES;
-    for (let s = 1; s <= steps; s += 1) push(a.at + dt * (s / steps), lerpTuple(a.val, b.val, easeValue(b.ease, s / steps)));
+    if (maxDeg > 180) {
+      // Preserve intentional >180deg full/multi-turn spins via subsampled Euler interpolation!
+      for (let s = 1; s <= steps; s += 1) pushQuat(a.at + dt * (s / steps), degTupleToQuat(lerpTuple(a.val, b.val, easeValue(b.ease, s / steps)), euler, qCur));
+      continue;
+    }
+    degTupleToQuat(a.val, euler, qA);
+    degTupleToQuat(b.val, euler, qB);
+    if (qA.dot(qB) < 0) qB.set(-qB.x, -qB.y, -qB.z, -qB.w);
+    for (let s = 1; s <= steps; s += 1) {
+      qCur.slerpQuaternions(qA, qB, easeValue(b.ease, s / steps));
+      pushQuat(a.at + dt * (s / steps), qCur);
+    }
   }
   return new QuaternionKeyframeTrack(`${jointName}.quaternion`, times, quats);
 }

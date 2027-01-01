@@ -60,6 +60,8 @@ interface ChannelStats {
   readonly crossings: number;
 }
 
+const CLIP_SAMPLE_THRESHOLD = Math.pow(10, -0.1 / 20); // -0.1 dBFS (~0.98855)
+
 function scanOneChannel(
   ch: Float32Array,
   n: number,
@@ -71,7 +73,7 @@ function scanOneChannel(
     if (!Number.isFinite(s)) { st.nonFinite = true; continue; }
     const a = Math.abs(s);
     if (a > st.peak) st.peak = a;
-    if (a >= 0.995) st.clipped += 1;
+    if (a >= CLIP_SAMPLE_THRESHOLD) st.clipped += 1;
     st.sumSq += s * s;
     c.sum += s;
     if (i > 0 && ((c.prev >= 0 && s < 0) || (c.prev < 0 && s >= 0))) st.crossings += 1;
@@ -158,7 +160,7 @@ function detectAudioIssues(m: {
   if (m.nonFinite) return ["non_finite"];
   if (m.peak < 1e-4) return ["silent"];
   const issues: AudioIssueCode[] = [];
-  if (m.peakDb > -0.3 || m.clipped >= 3) issues.push("clipping");
+  if (m.peakDb >= -0.3 || m.clipped >= 1) issues.push("clipping");
   if (m.crestDb < 3.0) issues.push("crushed_dynamics");
   if (Math.abs(m.dcOffset) > 0.005) issues.push("dc_offset");
   if (m.bands.high > 0.55) issues.push("harsh_highs");

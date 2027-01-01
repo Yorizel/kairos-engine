@@ -1,6 +1,7 @@
 // Internal Sound Engine v2 DSP: PolyBLEP anti-aliased oscillators, Modal resonator bank, Karplus-Strong plucked strings,
 // resonant biquad sweep, ADSR, soft drive, and 8-line Hadamard FDN Reverb (shared live ConvolverNode IR & offline stereo send).
 
+import { Predicate } from "effect";
 import { hashClientSeed, makeClientRng } from "./_rng.ts";
 import type {
   KarplusSourceSpec,
@@ -73,37 +74,55 @@ function adsrEnv(t: number, dur: number, e: EnvParams): number {
   return env;
 }
 
-const assertOptNonNeg = (v: number | undefined, label: string): void => {
-  if (v !== undefined && (!Number.isFinite(v) || v < 0)) throw new RangeError(`Invalid SoundLayer ${label}: ${String(v)}`);
+const assertOptNonNeg = (v: unknown, label: string): void => {
+  if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new RangeError(`Invalid SoundLayer ${label}`);
 };
 
-const assertOptPos = (v: number | undefined, label: string): void => {
-  if (v !== undefined && (!Number.isFinite(v) || v <= 0)) throw new RangeError(`Invalid SoundLayer ${label}: ${String(v)}`);
+const assertOptPos = (v: unknown, label: string): void => {
+  if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v <= 0)) throw new RangeError(`Invalid SoundLayer ${label}`);
 };
+
+const VALID_OSC_WAVES = new Set(["sine", "triangle", "sawtooth", "square"]);
+const VALID_NOISE_KINDS = new Set(["white", "pink"]);
+const VALID_FILTER_KINDS = new Set(["lowpass", "bandpass", "highpass"]);
+const VALID_SUB_BUSES = new Set(["sfx", "ui", "music", "ambience"]);
+
+function assertReqPos(v: unknown, label: string): void {
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new RangeError(`Invalid SoundLayer ${label}`);
+}
+
+function validateModalSource(modal: ModalSourceSpec): void {
+  if (!Predicate.isObject(modal) || !Array.isArray(modal.modes) || modal.modes.length === 0) {
+    throw new RangeError("ModalSourceSpec requires at least one mode");
+  }
+  assertOptNonNeg(modal.exciteNoise, "modal.exciteNoise");
+  assertOptPos(modal.exciteCutoffHz, "modal.exciteCutoffHz");
+  assertOptNonNeg(modal.pitchDrop, "modal.pitchDrop");
+  assertOptPos(modal.pitchDropSec, "modal.pitchDropSec");
+  for (const m of modal.modes) {
+    if (!Predicate.isObject(m)) throw new RangeError("ModalModeSpec must be an object");
+    assertReqPos(m.freq, "modal.freq"); assertOptNonNeg(m.amp, "modal.amp"); assertReqPos(m.decaySec, "modal.decaySec");
+  }
+}
 
 function validateSources(layer: SoundLayer): void {
+  if (!Predicate.isObject(layer)) throw new RangeError("SoundLayer must be an object");
   if (layer.osc === undefined && layer.noise === undefined && layer.modal === undefined && layer.karplus === undefined) {
     throw new RangeError("SoundLayer requires osc, noise, modal, or karplus");
   }
   if (layer.osc !== undefined) {
-    assertOptPos(layer.osc.freqFrom, "osc.freqFrom");
+    if (!Predicate.isObject(layer.osc) || !VALID_OSC_WAVES.has(layer.osc.wave)) throw new RangeError("Invalid SoundLayer osc.wave");
+    assertReqPos(layer.osc.freqFrom, "osc.freqFrom");
     assertOptPos(layer.osc.freqTo, "osc.freqTo");
     assertOptPos(layer.osc.pitchDecaySec, "osc.pitchDecaySec");
     assertOptNonNeg(layer.osc.fmRatio, "osc.fmRatio");
     assertOptNonNeg(layer.osc.fmDepth, "osc.fmDepth");
   }
-  if (layer.modal !== undefined) {
-    if (layer.modal.modes.length === 0) throw new RangeError("ModalSourceSpec requires at least one mode");
-    assertOptNonNeg(layer.modal.exciteNoise, "modal.exciteNoise");
-    assertOptPos(layer.modal.exciteCutoffHz, "modal.exciteCutoffHz");
-    assertOptNonNeg(layer.modal.pitchDrop, "modal.pitchDrop");
-    assertOptPos(layer.modal.pitchDropSec, "modal.pitchDropSec");
-    for (const m of layer.modal.modes) {
-      assertOptPos(m.freq, "modal.freq"); assertOptNonNeg(m.amp, "modal.amp"); assertOptPos(m.decaySec, "modal.decaySec");
-    }
-  }
+  if (layer.noise !== undefined && !VALID_NOISE_KINDS.has(layer.noise)) throw new RangeError("Invalid SoundLayer noise");
+  if (layer.modal !== undefined) validateModalSource(layer.modal);
   if (layer.karplus !== undefined) {
-    assertOptPos(layer.karplus.freq, "karplus.freq");
+    if (!Predicate.isObject(layer.karplus)) throw new RangeError("KarplusSourceSpec must be an object");
+    assertReqPos(layer.karplus.freq, "karplus.freq");
     assertOptNonNeg(layer.karplus.damping, "karplus.damping");
     assertOptNonNeg(layer.karplus.brightness, "karplus.brightness");
   }
@@ -120,7 +139,10 @@ export function validateLayer(layer: SoundLayer): void {
   assertOptNonNeg(layer.gain, "gain");
   assertOptNonNeg(layer.drive, "drive");
   if (layer.filter !== undefined) {
-    assertOptPos(layer.filter.cutFrom, "filter.cutFrom");
+    if (!Predicate.isObject(layer.filter) || !VALID_FILTER_KINDS.has(layer.filter.type)) {
+      throw new RangeError("Invalid SoundLayer filter.type");
+    }
+    assertReqPos(layer.filter.cutFrom, "filter.cutFrom");
     assertOptPos(layer.filter.cutTo, "filter.cutTo");
     assertOptPos(layer.filter.q, "filter.q");
   }
@@ -413,6 +435,73 @@ function validateLayeredDef(def: LayeredSoundDef, sampleRate: number): void {
     assertOptNonNeg(def.reverb.mix, "reverb.mix");
   }
   for (const l of def.layers) validateLayer(l);
+}
+
+function validateDuckMeta(duck: unknown, label: string): void {
+  if (duck === undefined) return;
+  if (!Predicate.isObject(duck) || !Array.isArray(duck.targets) || duck.targets.length === 0) {
+    throw new RangeError(`SoundDef "${label}" duck requires a non-empty targets array`);
+  }
+  if (typeof duck.db !== "number" || !Number.isFinite(duck.db)) throw new RangeError(`Invalid SoundDef "${label}" duck.db`);
+  assertOptNonNeg(duck.riseSec, `${label}.duck.riseSec`);
+  assertOptNonNeg(duck.holdSec, `${label}.duck.holdSec`);
+  assertOptNonNeg(duck.releaseSec, `${label}.duck.releaseSec`);
+}
+
+function validateCommonMeta(def: Record<string, unknown>, label: string): void {
+  if (def.bus !== undefined && (typeof def.bus !== "string" || !VALID_SUB_BUSES.has(def.bus))) {
+    throw new RangeError(`Invalid SoundDef "${label}" bus`);
+  }
+  if (def.priority !== undefined && (typeof def.priority !== "number" || !Number.isFinite(def.priority))) {
+    throw new RangeError(`Invalid SoundDef "${label}" priority`);
+  }
+  assertOptNonNeg(def.gain, `${label}.gain`);
+  assertOptNonNeg(def.minGapSec, `${label}.minGapSec`);
+  assertOptNonNeg(def.reverbSend, `${label}.reverbSend`);
+  assertOptNonNeg(def.pitchJitter, `${label}.pitchJitter`);
+  assertOptNonNeg(def.gainJitter, `${label}.gainJitter`);
+  validateDuckMeta(def.duck, label);
+}
+
+function validateContainerList(items: unknown, sep: string, kindLabel: string, depth: number, label: string): void {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new RangeError(`${kindLabel} "${label}" requires at least one ${sep === "#" ? "variant" : "part"}`);
+  }
+  for (let i = 0; i < items.length; i += 1) {
+    validateSoundDef(items[i], depth + 1, `${label}${sep}${String(i)}`);
+  }
+}
+
+function validateSwitchDef(def: Record<string, unknown>, depth: number, label: string): void {
+  if (!Predicate.isObject(def.cases)) throw new RangeError(`SwitchSoundDef "${label}" requires a cases object`);
+  const entries = Object.entries(def.cases);
+  if (entries.length === 0) throw new RangeError(`SwitchSoundDef "${label}" requires at least one case`);
+  if (typeof def.defaultVariant !== "string" || !Object.hasOwn(def.cases, def.defaultVariant)) {
+    throw new RangeError(`SwitchSoundDef "${label}" defaultVariant is not in cases`);
+  }
+  for (const [k, child] of entries) validateSoundDef(child, depth + 1, `${label}#${k}`);
+}
+
+/** Validates any SoundDef (layered, URL, or nested random/switch/layer container up to depth 4) — always throws RangeError on invalid recipes! */
+export function validateSoundDef(def: unknown, depth = 0, label = "sound"): void {
+  if (depth > MAX_SOUND_CONTAINER_DEPTH) {
+    throw new RangeError(`SoundDef container nesting exceeds max depth (${String(MAX_SOUND_CONTAINER_DEPTH)}) at "${label}"`);
+  }
+  if (!Predicate.isObject(def)) throw new RangeError(`SoundDef "${label}" must be an object`);
+  validateCommonMeta(def, label);
+  if ("layers" in def) {
+    if (!Array.isArray(def.layers)) throw new RangeError(`SoundDef "${label}" layers must be an array`);
+    validateLayeredDef({ layers: def.layers, ...(typeof def.gain === "number" ? { gain: def.gain } : {}), ...(Predicate.isObject(def.reverb) ? { reverb: def.reverb } : {}) }, 44100);
+    return;
+  }
+  if ("url" in def) {
+    if (typeof def.url !== "string" || def.url.trim().length === 0) throw new RangeError(`SoundDef "${label}" requires a non-empty url`);
+    return;
+  }
+  if (def.kind === "random") { validateContainerList(def.variants, "#", "RandomSoundDef", depth, label); return; }
+  if (def.kind === "switch") { validateSwitchDef(def, depth, label); return; }
+  if (def.kind === "layer") { validateContainerList(def.parts, ":p", "LayerContainerDef", depth, label); return; }
+  throw new RangeError(`Invalid SoundDef "${label}": expected layers, url, or kind ("random" | "switch" | "layer")`);
 }
 
 export function renderSoundPcm(def: LayeredSoundDef, sampleRate = 44100, seed = 1): Float32Array {

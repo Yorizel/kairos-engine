@@ -311,10 +311,21 @@ export interface MeasureClipJointsOptions {
   readonly foot?: string;
 }
 
+export interface ClipJointFrameSample {
+  readonly tick: number;
+  readonly sec: number;
+  readonly joints: Readonly<Record<string, number>>;
+  readonly spinePelvisTwistRad: number;
+  readonly tipPos?: readonly [number, number, number];
+  readonly footMinY?: number;
+}
+
 export interface ClipJointReport {
   readonly clip: string;
   readonly durationSec: number;
-  readonly frames: number;
+  readonly frameCount: number;
+  /** Per-frame measurement series (angle delta from rest per joint, rest-pose-compensated spine/pelvis twist, tip position & foot Y). */
+  readonly frames: ReadonlyArray<ClipJointFrameSample>;
   readonly joints: Readonly<Record<string, JointAngleStats>>;
   readonly maxStepDist: number;
   readonly maxAngleDeltaRad: number;
@@ -330,13 +341,6 @@ interface JointFrameSnap {
   readonly pos: ReadonlyArray<Vector3>;
   readonly quat: ReadonlyArray<Quaternion>;
 }
-
-function yawOfWorldQuat(q: Quaternion): number {
-  const fwd = new Vector3(0, 0, 1).applyQuaternion(q);
-  return Math.atan2(fwd.x, fwd.z);
-}
-
-const wrapAngleDiff = (a: number, b: number): number => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
 
 function collectTrackedJoints(root: Object3D): ReadonlyArray<Object3D> {
   const bones: Object3D[] = [];
@@ -387,42 +391,71 @@ interface AuxClipAcc {
   maxFoot: number;
 }
 
-function updatePerJointAcc(joints: ReadonlyArray<Object3D>, restLocal: ReadonlyArray<Quaternion>, perJoint: ReadonlyArray<JointAcc>): void {
+function updatePerJointAcc(
+  joints: ReadonlyArray<Object3D>,
+  restLocal: ReadonlyArray<Quaternion>,
+  perJoint: ReadonlyArray<JointAcc>,
+): Record<string, number> {
+  const frameAngles: Record<string, number> = {};
   for (let j = 0; j < joints.length; j += 1) {
     const obj = joints[j];
     const rec = perJoint[j];
     const restQ = restLocal[j];
     if (obj === undefined || rec === undefined || restQ === undefined) continue;
     const flex = obj.quaternion.angleTo(restQ);
+    if (obj.name.length > 0) frameAngles[obj.name] = flex;
     if (flex < rec.min) rec.min = flex;
     if (flex > rec.max) rec.max = flex;
     if (rec.prevQ !== undefined) rec.maxStep = Math.max(rec.maxStep, obj.quaternion.angleTo(rec.prevQ));
     rec.prevQ = obj.quaternion.clone();
   }
+  return frameAngles;
+}
+
+interface TwistTargets {
+  readonly spine?: Object3D;
+  readonly pelvis?: Object3D;
+  readonly tip?: Object3D;
+  readonly foot?: Object3D;
+  readonly restPelvisInv?: Quaternion;
+  readonly restSpineInv?: Quaternion;
+}
+
+function computeRestCompensatedTwist(
+  targets: TwistTargets,
+  scratch: { readonly q1: Quaternion; readonly q2: Quaternion },
+): number {
+  if (targets.spine === undefined || targets.pelvis === undefined || targets.restPelvisInv === undefined || targets.restSpineInv === undefined) return 0;
+  // Exact 3D twist around world Y invariant to GLB rest orientation & rigid pelvis tilt:
+  // D = inv(Wp * inv(Wp0)) * (Ws * inv(Ws0)), twist = 2 * atan2(|D.y|, D.w)
+  const dp = targets.pelvis.getWorldQuaternion(scratch.q1).multiply(targets.restPelvisInv);
+  const ds = targets.spine.getWorldQuaternion(scratch.q2).multiply(targets.restSpineInv);
+  dp.invert().multiply(ds);
+  if (dp.w < 0) dp.set(-dp.x, -dp.y, -dp.z, -dp.w);
+  return 2 * Math.atan2(Math.abs(dp.y), dp.w);
 }
 
 function updateAuxClipAcc(
-  targets: { readonly spine?: Object3D; readonly pelvis?: Object3D; readonly tip?: Object3D; readonly foot?: Object3D },
+  targets: TwistTargets,
   aux: AuxClipAcc,
   scratch: { readonly q1: Quaternion; readonly q2: Quaternion },
-): void {
-  if (targets.spine !== undefined && targets.pelvis !== undefined) {
-    const twist = wrapAngleDiff(
-      yawOfWorldQuat(targets.spine.getWorldQuaternion(scratch.q1)),
-      yawOfWorldQuat(targets.pelvis.getWorldQuaternion(scratch.q2)),
-    );
-    if (twist > aux.twist) aux.twist = twist;
-  }
+): { readonly twist: number; readonly tipPos?: readonly [number, number, number]; readonly footMinY?: number } {
+  const twist = computeRestCompensatedTwist(targets, scratch);
+  if (twist > aux.twist) aux.twist = twist;
+  const frameRes: { twist: number; tipPos?: readonly [number, number, number]; footMinY?: number } = { twist };
   if (targets.tip !== undefined) {
     const pt = targets.tip.getWorldPosition(new Vector3());
+    frameRes.tipPos = [pt.x, pt.y, pt.z];
     if (aux.prevTip !== undefined) aux.tipArc += pt.distanceTo(aux.prevTip);
     aux.prevTip = pt;
   }
   if (targets.foot !== undefined) {
     const fy = targets.foot.getWorldPosition(new Vector3()).y;
+    frameRes.footMinY = fy;
     if (fy < aux.minFoot) aux.minFoot = fy;
     if (fy > aux.maxFoot) aux.maxFoot = fy;
   }
+  return frameRes;
 }
 
 function summarizeJointSnaps(snaps: ReadonlyArray<JointFrameSnap>): { readonly maxDist: number; readonly maxAngle: number; readonly seamDist: number; readonly seamAngle: number } {
@@ -458,42 +491,20 @@ function buildJointStatsMap(joints: ReadonlyArray<Object3D>, perJoint: ReadonlyA
  * on any `Rig.instantiate()` or `.glb` `Object3D`, reporting per-joint angle ranges, spine-vs-pelvis twist,
  * tip arc length, foot height bounds, max per-frame step/angle jump, and loop-closure seam error!
  */
-export function measureClipJoints(root: Object3D, clip: AnimationClip, opts: MeasureClipJointsOptions = {}): ClipJointReport {
-  const frames = Math.max(2, Math.floor(opts.frames ?? 24));
-  const joints = collectTrackedJoints(root);
-  const restLocal = joints.map((j) => j.quaternion.clone());
-  const restPos = joints.map((j) => j.position.clone());
+function resolveClipMeasurementTargets(joints: ReadonlyArray<Object3D>, opts: MeasureClipJointsOptions): TwistTargets {
   const spine = findNamedJoint(joints, opts.spine, /spine|chest|torso/iu);
   const pelvis = findNamedJoint(joints, opts.pelvis, /pelvis|hips|root/iu);
   const tip = findNamedJoint(joints, opts.tip, /tip|blade|hand|wrist/iu);
   const foot = findNamedJoint(joints, opts.foot, /foot|ankle|toe/iu);
-  const targets = {
-    ...(spine === undefined ? {} : { spine }),
-    ...(pelvis === undefined ? {} : { pelvis }),
+  return {
+    ...(spine === undefined ? {} : { spine, restSpineInv: spine.getWorldQuaternion(new Quaternion()).invert() }),
+    ...(pelvis === undefined ? {} : { pelvis, restPelvisInv: pelvis.getWorldQuaternion(new Quaternion()).invert() }),
     ...(tip === undefined ? {} : { tip }),
     ...(foot === undefined ? {} : { foot }),
   };
+}
 
-  const mixer = new AnimationMixer(root);
-  const action = mixer.clipAction(clip);
-  // Clamp at t = clip.duration (LoopOnce) so the final frame truly evaluates the end pose and open clips report real seam error!
-  action.setLoop(LoopOnce, 1);
-  action.clampWhenFinished = true;
-  action.play();
-  const perJoint: JointAcc[] = joints.map(() => ({ min: Infinity, max: 0, maxStep: 0, prevQ: undefined }));
-  const snaps: JointFrameSnap[] = [];
-  const aux: AuxClipAcc = { twist: 0, tipArc: 0, prevTip: undefined, minFoot: Infinity, maxFoot: -Infinity };
-  const scratch = { q1: new Quaternion(), q2: new Quaternion() };
-
-  for (let i = 0; i < frames; i += 1) {
-    mixer.setTime((i / (frames - 1)) * clip.duration);
-    root.updateMatrixWorld(true);
-    snaps.push(captureJointSnap(joints));
-    updatePerJointAcc(joints, restLocal, perJoint);
-    updateAuxClipAcc(targets, aux, scratch);
-  }
-  mixer.stopAllAction();
-  mixer.uncacheRoot(root);
+function restoreJointRestPose(root: Object3D, joints: ReadonlyArray<Object3D>, restLocal: ReadonlyArray<Quaternion>, restPos: ReadonlyArray<Vector3>): void {
   for (let j = 0; j < joints.length; j += 1) {
     const restQ = restLocal[j];
     const restP = restPos[j];
@@ -501,12 +512,58 @@ export function measureClipJoints(root: Object3D, clip: AnimationClip, opts: Mea
     if (restP !== undefined) joints[j]?.position.copy(restP);
   }
   root.updateMatrixWorld(true);
+}
+
+/**
+ * Headless skeletal clip measurement (0 GPU, 0 Chrome): evaluates a Three.js `AnimationClip` across `frames`
+ * on any `Rig.instantiate()` or `.glb` `Object3D`, reporting per-frame series, per-joint angle ranges,
+ * rest-pose-compensated 3D spine-vs-pelvis twist, tip arc length, foot height bounds, and loop-closure seam error!
+ */
+export function measureClipJoints(root: Object3D, clip: AnimationClip, opts: MeasureClipJointsOptions = {}): ClipJointReport {
+  const frameCount = Math.max(2, Math.floor(opts.frames ?? 24));
+  root.updateMatrixWorld(true);
+  const joints = collectTrackedJoints(root);
+  const restLocal = joints.map((j) => j.quaternion.clone());
+  const restPos = joints.map((j) => j.position.clone());
+  const scratch = { q1: new Quaternion(), q2: new Quaternion() };
+  const targets = resolveClipMeasurementTargets(joints, opts);
+
+  const mixer = new AnimationMixer(root);
+  const action = mixer.clipAction(clip);
+  action.setLoop(LoopOnce, 1);
+  action.clampWhenFinished = true;
+  action.play();
+  const perJoint: JointAcc[] = joints.map(() => ({ min: Infinity, max: 0, maxStep: 0, prevQ: undefined }));
+  const snaps: JointFrameSnap[] = [];
+  const series: ClipJointFrameSample[] = [];
+  const aux: AuxClipAcc = { twist: 0, tipArc: 0, prevTip: undefined, minFoot: Infinity, maxFoot: -Infinity };
+
+  for (let i = 0; i < frameCount; i += 1) {
+    const sec = (i / (frameCount - 1)) * clip.duration;
+    mixer.setTime(sec);
+    root.updateMatrixWorld(true);
+    snaps.push(captureJointSnap(joints));
+    const frameJoints = updatePerJointAcc(joints, restLocal, perJoint);
+    const fAux = updateAuxClipAcc(targets, aux, scratch);
+    series.push({
+      tick: Math.round(sec * 60),
+      sec,
+      joints: frameJoints,
+      spinePelvisTwistRad: fAux.twist,
+      ...(fAux.tipPos === undefined ? {} : { tipPos: fAux.tipPos }),
+      ...(fAux.footMinY === undefined ? {} : { footMinY: fAux.footMinY }),
+    });
+  }
+  mixer.stopAllAction();
+  mixer.uncacheRoot(root);
+  restoreJointRestPose(root, joints, restLocal, restPos);
 
   const summary = summarizeJointSnaps(snaps);
   return {
     clip: clip.name,
     durationSec: clip.duration,
-    frames,
+    frameCount,
+    frames: series,
     joints: buildJointStatsMap(joints, perJoint),
     maxStepDist: summary.maxDist,
     maxAngleDeltaRad: summary.maxAngle,

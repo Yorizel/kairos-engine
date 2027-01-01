@@ -405,8 +405,29 @@ export function mixSoundTrackPcm(
   return finalizeMixBuses(busMap, revInL, revInR, options, sr);
 }
 
-/** Encodes mono `Float32Array` OR `StereoPcm` (`{ left, right }`) into a standard 16-bit PCM `.wav` buffer. */
-export function encodeWav(pcm: Float32Array | StereoPcm, sampleRate = 44100): Uint8Array {
+export interface EncodeWavOptions {
+  /** When true, throws RangeError if any input PCM sample exceeds `[-1, 1]` instead of clamping silently. */
+  readonly throwOnClip?: boolean;
+}
+
+function assertChannelNoClip(buf: Float32Array, ch: string): void {
+  for (let i = 0; i < buf.length; i += 1) {
+    const v = buf[i] ?? 0;
+    if (!Number.isFinite(v) || Math.abs(v) > 1) {
+      throw new RangeError(`encodeWav input clipped on ${ch} sample ${String(i)} (${String(v)})`);
+    }
+  }
+}
+
+function assertNoClip(pcm: Float32Array | StereoPcm): void {
+  if (pcm instanceof Float32Array) { assertChannelNoClip(pcm, "mono"); return; }
+  assertChannelNoClip(pcm.left, "left");
+  assertChannelNoClip(pcm.right, "right");
+}
+
+/** Encodes mono `Float32Array` OR `StereoPcm` (`{ left, right }`) into a standard 16-bit PCM `.wav` buffer (pass `{ throwOnClip: true }` to refuse out-of-range samples instead of clamping). */
+export function encodeWav(pcm: Float32Array | StereoPcm, sampleRate = 44100, options?: EncodeWavOptions): Uint8Array {
+  if (options?.throwOnClip === true) assertNoClip(pcm);
   const isStereo = !(pcm instanceof Float32Array);
   const channels = isStereo ? 2 : 1;
   const frames = isStereo ? Math.min(pcm.left.length, pcm.right.length) : pcm.length;

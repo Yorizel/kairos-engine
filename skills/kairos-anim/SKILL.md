@@ -104,7 +104,7 @@ export function verifyAnimSolvers(): void {
   const rootPath = sampleClipRootPath(retargeted);
   const inst = SIGNAL_ARM_RIG.instantiate([retargeted]);
   const report = measureClipJoints(inst, retargeted, { frames: 12 });
-  if (report.frames !== 12 || rootPath.duration <= 0) throw new RangeError("Invalid clip metrics");
+  if (report.frames.length !== 12 || rootPath.duration <= 0) throw new RangeError("Invalid clip metrics");
   smear.geometry.dispose();
   smear.material.dispose();
 }

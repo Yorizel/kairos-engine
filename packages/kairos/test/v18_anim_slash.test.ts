@@ -342,7 +342,9 @@ describe("v0.18.0: AAA Animation Solvers, Mocap Retarget/RootPath, TSL Slash 32x
       const beforeDec = await decodeImageToRgba(new Uint8Array(readFileSync(pngPath)));
       // --compare === --out reads BEFORE first, composites BEFORE | AFTER (width = 2*W + 4)!
       const cmp = await runPreviewDetailed({ file: sfxMod, sound: "hit", out: pngPath, compare: pngPath });
-      expect(cmp.compare).toBe(pngPath);
+      expect(cmp.compare?.before).toBe(pngPath);
+      expect(cmp.compare?.rmsDiff).toBe(0);
+      expect(cmp.compare?.changedPct).toBe(0);
       const afterDec = await decodeImageToRgba(new Uint8Array(readFileSync(pngPath)));
       expect(afterDec.width).toBe(beforeDec.width * 2 + 4);
       expect(afterDec.height).toBe(beforeDec.height);

@@ -4,12 +4,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { renderSoundPcm } from "../client/_sound_dsp.ts";
+import { renderSoundPcm, validateSoundDef } from "../client/_sound_dsp.ts";
 import { fftRadix2, inspectAudioPcm } from "../client/_sound_inspect.ts";
 import type { LayeredSoundDef, SoundDef, StereoPcm, UrlSoundDef } from "../client/_sound_types.ts";
-import { decodeLocalStereoAudioViaFfmpeg } from "./_audio.ts";
+import { decodeLocalStereoAudioViaFfmpeg, readWavSampleRate } from "./_audio.ts";
+import { drawBitmapLabel } from "./_bitmap_font.ts";
 import { encodePng } from "./_dawn.ts";
-import type { DoctorIssue, DoctorReport } from "./doctor.ts";
+import type { DoctorAudioSoundMetrics, DoctorIssue, DoctorReport } from "./doctor.ts";
 
 const IMG_W = 960;
 const IMG_H = 540;
@@ -40,10 +41,9 @@ function isUrlDef(v: unknown): v is UrlSoundDef {
 
 function isSoundDef(v: unknown): v is SoundDef {
   if (!Predicate.isObject(v)) return false;
-  if (isLayeredDef(v) || isUrlDef(v)) return true;
-  if (v.kind === "random" && Array.isArray(v.variants)) return true;
-  if (v.kind === "switch" && Predicate.isObject(v.cases) && typeof v.defaultVariant === "string") return true;
-  return v.kind === "layer" && Array.isArray(v.parts);
+  if (Array.isArray(v.layers)) return true;
+  if (typeof v.url === "string" && (v.url.trim() === "" || AUDIO_URL_RE.test(v.url))) return true;
+  return v.kind === "random" || v.kind === "switch" || v.kind === "layer";
 }
 
 function insertCatalogSound(out: Map<string, SoundDef>, key: string, qualified: string, val: SoundDef): void {
@@ -101,7 +101,9 @@ function renderLeafStereo(leaf: LayeredSoundDef | UrlSoundDef, outerGain: number
     return { stereo: { left: scaled, right: scaled }, preScaledClipped };
   }
   const rawSt = decodeLocalStereoAudioViaFfmpeg(leaf.url, ctx.sampleRate, ctx.baseDir, ctx.publicDir);
-  return { stereo: scaleStereo(rawSt, outerGain * (leaf.gain ?? 1)), preScaledClipped: false };
+  const totalGain = outerGain * (leaf.gain ?? 1);
+  const preScaledClipped = totalGain < 1 && inspectAudioPcm(rawSt, ctx.sampleRate).issues.includes("clipping");
+  return { stereo: scaleStereo(rawSt, totalGain), preScaledClipped };
 }
 
 function sumRenderedStereo(items: ReadonlyArray<RenderedVariantPcm>): RenderedVariantPcm {
@@ -230,17 +232,22 @@ function drawWaveformPanel(rgba: Uint8Array, pcm: Float32Array | StereoPcm): voi
     putPx(rgba, x, midY + Math.round(halfH * 0.5), gridHalf);
   }
   const { channels, length: n } = toChannels(pcm);
-  if (n === 0) return;
-  for (let col = 0; col < PLOT_W; col += 1) {
-    const i0 = Math.floor((col * n) / PLOT_W);
-    const i1 = Math.max(i0 + 1, Math.floor(((col + 1) * n) / PLOT_W));
-    const mm = scanWaveSpan(channels, i0, i1, n);
-    const yHi = Math.max(WAVE_TOP, Math.min(WAVE_BOT - 1, midY - Math.round(mm.max * halfH)));
-    const yLo = Math.max(WAVE_TOP, Math.min(WAVE_BOT - 1, midY - Math.round(mm.min * halfH)));
-    const clipped = Math.abs(mm.max) >= 0.99 || Math.abs(mm.min) >= 0.99;
-    const rgb: Rgb = clipped ? [255, 76, 76] : [82, 224, 240];
-    for (let y = yHi; y <= yLo; y += 1) putPx(rgba, PAD_X + col, y, rgb);
+  if (n > 0) {
+    for (let col = 0; col < PLOT_W; col += 1) {
+      const i0 = Math.floor((col * n) / PLOT_W);
+      const i1 = Math.max(i0 + 1, Math.floor(((col + 1) * n) / PLOT_W));
+      const mm = scanWaveSpan(channels, i0, i1, n);
+      const yHi = Math.max(WAVE_TOP, Math.min(WAVE_BOT - 1, midY - Math.round(mm.max * halfH)));
+      const yLo = Math.max(WAVE_TOP, Math.min(WAVE_BOT - 1, midY - Math.round(mm.min * halfH)));
+      const clipped = Math.abs(mm.max) >= 0.99 || Math.abs(mm.min) >= 0.99;
+      const rgb: Rgb = clipped ? [255, 76, 76] : [82, 224, 240];
+      for (let y = yHi; y <= yLo; y += 1) putPx(rgba, PAD_X + col, y, rgb);
+    }
   }
+  // Draw labels LAST so loud t=0 attacks never paint over them!
+  const dims = { w: IMG_W, h: IMG_H };
+  drawBitmapLabel(rgba, dims, { x: PAD_X + 6, y: WAVE_TOP + 6 }, "0DB", [210, 224, 244]);
+  drawBitmapLabel(rgba, dims, { x: PAD_X + 6, y: midY - Math.round(halfH * 0.5) - 3 }, "-6DB", [170, 188, 214]);
 }
 
 function accumulateFrameMagSq(
@@ -268,11 +275,27 @@ function accumulateFrameMagSq(
 
 function drawSpecBandDividers(rgba: Uint8Array, panelH: number, minHz: number, maxHz: number, logSpan: number): void {
   const divRgb: Rgb = [180, 195, 220];
+  const dims = { w: IMG_W, h: IMG_H };
+  const rowOf = (hz: number): number => Math.round((1 - Math.log(hz / minHz) / logSpan) * (panelH - 1));
   for (const bandHz of [80, 300, 2500]) {
     if (bandHz <= minHz || bandHz >= maxHz) continue;
-    const row = Math.round((1 - Math.log(bandHz / minHz) / logSpan) * (panelH - 1));
+    const row = rowOf(bandHz);
     for (let x = PAD_X; x < PAD_X + PLOT_W; x += 4) putPx(rgba, x, SPEC_TOP + row, divRgb);
   }
+  const bandLabels: ReadonlyArray<readonly [string, number]> = [
+    ["HIGH", Math.min(maxHz * 0.72, 6500)],
+    ["MID", 950],
+    ["LOW", 155],
+    ["SUB", 48],
+  ];
+  for (const [label, hz] of bandLabels) {
+    if (hz <= minHz || hz >= maxHz) continue;
+    drawBitmapLabel(rgba, dims, { x: PAD_X + 6, y: SPEC_TOP + Math.max(4, Math.min(panelH - 12, rowOf(hz) - 3)) }, label);
+  }
+  // Right-edge dB color scale reference ticks
+  drawBitmapLabel(rgba, dims, { x: PAD_X + PLOT_W - 26, y: SPEC_TOP + 6 }, "0DB", [255, 232, 160]);
+  drawBitmapLabel(rgba, dims, { x: PAD_X + PLOT_W - 38, y: SPEC_TOP + Math.floor(panelH * 0.5) - 3 }, "-36DB", [230, 130, 120]);
+  drawBitmapLabel(rgba, dims, { x: PAD_X + PLOT_W - 38, y: SPEC_BOT - 14 }, "-72DB", [145, 160, 200]);
 }
 
 function drawSpectrogramPanel(rgba: Uint8Array, pcm: Float32Array | StereoPcm, sr: number): void {
@@ -337,14 +360,26 @@ function selectPreviewVariant(
   return chosen;
 }
 
-export async function runPreviewSound(
+function toStructuredMetrics(rep: ReturnType<typeof inspectAudioPcm>) {
+  return {
+    rmsDb: rep.rmsDb,
+    peakDb: rep.peakDb,
+    crest: rep.crestDb,
+    dc: rep.dcOffset,
+    zcrHz: rep.zcrHz,
+    bands: rep.bands,
+    durationSec: rep.durationSec,
+  };
+}
+
+export async function runPreviewSoundDetailed(
   filePath: string,
   soundId: string,
   outPath: string,
   opts?: { readonly sampleRate?: number; readonly publicDir?: string },
-): Promise<string> {
-  const sampleRate = opts?.sampleRate ?? 44100;
+): Promise<{ readonly summary: string; readonly metrics: Readonly<Record<string, unknown>> }> {
   const abs = resolve(filePath);
+  const sampleRate = opts?.sampleRate ?? (isAudioFilePath(abs) ? readWavSampleRate(abs) : undefined) ?? 44100;
   const resolved: { readonly label: string; readonly pcm: Float32Array | StereoPcm } = isAudioFilePath(abs)
     ? { label: soundId === "*" ? filePath : soundId, pcm: decodeLocalStereoAudioViaFfmpeg(abs, sampleRate, undefined, opts?.publicDir) }
     : await (async () => {
@@ -357,34 +392,77 @@ export async function runPreviewSound(
   const report = inspectAudioPcm(resolved.pcm, sampleRate);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, renderSoundSpectrogramPng(resolved.pcm, sampleRate));
-  return `[kairos preview sound] id=${resolved.label} ${report.summary} out=${outPath}`;
+  return {
+    summary: `[kairos preview sound] id=${resolved.label} ${report.summary} out=${outPath}`,
+    metrics: { id: resolved.label, sampleRate, ...toStructuredMetrics(report), issues: report.issues },
+  };
 }
 
-function auditOneVariant(variant: RenderableSoundVariant, sampleRate: number, issues: DoctorIssue[]): void {
+export async function runPreviewSound(
+  filePath: string,
+  soundId: string,
+  outPath: string,
+  opts?: { readonly sampleRate?: number; readonly publicDir?: string },
+): Promise<string> {
+  return (await runPreviewSoundDetailed(filePath, soundId, outPath, opts)).summary;
+}
+
+function auditOneVariant(
+  variant: RenderableSoundVariant,
+  sampleRate: number,
+  issues: DoctorIssue[],
+  sounds: DoctorAudioSoundMetrics[],
+): void {
   try {
     const rendered = variant.render();
     const rep = inspectAudioPcm(rendered.stereo, sampleRate);
+    const localIssues = [...rep.issues];
     for (const code of rep.issues) issues.push({ code, object: variant.label, message: rep.summary });
     if (rendered.preScaledClipped && !rep.issues.includes("clipping")) {
+      localIssues.push("clipping");
       issues.push({ code: "clipping", object: variant.label, message: `pre-outer-gain leaf clipped (${rep.summary})` });
     }
+    sounds.push({ id: variant.label, ok: localIssues.length === 0, issues: localIssues, metrics: toStructuredMetrics(rep) });
   } catch (err: unknown) {
-    issues.push({ code: "load_error", object: variant.label, message: err instanceof Error ? err.message : String(err) });
+    const msg = err instanceof Error ? err.message : String(err);
+    issues.push({ code: "load_error", object: variant.label, message: msg });
+    sounds.push({ id: variant.label, ok: false, issues: ["load_error"] });
   }
+}
+
+function auditCatalogEntry(
+  id: string,
+  def: SoundDef,
+  ctx: AudioResolveCtx,
+  out: { readonly issues: DoctorIssue[]; readonly sounds: DoctorAudioSoundMetrics[] },
+): number {
+  try {
+    validateSoundDef(def, 0, id);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    out.issues.push({ code: "invalid_def", object: id, message: msg });
+    out.sounds.push({ id, ok: false, issues: ["invalid_def"] });
+    return 1;
+  }
+  const variants = expandDefVariants(id, def, ctx);
+  for (const variant of variants) auditOneVariant(variant, ctx.sampleRate, out.issues, out.sounds);
+  return variants.length;
 }
 
 export async function runDoctorAudio(
   filePath: string,
   opts?: { readonly sampleRate?: number; readonly publicDir?: string },
 ): Promise<DoctorReport> {
-  const sampleRate = opts?.sampleRate ?? 44100;
   const abs = resolve(filePath);
+  const sampleRate = opts?.sampleRate ?? (isAudioFilePath(abs) ? readWavSampleRate(abs) : undefined) ?? 44100;
   const issues: DoctorIssue[] = [];
+  const sounds: DoctorAudioSoundMetrics[] = [];
   if (isAudioFilePath(abs)) {
     const pcm = decodeLocalStereoAudioViaFfmpeg(abs, sampleRate, undefined, opts?.publicDir);
     const rep = inspectAudioPcm(pcm, sampleRate);
     for (const code of rep.issues) issues.push({ code, object: filePath, message: rep.summary });
-    return { ok: issues.length === 0, summary: `[kairos doctor audio] ${filePath} ${rep.summary}`, issues };
+    sounds.push({ id: filePath, ok: rep.issues.length === 0, issues: rep.issues, metrics: toStructuredMetrics(rep) });
+    return { ok: issues.length === 0, summary: `[kairos doctor audio] ${filePath} ${rep.summary}`, issues, sounds };
   }
   const mod: unknown = await import(pathToFileURL(abs).href);
   if (!Predicate.isObject(mod)) throw new RangeError(`Audio doctor file "${filePath}" did not export an object`);
@@ -392,15 +470,11 @@ export async function runDoctorAudio(
   if (catalog.size === 0) throw new RangeError(`No SoundDef exports found in "${filePath}"`);
   const ctx: AudioResolveCtx = { baseDir: dirname(abs), sampleRate, ...(opts?.publicDir === undefined ? {} : { publicDir: opts.publicDir }) };
   const checked = { count: 0 };
-  for (const [id, def] of catalog) {
-    for (const variant of expandDefVariants(id, def, ctx)) {
-      checked.count += 1;
-      auditOneVariant(variant, sampleRate, issues);
-    }
-  }
+  for (const [id, def] of catalog) checked.count += auditCatalogEntry(id, def, ctx, { issues, sounds });
   return {
     ok: issues.length === 0,
     summary: `[kairos doctor audio] checked=${String(checked.count)} issues=${String(issues.length)}`,
     issues,
+    sounds,
   };
 }

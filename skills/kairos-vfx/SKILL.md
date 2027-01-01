@@ -10,7 +10,7 @@ Combine layered GPU particles/ribbons, Fresnel rim flashes, and studio-grade hyb
 ## Subpath Map
 - `kairos/client/vfx`: `makeVfx` — built-in default textures (`soft` default for `burst`, `spark`, `puff`, or explicit `tex: "quad"`), `burst`, `mesh`, `light`, `ribbon` (`cut()`), `stepTrails`, `shiftOrigin`, `warm`, `reset`, `resetRng`
 - `kairos/client/slash`: `createSlashFlowTexture`, `makeSlashMesh`, `strikeWindow` — 32×4 TSL crescent slash (ink outline + additive halo + active white core inside `contains()`)
-- `kairos/client/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `mixSoundTrackPcm`, `renderSoundPcm`, `inspectAudioPcm`, `encodeWav`
+- `kairos/client/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `mixSoundTrackPcm`, `renderSoundPcm`, `inspectAudioPcm`, `validateSoundDef`, `encodeWav`
 - `kairos/client/cues`: `makeCuePresenter`, `defineEventCue`
 
 ## Layering Formula

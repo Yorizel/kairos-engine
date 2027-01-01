@@ -1,13 +1,17 @@
 // Internal mocap clip retargeting & root-motion path sampler re-exported by `kairos/client/anim` (supports CC0 GLB libraries like UAL1_Standard.glb + extras.path!).
 
 import { Predicate } from "effect";
-import { AnimationClip, VectorKeyframeTrack, type KeyframeTrack } from "three/webgpu";
+import { AnimationClip, Quaternion, QuaternionKeyframeTrack, VectorKeyframeTrack, type KeyframeTrack, type Object3D } from "three/webgpu";
 
 export interface RetargetClipOptions {
   /** Optional explicit source-bone -> target-bone map (checked first; throws if two source bones map to the same target!). */
   readonly boneMap?: Readonly<Record<string, string>>;
   /** Target skeleton bone names; enables automatic normalization (`mixamorig1:Hips` / `DEF-pelvis` / `Armature/Hips` -> `pelvis`) & orphan track pruning. */
   readonly targetBones?: ReadonlyArray<string>;
+  /** Optional source skeleton root for rest-pose delta transfer (`qDst = inv(dstParentW)*srcParentW * qSrc * inv(srcW)*dstW`). */
+  readonly sourceRig?: Object3D;
+  /** Optional target skeleton root paired with `sourceRig` for exact rest-pose delta retargeting (fixes twisted shoulders/arms across different bind poses!). */
+  readonly targetRig?: Object3D;
   /** Target root/pelvis bone name whose XZ translation should be stripped when `stripRootXZ` is true. */
   readonly rootBone?: string;
   /** Strip horizontal XZ translation from `rootBone.position` (keeping vertical Y bounce!) so ECS Transform drives locomotion without foot skating. */
@@ -77,18 +81,68 @@ function resolveTargetBone(srcBone: string, lookup: TargetLookup, dropUnmatched:
   return norm === undefined ? undefined : { bone: norm, prio: 1 };
 }
 
-function cloneTrackWithName(track: KeyframeTrack, newName: string, stripXZ: boolean, hipScale: number): KeyframeTrack {
+interface BoneRestWorld {
+  readonly worldQ: Quaternion;
+  readonly parentWorldQ: Quaternion;
+}
+
+function collectRestWorldMap(root: Object3D | undefined): ReadonlyMap<string, BoneRestWorld> | undefined {
+  if (root === undefined) return undefined;
+  root.updateMatrixWorld(true);
+  // Express rest rotations relative to `root` so placing a rig under a rotated scene parent never skews retargeting!
+  const rootInv = root.getWorldQuaternion(new Quaternion()).invert();
+  const map = new Map<string, BoneRestWorld>();
+  root.traverse((obj) => {
+    if (obj.name.length === 0) return;
+    const worldQ = rootInv.clone().multiply(obj.getWorldQuaternion(new Quaternion()));
+    const parentWorldQ = obj === root || obj.parent === null
+      ? new Quaternion()
+      : rootInv.clone().multiply(obj.parent.getWorldQuaternion(new Quaternion()));
+    const entry: BoneRestWorld = { worldQ, parentWorldQ };
+    map.set(obj.name, entry);
+    const san = sanitizeGltfName(obj.name);
+    if (!map.has(san)) map.set(san, entry);
+  });
+  return map;
+}
+
+function applyRestPoseDelta(track: QuaternionKeyframeTrack, srcRest: BoneRestWorld, dstRest: BoneRestWorld): void {
+  // Exact world-delta transfer: qDstLocal = inv(dstParentW) * srcParentW * qSrcLocal * inv(srcW) * dstW
+  const preQ = dstRest.parentWorldQ.clone().invert().multiply(srcRest.parentWorldQ);
+  const postQ = srcRest.worldQ.clone().invert().multiply(dstRest.worldQ);
+  const q = new Quaternion();
+  const prev = new Quaternion();
+  const vals = track.values;
+  for (let i = 0; i < vals.length; i += 4) {
+    q.set(vals[i] ?? 0, vals[i + 1] ?? 0, vals[i + 2] ?? 0, vals[i + 3] ?? 1);
+    q.premultiply(preQ).multiply(postQ).normalize();
+    if (i > 0 && q.dot(prev) < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+    vals[i] = q.x; vals[i + 1] = q.y; vals[i + 2] = q.z; vals[i + 3] = q.w;
+    prev.copy(q);
+  }
+}
+
+function scalePosTrackValues(vals: Float32Array | Float64Array, stripXZ: boolean, hipScale: number): void {
+  const baseX = stripXZ ? (vals[0] ?? 0) : 0;
+  const baseZ = stripXZ ? (vals[2] ?? 0) : 0;
+  for (let i = 0; i < vals.length; i += 3) {
+    vals[i] = stripXZ ? baseX * hipScale : (vals[i] ?? 0) * hipScale;
+    vals[i + 1] = (vals[i + 1] ?? 0) * hipScale;
+    vals[i + 2] = stripXZ ? baseZ * hipScale : (vals[i + 2] ?? 0) * hipScale;
+  }
+}
+
+function cloneTrackWithName(
+  track: KeyframeTrack,
+  newName: string,
+  opts: { readonly stripXZ: boolean; readonly hipScale: number; readonly srcRest?: BoneRestWorld; readonly dstRest?: BoneRestWorld },
+): KeyframeTrack {
   const cloned = track.clone();
   cloned.name = newName;
   if (cloned instanceof VectorKeyframeTrack && newName.endsWith(".position")) {
-    const vals = cloned.values;
-    const baseX = stripXZ ? (vals[0] ?? 0) : 0;
-    const baseZ = stripXZ ? (vals[2] ?? 0) : 0;
-    for (let i = 0; i < vals.length; i += 3) {
-      vals[i] = stripXZ ? baseX * hipScale : (vals[i] ?? 0) * hipScale;
-      vals[i + 1] = (vals[i + 1] ?? 0) * hipScale;
-      vals[i + 2] = stripXZ ? baseZ * hipScale : (vals[i + 2] ?? 0) * hipScale;
-    }
+    scalePosTrackValues(cloned.values, opts.stripXZ, opts.hipScale);
+  } else if (cloned instanceof QuaternionKeyframeTrack && opts.srcRest !== undefined && opts.dstRest !== undefined) {
+    applyRestPoseDelta(cloned, opts.srcRest, opts.dstRest);
   }
   return cloned;
 }
@@ -108,10 +162,30 @@ function scaleUserDataPath(raw: unknown, hipScale: number): unknown {
   });
 }
 
+function lookupRestPair(
+  srcBone: string,
+  dstBone: string,
+  srcMap: ReadonlyMap<string, BoneRestWorld> | undefined,
+  dstMap: ReadonlyMap<string, BoneRestWorld> | undefined,
+): { readonly srcRest?: BoneRestWorld; readonly dstRest?: BoneRestWorld } {
+  if (srcMap === undefined || dstMap === undefined) return {};
+  const leaf = extractLeafBoneName(srcBone);
+  const srcRest = srcMap.get(srcBone) ?? srcMap.get(leaf) ?? srcMap.get(sanitizeGltfName(leaf));
+  const dstRest = dstMap.get(dstBone) ?? dstMap.get(sanitizeGltfName(dstBone));
+  return srcRest !== undefined && dstRest !== undefined ? { srcRest, dstRest } : {};
+}
+
 function insertRetargetTrack(
   track: KeyframeTrack,
   lookup: TargetLookup,
-  cfg: { readonly dropUnmatched: boolean; readonly stripRootXZ: boolean; readonly rootBone?: string; readonly hipScale: number },
+  cfg: {
+    readonly dropUnmatched: boolean;
+    readonly stripRootXZ: boolean;
+    readonly rootBone?: string;
+    readonly hipScale: number;
+    readonly srcRestMap?: ReadonlyMap<string, BoneRestWorld>;
+    readonly dstRestMap?: ReadonlyMap<string, BoneRestWorld>;
+  },
   chosen: Map<string, { readonly prio: number; readonly track: KeyframeTrack }>,
 ): void {
   const dot = track.name.lastIndexOf(".");
@@ -121,7 +195,7 @@ function insertRetargetTrack(
   const resolved = resolveTargetBone(srcBone, lookup, cfg.dropUnmatched);
   if (resolved === undefined) {
     if (!cfg.dropUnmatched && !chosen.has(track.name)) {
-      chosen.set(track.name, { prio: 0, track: cloneTrackWithName(track, track.name, false, cfg.hipScale) });
+      chosen.set(track.name, { prio: 0, track: cloneTrackWithName(track, track.name, { stripXZ: false, hipScale: cfg.hipScale }) });
     }
     return;
   }
@@ -129,21 +203,35 @@ function insertRetargetTrack(
   const prev = chosen.get(targetName);
   if (prev !== undefined && prev.prio >= resolved.prio) return;
   const stripXZ = cfg.stripRootXZ && prop === "position" && resolved.bone === cfg.rootBone;
-  chosen.set(targetName, { prio: resolved.prio, track: cloneTrackWithName(track, targetName, stripXZ, cfg.hipScale) });
+  chosen.set(targetName, {
+    prio: resolved.prio,
+    track: cloneTrackWithName(track, targetName, { stripXZ, hipScale: cfg.hipScale, ...lookupRestPair(srcBone, resolved.bone, cfg.srcRestMap, cfg.dstRestMap) }),
+  });
 }
 
-/** Retargets a Three.js/GLB `AnimationClip` onto another skeleton without mutating the source clip (deduplicates tracks by priority `boneMap > exact > normalized`). */
-export function retargetClip(clip: AnimationClip, options: RetargetClipOptions = {}): AnimationClip {
+function validateRetargetOptions(options: RetargetClipOptions): number {
   const hipScale = options.hipScale ?? 1;
   if (!Number.isFinite(hipScale) || hipScale <= 0) throw new RangeError(`Invalid retargetClip hipScale: ${String(hipScale)}`);
   if (options.stripRootXZ === true && options.rootBone === undefined) {
     throw new RangeError("retargetClip requires `rootBone` when `stripRootXZ` is true");
   }
+  if ((options.sourceRig === undefined) !== (options.targetRig === undefined)) {
+    throw new RangeError("retargetClip requires both `sourceRig` and `targetRig` together for rest-pose retargeting");
+  }
+  return hipScale;
+}
+
+/** Retargets a Three.js/GLB `AnimationClip` onto another skeleton without mutating the source clip (deduplicates by priority & supports rest-pose delta transfer!). */
+export function retargetClip(clip: AnimationClip, options: RetargetClipOptions = {}): AnimationClip {
+  const hipScale = validateRetargetOptions(options);
+  const srcRestMap = collectRestWorldMap(options.sourceRig);
+  const dstRestMap = collectRestWorldMap(options.targetRig);
   const cfg = {
     dropUnmatched: options.dropUnmatched ?? (options.targetBones !== undefined),
     stripRootXZ: options.stripRootXZ === true,
     hipScale,
     ...(options.rootBone === undefined ? {} : { rootBone: options.rootBone }),
+    ...(srcRestMap === undefined || dstRestMap === undefined ? {} : { srcRestMap, dstRestMap }),
   };
   const lookup = buildTargetLookup(options.targetBones, options.boneMap);
   const chosen = new Map<string, { readonly prio: number; readonly track: KeyframeTrack }>();

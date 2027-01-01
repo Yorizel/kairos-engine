@@ -5,9 +5,9 @@
 
 import type { Vec3 } from "../protocol/volume.ts";
 import { makeClientRng } from "./_rng.ts";
-import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb, type ResolvedSoundLeaf } from "./_sound_dsp.ts";
+import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb, validateSoundDef, type ResolvedSoundLeaf } from "./_sound_dsp.ts";
 import { inspectAudioPcm } from "./_sound_inspect.ts";
-import { computeSpatialGains, DEFAULT_MASTER_GAIN, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type MixSoundTrackOptions, type SoundRecorder, type SoundTrackMetaOptions } from "./_sound_mix.ts";
+import { computeSpatialGains, DEFAULT_MASTER_GAIN, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type EncodeWavOptions, type MixSoundTrackOptions, type SoundRecorder, type SoundTrackMetaOptions } from "./_sound_mix.ts";
 import { makeSoundStage } from "./_sound_stage.ts";
 import type {
   AudioBandEnergy,
@@ -61,11 +61,13 @@ export {
   renderFdnImpulseResponse,
   renderSoundPcm,
   runFdnReverb,
+  validateSoundDef,
   type AudioBandEnergy,
   type AudioInspection,
   type AudioIssueCode,
   type BusConfig,
   type DuckSpec,
+  type EncodeWavOptions,
   type KarplusSourceSpec,
   type LayerContainerDef,
   type LayeredSoundDef,
