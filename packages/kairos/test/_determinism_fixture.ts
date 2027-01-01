@@ -1,23 +1,34 @@
-// Shared Bun (JSC) + Node (V8) full-World determinism fixture for v0.4.0 (timed tags, path patches, 5-op effects, Prefab, CommandQueue, bufferTicks, 3D point).
+// Shared Bun (JSC) + Node (V8) full-World determinism fixture (timed tags, ActionPatch, 5-op effects, Prefab, CommandQueue, schedule, bufferTicks, 3D point).
 
-import { controllerId, lit, seqNo, simTick } from "../src/protocol/ids.ts";
-import { detAtan2, detCos, detSin } from "../src/protocol/math.ts";
-import { phaseMask } from "../src/protocol/phase.ts";
-import { compileProfile, defineAction, definePatch } from "../src/sim/actions.ts";
-import { Col, Component, Transform } from "../src/sim/columns.ts";
-import { Event } from "../src/sim/events.ts";
-import { StateMachine } from "../src/sim/fsm.ts";
-import { Plugin } from "../src/sim/plugin.ts";
-import { definePrefab, part } from "../src/sim/prefab.ts";
-import { System } from "../src/sim/system.ts";
-import { makeWorld } from "../src/sim/world.ts";
+import {
+  Col,
+  Transform,
+  compileProfile,
+  controllerId,
+  defineAction,
+  defineActionPatch,
+  defineComponent,
+  defineEvent,
+  definePlugin,
+  definePrefab,
+  defineStateMachine,
+  defineSystem,
+  detAtan2,
+  detCos,
+  detSin,
+  layer,
+  lit,
+  makeWorld,
+  part,
+  seqNo,
+  simTick,
+} from "../src/entries/sim.ts";
 
-const Orbit = Component.define("orbit", { speed: Col.f64, contacts: Col.u32, owner: Col.entity });
-const PingEvent = Event.define("ping", { actor: Col.entity, count: Col.u32 });
-const DroneFsm = StateMachine.define({
+const Orbit = defineComponent("orbit", { speed: Col.f64, contacts: Col.u32, owner: Col.entity });
+const PingEvent = defineEvent("ping", { actor: Col.entity, count: Col.u32 });
+const DroneFsm = defineStateMachine({
   id: "drone",
   states: lit(["patrol", "charge"]),
-  phase: 3,
   transitions: [
     { from: "patrol", to: "charge", minTicks: 2, when: { all: ["held"] } },
     { from: "*", to: "patrol", minTicks: 1, when: { none: ["held"] } },
@@ -28,21 +39,15 @@ const NEAR_SHAPE = lit({ shape: "sphere", radius: 2.5 });
 const SPAWN_ALPHA_OPTS = lit({ x: -1.5, y: 0, z: 0.5, yaw: 0.25 });
 const SPAWN_BETA_OPTS = lit({ x: 1.5, y: 0, z: -0.5, yaw: -0.25 });
 
-const spawnBetaSystem = System.define({
+const spawnBetaSystem = defineSystem({
   id: "spawn_beta",
-  phase: 2,
-  owns: [],
-  reads: [],
   run(w): void {
     if (w.clock.tick === 12) w.commands.spawn("drone", SPAWN_BETA_OPTS);
   },
 });
 
-const spawnAlphaSystem = System.define({
+const spawnAlphaSystem = defineSystem({
   id: "spawn_alpha",
-  phase: 2,
-  owns: [],
-  reads: [],
   run(w): void {
     if (w.clock.tick === 12) w.commands.spawn("drone", SPAWN_ALPHA_OPTS);
     if (w.clock.tick === 15 && w.entityCount > 0) {
@@ -55,10 +60,9 @@ const spawnAlphaSystem = System.define({
   },
 });
 
-const orbitSystem = System.define({
+const orbitSystem = defineSystem({
   id: "orbit_step",
-  phase: 1,
-  owns: [Transform.fields.x, Transform.fields.z, Transform.fields.yaw, Orbit.fields.contacts, PingEvent],
+  writes: [Transform.fields.x, Transform.fields.z, Transform.fields.yaw, Orbit.fields.contacts, PingEvent],
   reads: [Transform.fields.y, Orbit.fields.speed],
   run(w): void {
     const xCol = w.write(Transform.fields.x);
@@ -67,7 +71,7 @@ const orbitSystem = System.define({
     const cCol = w.write(Orbit.fields.contacts);
     const spCol = w.read(Orbit.fields.speed);
     const rng = w.clock.stream("orbit");
-    const p0 = phaseMask(0);
+    const l0 = layer(0);
     const q = w.query(ORBIT_QUERY);
     for (let i = 0; i < q.count; i += 1) {
       const s = q.slotAt(i);
@@ -78,7 +82,7 @@ const orbitSystem = System.define({
       xCol.set(s, nx);
       zCol.set(s, nz);
       yawCol.set(s, detAtan2(nx, nz));
-      const near = w.queryEntityContacts(ent, NEAR_SHAPE, p0);
+      const near = w.queryEntityContacts(ent, NEAR_SHAPE, l0);
       cCol.set(s, near.count);
       if (near.count > 0) w.emit(PingEvent, { actor: ent, count: near.count });
     }
@@ -111,11 +115,11 @@ export function runSharedWorldHashes(ticks = 30): number[] {
     components: [part(Orbit, { speed: 1.2 }), part(DroneFsm.component, { state: DroneFsm.state.patrol, ticks: 0 })],
     tags: ["moving", { tag: "fresh", ticks: 5 }],
     stats: { raw: 10, rate: 2.5 },
-    phase: phaseMask(0),
+    layers: layer(0),
     ownerField: Orbit.fields.owner,
   });
 
-  const plugin = Plugin.make({
+  const plugin = definePlugin({
     id: "det.shared",
     tags: ["moving", "active", "windowed", "halted", "locked", "fresh", "boosted", "held"],
     tagEdges: [["windowed", "active"]],
@@ -139,11 +143,17 @@ export function runSharedWorldHashes(ticks = 30): number[] {
     systems: [orbitSystem, spawnBetaSystem, spawnAlphaSystem],
   });
 
-  const w = makeWorld({ seed: 1337, fixedDt: 1 / 60, defaultBufferTicks: 3, plugins: [plugin] });
+  const w = makeWorld({
+    seed: 1337,
+    fixedDt: 1 / 60,
+    defaultBufferTicks: 3,
+    plugins: [plugin],
+    schedule: [orbitSystem, [spawnBetaSystem, spawnAlphaSystem], DroneFsm.system],
+  });
   const boosted = compileProfile(
     [pulse],
     [
-      definePatch({
+      defineActionPatch({
         id: "p1",
         target: "pulse",
         phase: 10,
@@ -195,7 +205,7 @@ export function runSharedWorldHashes(ticks = 30): number[] {
   const hashes: number[] = [];
   for (let t = 0; t < ticks; t += 1) {
     w.step();
-    hashes.push(w.snapshot().stateHash);
+    hashes.push(w.stateHash());
   }
   return hashes;
 }

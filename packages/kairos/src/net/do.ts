@@ -3,7 +3,7 @@
 import type { World } from "../sim/world.ts";
 import { decodeWorldState } from "./_codec.ts";
 import { makeTickPump } from "./_pump.ts";
-import { makeNetHost, type NetHost, type NetPeer, type NetSession } from "./host.ts";
+import { makeHost, type NetHost, type NetPeer, type NetSession } from "./host.ts";
 
 export interface DurableRoomSocket extends NetPeer {
   readonly readyState: number;
@@ -122,7 +122,7 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
         const saved = await this.#state.storage.get(WORLD_KEY);
         const world = this.#restored(saved) ?? options.world();
         const peerTimeoutTicks = peerTimeoutSec > 0 ? Math.max(1, Math.round(peerTimeoutSec / world.clock.fixedDt)) : 0;
-        const host = makeNetHost({
+        const host = makeHost({
           world,
           session: options.session,
           build: options.build,

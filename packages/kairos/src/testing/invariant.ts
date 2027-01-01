@@ -1,4 +1,4 @@
-// kairos/testing/invariant — finite column assertions and Effect v4 Arbitrary.checkEffect property runner.
+// kairos/testing/invariant — Finite SoA world assertion (`assertFiniteWorld`) and Effect v4 Arbitrary.checkEffect property runner (`checkInvariants`).
 
 import { Arbitrary, Effect, Predicate, Schema } from "effect";
 import type { StateHash } from "../protocol/ids.ts";
@@ -27,7 +27,8 @@ function assertFiniteSnapshot(snapshot: ReadonlySnapshot): void {
   }
 }
 
-export function assertFiniteColumns(world: World): void {
+/** Scans ALL registered SoA numeric & stat columns across every live entity slot and throws on any NaN or ±Infinity! */
+export function assertFiniteWorld(world: World): void {
   assertFiniteSnapshot(world.snapshot());
 }
 
@@ -78,7 +79,7 @@ const verifyInput = Effect.fnUntraced(function* <A>(
   return true;
 });
 
-export function checkWorldProperty<A>(
+export function checkInvariants<A>(
   arbitrary: Arbitrary.Arbitrary<A>,
   buildAndRun: (input: A) => World,
   options?: Arbitrary.CheckOptions,

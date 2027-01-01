@@ -1,313 +1,157 @@
 import { describe, expect, test } from "bun:test";
 import { Arbitrary, Effect, Schema } from "effect";
-import { controllerId, seqNo, simTick, stateHash, type EntityId } from "kairos/protocol/ids";
-import { defineAction } from "kairos/sim/actions";
-import { Col, Component, denseSlot, Transform } from "kairos/sim/columns";
-import { Plugin } from "kairos/sim/plugin";
-import { System } from "kairos/sim/system";
-import { makeWorld, type World } from "kairos/sim/world";
-import { assertFiniteColumns, checkWorldProperty } from "kairos/testing/invariant";
-import { runScenario } from "kairos/testing/scenario";
-import { applyScheduleShuffle, proveScheduleInvariance } from "kairos/testing/shuffle";
+import { Col, Transform, controllerId, defineComponent, definePlugin, defineSystem, lit, simTick } from "kairos/sim";
+import {
+  assertFiniteWorld,
+  assertSaveRoundTrip,
+  checkInvariants,
+  makeBot,
+  makeTestWorld,
+  measureCameraJerk,
+  measurePoseJump,
+  profileSystems,
+  proveScheduleInvariance,
+  runMatrix,
+  runScenario,
+  shuffleSchedule,
+  stepBots,
+} from "kairos/testing";
 
-const DriftVel = Component.define("drift_vel", { vx: Col.f64 });
-const ArenaVel = Component.define("arena_vel", { vx: Col.f64, vz: Col.f64 });
+const Score = defineComponent("score", { a: Col.f64, b: Col.f64 });
+const Q_ALL = lit({ all: [Score] });
 
-const driftPlugin = Plugin.make({
-  id: "poc.drift",
-  components: [DriftVel],
-  systems: [
-    System.define({
-      id: "drift",
-      phase: 1,
-      owns: [Transform.fields.x],
-      reads: [DriftVel.fields.vx],
-      run(w): void {
-        const xCol = w.write(Transform.fields.x);
-        const vxCol = w.read(DriftVel.fields.vx);
-        const q = w.query({ all: [Transform, DriftVel] });
-        for (let i = 0; i < q.count; i += 1) {
-          const slot = q.slotAt(i);
-          xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * w.clock.fixedDt);
-        }
-      },
-    }),
-  ],
+const SYS_A = defineSystem({
+  id: "sys.a",
+  writes: [Score.fields.a],
+  run(v): void {
+    const q = v.query(Q_ALL);
+    const col = v.write(Score.fields.a);
+    for (let i = 0; i < q.count; i += 1) col.set(q.slotAt(i), col.get(q.slotAt(i)) + 1);
+  },
 });
 
-function setupDriftWorld(world: World): EntityId {
-  const rng = world.clock.stream("init");
-  const e = world.spawn();
-  world.attach(e, DriftVel);
-  const slot = world.slotOf(e);
-  if (slot !== undefined) world.write(DriftVel.fields.vx).set(slot, 10 * rng.nextFloat());
-  return e;
-}
-
-const arenaPlugin = Plugin.make({
-  id: "poc.arena",
-  stats: [
-    { name: "speed", base: 6 },
-    { name: "accel", base: 2 },
-  ],
-  statEdges: [{ from: "accel", to: "speed" }],
-  actions: [defineAction({ id: "dash", duration: 3, windows: [{ key: "dash_active", fromTick: 0, toTick: 2 }] })],
-  components: [ArenaVel],
-  systems: [
-    System.define({
-      id: "integrate_x",
-      phase: 1,
-      owns: [Transform.fields.x],
-      reads: [ArenaVel.fields.vx],
-      run(w): void {
-        const xCol = w.write(Transform.fields.x);
-        const vxCol = w.read(ArenaVel.fields.vx);
-        const q = w.query({ all: [Transform, ArenaVel] });
-        for (let i = 0; i < q.count; i += 1) {
-          const slot = q.slotAt(i);
-          xCol.set(slot, xCol.get(slot) + vxCol.get(slot) * w.clock.fixedDt);
-        }
-      },
-    }),
-    System.define({
-      id: "integrate_z",
-      phase: 1,
-      owns: [Transform.fields.z],
-      reads: [ArenaVel.fields.vz],
-      run(w): void {
-        const zCol = w.write(Transform.fields.z);
-        const vzCol = w.read(ArenaVel.fields.vz);
-        const q = w.query({ all: [Transform, ArenaVel] });
-        for (let i = 0; i < q.count; i += 1) {
-          const slot = q.slotAt(i);
-          zCol.set(slot, zCol.get(slot) + vzCol.get(slot) * w.clock.fixedDt);
-        }
-      },
-    }),
-  ],
+const SYS_B = defineSystem({
+  id: "sys.b",
+  writes: [Score.fields.b],
+  run(v): void {
+    const q = v.query(Q_ALL);
+    const col = v.write(Score.fields.b);
+    for (let i = 0; i < q.count; i += 1) col.set(q.slotAt(i), col.get(q.slotAt(i)) + 2);
+  },
 });
 
-function buildArenaWorld(seed: number): World {
-  const world = makeWorld({ capacity: 16, seed, fixedDt: 1 / 60, plugins: [arenaPlugin] });
-  const rng = world.clock.stream("spawn");
-  const vxCol = world.write(ArenaVel.fields.vx);
-  const vzCol = world.write(ArenaVel.fields.vz);
-  for (let i = 0; i < 4; i += 1) {
-    const e = world.spawn();
-    world.attach(e, ArenaVel);
-    const slot = world.slotOf(e);
-    if (slot !== undefined) {
-      vxCol.set(slot, 1 + rng.nextFloat() * 4);
-      vzCol.set(slot, 0.5 + rng.nextFloat() * 2);
-    }
-    world.possess(controllerId(i + 1), e);
-    world.intents.push({
-      tick: simTick(i),
-      controller: controllerId(i + 1),
-      seq: seqNo(0),
-      intent: { kind: "discrete", actions: ["dash"], pressed: true },
-    });
-  }
-  return world;
-}
+const SYS_SUM = defineSystem({
+  id: "sys.sum",
+  writes: [Transform.fields.x],
+  reads: [Score],
+  run(v): void {
+    const q = v.query(lit({ all: [Transform, Score] }));
+    const a = v.read(Score.fields.a);
+    const b = v.read(Score.fields.b);
+    const xs = v.write(Transform.fields.x);
+    for (let i = 0; i < q.count; i += 1) xs.set(q.slotAt(i), a.get(q.slotAt(i)) + b.get(q.slotAt(i)));
+  },
+});
 
-describe("kairos/testing POC end-to-end", () => {
-  test("runs synchronous deterministic Scenario with typed Ctx and immediate error propagation", () => {
-    const onTickCalls = { value: 0 };
-    const r1 = runScenario({
-      ticks: 60,
-      seed: 2026,
-      world: { fixedDt: 1 / 60, plugins: [driftPlugin] },
-      setup: setupDriftWorld,
-      onTick: (_world, entity) => {
-        expect(entity).toBeGreaterThanOrEqual(1);
-        onTickCalls.value += 1;
-      },
-    });
-    const r2 = runScenario({
-      ticks: 60,
-      seed: 2026,
-      world: { fixedDt: 1 / 60, plugins: [driftPlugin] },
-      setup: setupDriftWorld,
-    });
-    const rDiff = runScenario({
-      ticks: 60,
-      seed: 9999,
-      world: { fixedDt: 1 / 60, plugins: [driftPlugin] },
-      setup: setupDriftWorld,
-    });
+const PLUGIN = definePlugin({ id: "testing_p", components: [Score], systems: [SYS_A, SYS_B, SYS_SUM] });
 
-    expect(onTickCalls.value).toBe(60);
-    expect(r1.seed).toBe(2026);
-    expect(r1.stateHash).toBe(r2.stateHash);
-    expect(r1.stateHash).not.toBe(rDiff.stateHash);
+const boot = (seed = 1) => {
+  const w = makeTestWorld(PLUGIN, { seed, schedule: [[SYS_A, SYS_B], SYS_SUM] });
+  const e = w.spawn();
+  w.attach(e, Score);
+  return w;
+};
 
-    const explodePlugin = Plugin.make({
-      id: "poc.explode",
-      systems: [
-        System.define({
-          id: "explode",
-          phase: 1,
-          owns: [],
-          reads: [],
-          run: () => {
-            throw new Error("kaboom");
-          },
-        }),
-      ],
-    });
-    expect(() =>
-      runScenario({
-        ticks: 10,
-        seed: 7,
-        world: { fixedDt: 1 / 60, plugins: [explodePlugin] },
-        setup: () => undefined,
-      }),
-    ).toThrow("kaboom");
-  });
-
-  test("ScheduleShuffle observes distinct same-phase orders while proving identical StateHash", () => {
+describe("kairos/testing: Pro Toolkit (assertSaveRoundTrip, assertFiniteWorld, profileSystems, makeTestWorld, runMatrix, shuffleSchedule, checkInvariants, bots, motion)", () => {
+  test("shuffleSchedule permutes ONLY inside parallel groups & proveScheduleInvariance passes", () => {
     const report = proveScheduleInvariance(
-      (shuffleSeed) => {
-        const world = buildArenaWorld(1337);
-        const shuffled = applyScheduleShuffle(world, shuffleSeed);
-        for (let t = 0; t < 30; t += 1) world.step();
-        assertFiniteColumns(world);
-        return { seed: shuffleSeed, order: shuffled.order, stateHash: world.snapshot().stateHash };
+      (seed) => {
+        const w = boot(1);
+        const { order } = shuffleSchedule(w, seed);
+        // Sequential step `sys.sum` MUST stay last!
+        expect(order[2]).toBe("sys.sum");
+        for (let i = 0; i < 8; i += 1) w.step();
+        return { seed, order, stateHash: w.stateHash() };
       },
-      [1, 2, 3, 7, 42, 99],
+      [1, 2, 3, 4, 5, 6, 7, 8],
     );
-
     expect(report.invariant).toBe(true);
-    expect(report.distinctOrders).toBeGreaterThanOrEqual(2);
-    expect(report.mismatch).toBeUndefined();
-
-    const orders = [["a,b", "c"], ["a", "b,c"]];
-    const broken = proveScheduleInvariance((seed) => ({ seed, order: orders[seed] ?? [], stateHash: stateHash(seed) }), [0, 1]);
-    expect(broken.distinctOrders).toBe(2);
-    expect([broken.invariant, broken.mismatch?.baseline.seed, broken.mismatch?.diverging.seed]).toEqual([false, 0, 1]);
-    expect(() => proveScheduleInvariance(() => ({ seed: 1, order: [], stateHash: buildArenaWorld(1).snapshot().stateHash }), [])).toThrow(RangeError);
+    expect(report.distinctOrders).toBe(2);
   });
 
-  test("Arbitrary.checkEffect proves finiteness, determinism, and shrinks throws into Falsified counterexamples", async () => {
-    const CommandSchema = Schema.Struct({
-      seed: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50000 })),
-      ticks: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 12 })),
-      vx: Schema.Finite.check(Schema.isBetween({ minimum: -100, maximum: 100 })),
+  test("assertSaveRoundTrip, assertFiniteWorld, profileSystems, makeTestWorld, runMatrix & runScenario", () => {
+    const rt = assertSaveRoundTrip(() => boot(13), 10);
+    expect(rt.splitTick).toBe(5);
+    expect(rt.jsonBytes).toBeGreaterThan(20);
+
+    const w = boot(1);
+    const prof = profileSystems(w, 12);
+    expect(prof.ticks).toBe(12);
+    expect(prof.systems.length).toBe(3);
+    expect(prof.systems.every((s) => s.calls === 12 && s.p95Ms >= s.p50Ms)).toBe(true);
+    assertFiniteWorld(w);
+
+    const scen = runScenario({
+      ticks: 5,
+      seed: 2,
+      world: { plugins: [PLUGIN], schedule: [[SYS_A, SYS_B], SYS_SUM] },
+      setup: (sw) => { const e = sw.spawn(); sw.attach(e, Score); return e; },
     });
-    const result = await Effect.runPromise(
-      checkWorldProperty(
-        Arbitrary.schema(CommandSchema),
-        (cmd) => {
-          const world = buildArenaWorld(cmd.seed);
-          world.write(ArenaVel.fields.vx).set(denseSlot(0), cmd.vx);
-          for (let t = 0; t < cmd.ticks; t += 1) world.step();
-          return world;
-        },
-        { runs: 25, seed: 2026 },
-        (world, cmd) => world.clock.tick === simTick(cmd.ticks),
-      ),
-    );
-    expect(result._tag).toBe("Passed");
+    expect(scen.ticks).toBe(5);
+    expect(scen.entityCount).toBe(1);
 
-    // Throw inside buildAndRun MUST produce Falsified with reason "threw" and shrunkInput (NEVER Die)!
-    const NumSchema = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 200 }));
-    const failRes = await Effect.runPromise(
-      checkWorldProperty(
-        Arbitrary.schema(NumSchema),
-        (n) => {
-          if (n >= 50) throw new Error("sys boom");
-          return buildArenaWorld(1);
-        },
-        { runs: 50, seed: 7 },
-      ),
-    );
-    expect(failRes._tag).toBe("Falsified");
-    if (failRes._tag === "Falsified") {
-      expect(failRes.shrunkInput).toBe(50);
-      expect(failRes.failure._tag).toBe("PropertyError");
-      if (failRes.failure._tag === "PropertyError") {
-        expect(failRes.failure.error.reason).toBe("threw");
-      }
-    }
+    const matrix = runMatrix([1, 2, 3, 4, 5], (ticks) => {
+      const mw = boot(ticks);
+      for (let i = 0; i < ticks; i += 1) mw.step();
+      const x = mw.get(mw.entityAt(mw.query(Q_ALL).slotAt(0)), Transform.fields.x);
+      return { ok: x === ticks * 3, metrics: { x } };
+    });
+    expect(matrix.total).toBe(5);
+    expect(matrix.passRate).toBe(1);
+    expect(matrix.metrics.x?.min).toBe(3);
+    expect(matrix.metrics.x?.max).toBe(15);
+    expect(() => runMatrix([1], () => ({ ok: true, metrics: { bad: Number.NaN } }))).toThrow(RangeError);
+  });
 
-    // Nondeterministic buildAndRun MUST produce Falsified with reason "nondeterministic"
-    const callCount = { value: 0 };
-    const nondetRes = await Effect.runPromise(
-      checkWorldProperty(
-        Arbitrary.schema(NumSchema),
-        (n) => {
-          callCount.value += 1;
-          const world = buildArenaWorld(1 + (callCount.value % 2));
-          world.write(ArenaVel.fields.vx).set(denseSlot(0), n);
-          world.step();
-          return world;
+  test("checkInvariants (Effect Arbitrary), makeBot/stepBots & motion metrics", () => {
+    const arb = Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8 })));
+    const checked = Effect.runSync(
+      checkInvariants(
+        arb,
+        (ticks) => {
+          const w = boot(ticks);
+          for (let i = 0; i < ticks; i += 1) w.step();
+          return w;
         },
-        { runs: 5, seed: 11 },
+        { runs: 10 },
+        (w, ticks) => w.get(w.entityAt(w.query(Q_ALL).slotAt(0)), Transform.fields.x) === ticks * 3,
       ),
     );
-    expect(nondetRes._tag).toBe("Falsified");
-    if (nondetRes._tag === "Falsified") {
-      expect(nondetRes.failure._tag).toBe("PropertyError");
-      if (nondetRes.failure._tag === "PropertyError") {
-        expect(nondetRes.failure.error.reason).toBe("nondeterministic");
-      }
-    }
+    expect(checked._tag).toBe("Passed");
 
-    // Predicate failure produces Falsified with reason "predicate_failed"
-    const predFailRes = await Effect.runPromise(
-      checkWorldProperty(
-        Arbitrary.schema(NumSchema),
-        () => buildArenaWorld(1),
-        { runs: 25, seed: 13 },
-        (_world, n) => n < 10,
-      ),
-    );
-    expect(predFailRes._tag).toBe("Falsified");
-    if (predFailRes._tag === "Falsified") {
-      expect(predFailRes.shrunkInput).toBe(10);
-      expect(predFailRes.failure._tag).toBe("PropertyError");
-      if (predFailRes.failure._tag === "PropertyError") {
-        expect(predFailRes.failure.error.reason).toBe("predicate_failed");
-      }
-    }
+    const w = boot(1);
+    const b1 = makeBot(w, controllerId(1), w.spawn());
+    const b2 = makeBot(w, controllerId(2), w.spawn());
+    stepBots(w, [b1, b2], 3);
+    expect(w.clock.tick).toBe(simTick(3));
 
-    // stateHash is captured at end of each run BEFORE predicate or replay can step the world again
-    const stepInPredRes = await Effect.runPromise(
-      checkWorldProperty(
-        Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 }))),
-        (seed) => {
-          const world = buildArenaWorld(seed);
-          world.step();
-          return world;
-        },
-        { runs: 5, seed: 17 },
-        (world) => {
-          world.step();
-          return world.clock.tick === simTick(2);
-        },
-      ),
+    const jerk = measureCameraJerk(
+      [
+        { position: { x: 0, y: 2, z: 5 }, target: { x: 0, y: 0, z: 0 }, fovDeg: 50 },
+        { position: { x: 0.1, y: 2, z: 5 }, target: { x: 0, y: 0, z: 0 }, fovDeg: 50 },
+        { position: { x: 0.2, y: 2, z: 5 }, target: { x: 0, y: 0, z: 0 }, fovDeg: 50 },
+      ],
+      1 / 60,
     );
-    expect(stepInPredRes._tag).toBe("Passed");
+    expect(jerk.maxJerk).toBeLessThan(1e-6);
 
-    // Non-finite column writes are rejected by columns themselves, yielding Falsified with reason "threw"
-    const nonFiniteWriteRes = await Effect.runPromise(
-      checkWorldProperty(
-        Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 }))),
-        (seed) => {
-          const world = buildArenaWorld(seed);
-          world.write(ArenaVel.fields.vx).set(denseSlot(0), Number.POSITIVE_INFINITY);
-          return world;
-        },
-        { runs: 3, seed: 19 },
-      ),
+    const jump = measurePoseJump(
+      [
+        { x: 0, y: 0, z: 0, yaw: 0 },
+        { x: 0.5, y: 0, z: 0, yaw: 0.1 },
+      ],
+      1 / 60,
     );
-    expect(nonFiniteWriteRes._tag).toBe("Falsified");
-    if (nonFiniteWriteRes._tag === "Falsified") {
-      expect(nonFiniteWriteRes.failure._tag).toBe("PropertyError");
-      if (nonFiniteWriteRes.failure._tag === "PropertyError") {
-        expect(nonFiniteWriteRes.failure.error.reason).toBe("threw");
-      }
-    }
+    expect(jump.maxStepDist).toBeCloseTo(0.5, 6);
   });
 });

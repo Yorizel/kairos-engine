@@ -1,16 +1,16 @@
-// Internal backend-agnostic frame utilities (ZERO three/pixi imports):
-// DRS controller with 60Hz VSync plateau probing + CPU guard, injectable-clock DRS driver, and FixedLoop.
+// Internal backend-agnostic frame & renderer base utilities (ZERO three/pixi imports):
+// ResolutionScaler (DRS with 60Hz VSync plateau probing + CPU guard), injectable-clock driver, canvas mount/auto-resize, and FixedLoop.
 
-export interface DrsOptions {
+export interface ResolutionScalerOptions {
   readonly steps?: ReadonlyArray<number>;
   readonly windowFrames?: number;
-  /** Number of initial frames ignored before DRS evaluates resolution drops (default 45 — skips shader/load spikes on ThinkPad T480!). */
+  /** Number of initial frames ignored before evaluating resolution drops (default 45 — skips shader/load spikes!). */
   readonly warmupFrames?: number;
   readonly minStepIntervalSec?: number;
   readonly cpuGuardMinGain?: number;
 }
 
-export interface DrsController {
+export interface ResolutionScaler {
   readonly scale: number;
   readonly stepIndex: number;
   readonly cpuLocked: boolean;
@@ -28,8 +28,6 @@ function medianOf(arr: ReadonlyArray<number>): number {
   return (sorted.length & 1) === 1 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) * 0.5;
 }
 
-// Detects 60Hz VSync quantization plateaus (33.3ms, 50.0ms, 66.7ms... within ±1.5ms) where a real GPU improvement
-// (e.g. 24ms -> 19ms) still quantizes to the same VSync multiple until a deeper DRS step crosses the boundary!
 function isSameVsyncPlateau(med: number, baseline: number): boolean {
   if (med < 30 || Math.abs(med - baseline) > 1.5) return false;
   const k = Math.round(med / VSYNC_60_MS);
@@ -68,14 +66,12 @@ function evaluateProbe(med: number, nowSec: number, st: DrsState, cfg: DrsCfg): 
     st.probeBaselineMs = undefined;
     return undefined;
   }
-  // Under 60Hz VSync quantization (e.g. 33.3ms -> 33.3ms), keep probing lower tiers before blaming CPU!
   if (isSameVsyncPlateau(med, baseline) && st.idx + 1 < cfg.steps.length) {
     st.idx += 1;
     st.lastChangeSec = nowSec;
     st.stableSinceSec = nowSec;
     return cfg.steps[st.idx];
   }
-  // Truly CPU-bound (uncapped non-gain OR exhausted lowest tier under VSync): revert to pre-probe tier & lock!
   st.probeBaselineMs = undefined;
   st.idx = st.probeStartIdx;
   st.lastChangeSec = nowSec;
@@ -116,10 +112,10 @@ function evaluateDrsWindow(med: number, nowSec: number, st: DrsState, cfg: DrsCf
   return undefined;
 }
 
-export function createDrsController(options: DrsOptions = {}): DrsController {
+export function makeResolutionScaler(options: ResolutionScalerOptions = {}): ResolutionScaler {
   const steps = options.steps ?? DEFAULT_DRS_STEPS;
   if (steps.length === 0 || steps.some((s) => !Number.isFinite(s) || s <= 0 || s > 1)) {
-    throw new RangeError("DRS steps must be non-empty finite scales in (0, 1]");
+    throw new RangeError("ResolutionScaler steps must be non-empty finite scales in (0, 1]");
   }
   const cfg: DrsCfg = {
     steps,
@@ -144,16 +140,16 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
     probeStartIdx: 0,
     steppedUpAtSec: -1e9,
   };
-  const clockRef = { lastNow: -1e9 };
+  let lastNow = -1e9;
 
   return {
     get scale(): number { return steps[st.idx] ?? 1; },
     get stepIndex(): number { return st.idx; },
-    get cpuLocked(): boolean { return clockRef.lastNow < st.lockedUntilSec; },
+    get cpuLocked(): boolean { return lastNow < st.lockedUntilSec; },
     sample(frameMs: number, nowSec: number): number | undefined {
       if (!Number.isFinite(frameMs) || frameMs < 0 || !Number.isFinite(nowSec)) return undefined;
-      if (clockRef.lastNow === -1e9) st.stableSinceSec = nowSec;
-      clockRef.lastNow = nowSec;
+      if (lastNow === -1e9) st.stableSinceSec = nowSec;
+      lastNow = nowSec;
       if (st.warmed < cfg.warmupFrames) {
         st.warmed += 1;
         st.stableSinceSec = nowSec;
@@ -182,7 +178,7 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
       st.probeBaselineMs = undefined;
       st.probeStartIdx = 0;
       st.steppedUpAtSec = -1e9;
-      clockRef.lastNow = -1e9;
+      lastNow = -1e9;
     },
   };
 }
@@ -192,24 +188,68 @@ export interface DrsDriver {
   tick(): void;
 }
 
-/** Injectable-clock DRS driver shared by both 3D (`client/renderer`) and 2D (`client-2d/renderer`). */
+/** Shared canvas size resolver used by both 3D (`kairos/three`) and 2D (`kairos/pixi`) renderers. */
+export function resolveCanvasSize(opts: { readonly container?: HTMLElement; readonly width?: number; readonly height?: number }): { readonly w: number; readonly h: number } {
+  const cw = opts.container?.clientWidth ?? 0;
+  const ch = opts.container?.clientHeight ?? 0;
+  const w = Math.max(1, opts.width ?? (cw > 0 ? cw : (globalThis.innerWidth || 1280)));
+  const h = Math.max(1, opts.height ?? (ch > 0 ? ch : (globalThis.innerHeight || 720)));
+  return { w, h };
+}
+
+/** Shared canvas mounting helper for 3D and 2D renderers. */
+export function mountCanvas(container: HTMLElement | undefined, canvas: HTMLCanvasElement): void {
+  if (container === undefined) return;
+  canvas.style.width = "100%";
+  canvas.style.height = "100%";
+  canvas.style.display = "block";
+  container.append(canvas);
+}
+
+/** Optional ResizeObserver / window resize listener for `autoResize: true` on 3D & 2D renderers. */
+export function attachAutoResize(
+  container: HTMLElement | undefined,
+  onResize: (w: number, h: number) => void,
+): () => void {
+  if (container !== undefined && typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w > 0 && h > 0) onResize(w, h);
+    });
+    ro.observe(container);
+    return () => { ro.disconnect(); };
+  }
+  if (typeof globalThis.addEventListener === "function" && typeof globalThis.removeEventListener === "function") {
+    const handler = (): void => {
+      const w = container !== undefined && container.clientWidth > 0 ? container.clientWidth : (globalThis.innerWidth || 0);
+      const h = container !== undefined && container.clientHeight > 0 ? container.clientHeight : (globalThis.innerHeight || 0);
+      if (w > 0 && h > 0) onResize(w, h);
+    };
+    globalThis.addEventListener("resize", handler);
+    return () => { globalThis.removeEventListener("resize", handler); };
+  }
+  return () => {};
+}
+
+/** Injectable-clock DRS driver shared by both 3D and 2D renderers. */
 export function createDrsDriver(
-  drs: DrsController | undefined,
+  drs: ResolutionScaler | undefined,
   now: (() => number) | undefined,
   applyScale: (scale: number) => void,
 ): DrsDriver {
   const readNow = now ?? (() => performance.now());
-  const ref = { lastMs: -1 };
+  let lastMs = -1;
   return {
     get scale(): number { return drs?.scale ?? 1; },
     tick(): void {
       if (drs === undefined) return;
       const nowMs = readNow();
-      if (ref.lastMs >= 0) {
-        const nextScale = drs.sample(nowMs - ref.lastMs, nowMs / 1000);
+      if (lastMs >= 0) {
+        const nextScale = drs.sample(nowMs - lastMs, nowMs / 1000);
         if (nextScale !== undefined) applyScale(nextScale);
       }
-      ref.lastMs = nowMs;
+      lastMs = nowMs;
     },
   };
 }
@@ -234,19 +274,22 @@ function makeRenderLoop(
   onFrame: (dtSec: number, nowMs: number) => void,
   scheduler: FrameScheduler = defaultFrameScheduler,
 ): RenderLoop {
-  const state: { active: boolean; rafId: number; lastMs: number | undefined; gen: number } = { active: false, rafId: 0, lastMs: undefined, gen: 0 };
-  const isCurrent = (expectedGen: number): boolean => state.active && state.gen === expectedGen;
+  let active = false;
+  let rafId = 0;
+  let lastMs: number | undefined;
+  let gen = 0;
+  const isCurrent = (expectedGen: number): boolean => active && gen === expectedGen;
 
   function schedule(expectedGen: number): void {
-    state.rafId = scheduler.request((nowMs: number) => {
+    rafId = scheduler.request((nowMs: number) => {
       if (!isCurrent(expectedGen)) return;
-      const rawDt = state.lastMs === undefined ? 1 / 60 : (nowMs - state.lastMs) / 1000;
-      state.lastMs = nowMs;
+      const rawDt = lastMs === undefined ? 1 / 60 : (nowMs - lastMs) / 1000;
+      lastMs = nowMs;
       const clampedDt = Math.max(0, Math.min(0.1, rawDt));
       try {
         onFrame(clampedDt, nowMs);
       } catch (error: unknown) {
-        if (isCurrent(expectedGen)) { state.active = false; state.gen += 1; }
+        if (isCurrent(expectedGen)) { active = false; gen += 1; }
         throw error;
       }
       if (isCurrent(expectedGen)) schedule(expectedGen);
@@ -254,19 +297,19 @@ function makeRenderLoop(
   }
 
   return {
-    get running(): boolean { return state.active; },
+    get running(): boolean { return active; },
     start(): void {
-      if (state.active) return;
-      state.active = true;
-      state.lastMs = undefined;
-      state.gen += 1;
-      schedule(state.gen);
+      if (active) return;
+      active = true;
+      lastMs = undefined;
+      gen += 1;
+      schedule(gen);
     },
     stop(): void {
-      if (!state.active) return;
-      state.active = false;
-      state.gen += 1;
-      scheduler.cancel(state.rafId);
+      if (!active) return;
+      active = false;
+      gen += 1;
+      scheduler.cancel(rafId);
     },
   };
 }
@@ -284,32 +327,32 @@ export interface FixedLoop extends RenderLoop {
   tick(frameDtSec: number): number;
 }
 
-export function createFixedLoop(options: FixedLoopOptions): FixedLoop {
+export function makeFixedLoop(options: FixedLoopOptions): FixedLoop {
   if (!Number.isFinite(options.fixedDt) || options.fixedDt <= 0) {
     throw new RangeError(`Invalid fixedDt: ${String(options.fixedDt)}`);
   }
   const maxSubSteps = Math.max(1, Math.floor(options.maxSubSteps ?? 4));
-  const acc = { sec: 0 };
+  let accSec = 0;
 
   function tick(frameDtSec: number): number {
     const dt = Number.isFinite(frameDtSec) ? Math.max(0, Math.min(0.1, frameDtSec)) : 0;
-    acc.sec += dt;
-    const ran = { count: 0 };
-    while (acc.sec >= options.fixedDt && ran.count < maxSubSteps) {
+    accSec += dt;
+    let ran = 0;
+    while (accSec >= options.fixedDt && ran < maxSubSteps) {
       options.capture?.();
       options.step();
-      acc.sec -= options.fixedDt;
-      ran.count += 1;
+      accSec -= options.fixedDt;
+      ran += 1;
     }
-    if (ran.count === maxSubSteps && acc.sec >= options.fixedDt) acc.sec = 0;
-    options.render(acc.sec / options.fixedDt, dt);
-    return ran.count;
+    if (ran === maxSubSteps && accSec >= options.fixedDt) accSec = 0;
+    options.render(accSec / options.fixedDt, dt);
+    return ran;
   }
 
   const loop = makeRenderLoop((dtSec) => { tick(dtSec); }, options.scheduler);
   return {
     get running(): boolean { return loop.running; },
-    start(): void { acc.sec = 0; loop.start(); },
+    start(): void { accSec = 0; loop.start(); },
     stop(): void { loop.stop(); },
     tick,
   };

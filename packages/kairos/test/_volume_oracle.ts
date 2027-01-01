@@ -1,6 +1,6 @@
 // Test-only oracle for point-in-volume assertions (built directly on kairos/protocol/volume's shapeContainsDelta).
 
-import { fillVolumeContext, isValidVolumeShape, makeVolumeContext, shapeContainsDelta, type Vec3, type VolumeShape } from "kairos/protocol/volume";
+import { fillVolumeContext, isValidVolumeShape, makeVolumeContext, shapeContainsDelta, type Vec3, type VolumeShape } from "../src/protocol/volume.ts";
 
 const isFiniteVec3 = (v: Vec3): boolean => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
 

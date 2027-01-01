@@ -120,7 +120,8 @@ function hashEnvelope(h: number, env: IntentEnvelope, scratch: DataView): number
   const intent = env.intent;
   switch (intent.kind) {
     case "discrete": {
-      const base = fnvMixU32(fnvMixU32(head, 1), intent.pressed ? 1 : 0);
+      const flags = (intent.pressed ? 1 : 0) | (intent.repeat === true ? 2 : 0);
+      const base = fnvMixU32(fnvMixU32(head, 1), flags);
       const withIds = intent.actions.reduce((acc, id) => fnvMixString(acc, id), fnvMixU32(base, intent.actions.length));
       const withVal = intent.value === undefined ? fnvMixU32(withIds, 0) : fnvMixF64(fnvMixU32(withIds, 1), intent.value, scratch);
       const withTgt = intent.target === undefined ? fnvMixU32(withVal, 0) : fnvMixU32(fnvMixU32(withVal, 1), intent.target);

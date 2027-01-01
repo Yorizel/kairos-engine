@@ -8,10 +8,12 @@
     "src/protocol/**/*.ts",
     "src/sim/**/*.ts",
     "src/net/**/*.ts",
-    "src/testing/**/*.ts"
+    "src/testing/**/*.ts",
+    "src/entries/sim.ts",
+    "src/entries/net.ts",
+    "src/entries/testing.ts"
   ],
   "exclude": [
-    "src/net/lan.ts",
     "src/testing/scene.ts",
     "src/testing/scene-2d.ts"
   ]

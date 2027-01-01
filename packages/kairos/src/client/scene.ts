@@ -1,5 +1,5 @@
-// kairos/client/scene — First-party ECS 3D projector (`makeStage`: shadow defaults, embedded & split-body GLB clips, play/atSec/fade/lower,
-// fixed 8-PointLight pool, validated recoil & additive/Fresnel-rim flash), `CuePresenter` (+ sound/recoil/flash/normal), and single-mesh `VolumeOverlay` with positionLocal 0..1 `fill`.
+// kairos/client/scene — First-party ECS 3D projector (`makeStage`): GLB & builder assets, automatic GPU crowd instancing (`VisualAsset.instances`),
+// split-body clips, fixed PointLight pool, recoil & Fresnel-rim flash, `stage.cues` for `makePresenter`, and `makeVolumeOverlay` / `instanceStatic`.
 
 import { Predicate } from "effect";
 import {
@@ -13,13 +13,12 @@ import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import { Attached, Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
-import type { AnimGraph, AnimGraphInstance, AnimParams } from "./_anim_graph.ts";
-import { makeInstancePool, type InstancePool, type InstancePoolOptions } from "./_instance_pool.ts";
 import {
   attachGlbClips, instanceStatic, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,
-  playClipSpec, stepAnimGraphEntry, stepRecoilPivot, type AnimEntryState,
+  playClipSpec, stepRecoilPivot, type AnimEntryState,
   type EntityLightCandidate, type FlashSpec, type FlashState, type RecoilSpec, type RecoilState, type StageClipSpec,
 } from "./_scene_anim.ts";
+import { makeStageInstancedCrowd, type InstancedAssetConfig } from "./_scene_instances.ts";
 import {
   makeVolumeOverlay,
   type OverlayScale,
@@ -27,31 +26,13 @@ import {
   type VolumeOverlay,
   type VolumeOverlaySpec,
 } from "./_volume_overlay.ts";
-import {
-  defineEventCue,
-  makeCuePresenter,
-  type CuePresenter,
-  type CuePresenterTargets as GenericCuePresenterTargets,
-  type CueVisualAction as GenericCueVisualAction,
-  type EventCueRule,
-} from "./cues.ts";
+import type { CueContext } from "./cues.ts";
 import type { FxClock } from "./fx-clock.ts";
-import type { VfxOp } from "./vfx.ts";
-
-export type CueVisualAction = GenericCueVisualAction<VfxOp>;
-export type CuePresenterTargets = GenericCuePresenterTargets<VfxOp>;
 
 export {
-  defineEventCue,
   instanceStatic,
-  makeCuePresenter,
-  makeInstancePool,
   makeVolumeOverlay,
-  type CuePresenter,
-  type EventCueRule,
   type FlashSpec,
-  type InstancePool,
-  type InstancePoolOptions,
   type OverlayScale,
   type OverlayStyle,
   type RecoilSpec,
@@ -69,12 +50,33 @@ export interface VisualAsset {
   readonly url?: string;
   readonly height?: number;
   readonly clips?: Readonly<Record<string, ClipSourceSpec>>;
-  /** Optional declarative Animation State Graph (mutually exclusive with `clipOf` on this asset). */
-  readonly graph?: AnimGraph;
   readonly upperBone?: string;
   readonly sockets?: ReadonlyArray<string>;
+  /** Enables automatic GPU crowd instancing (`makeInstances`) for this asset up to `instances` concurrent entities (incompatible with `sockets` / `upperBone`). */
+  readonly instances?: number;
   readonly shadows?: boolean;
   readonly light?: { readonly color: number; readonly intensity: number; readonly range: number; readonly y: number };
+}
+
+export interface StageFlashCueSpec extends FlashSpec {
+  readonly on: "source" | "target";
+}
+
+export interface StageRecoilCueSpec extends RecoilSpec {
+  readonly on: "source" | "target";
+}
+
+export interface StageParamSpringCueSpec {
+  readonly on: "source" | "target";
+  readonly param: VisualParam;
+  readonly peak: number;
+  readonly decay?: number;
+}
+
+export interface StageCues {
+  readonly flash: (spec: StageFlashCueSpec, ctx: CueContext) => void;
+  readonly recoil: (spec: StageRecoilCueSpec, ctx: CueContext) => void;
+  readonly paramSpring: (spec: StageParamSpringCueSpec, ctx: CueContext) => void;
 }
 
 export interface StageOptions {
@@ -84,20 +86,19 @@ export interface StageOptions {
   readonly load?: (url: string) => Promise<LoadedModel>;
   readonly onLoadError?: (url: string, error: unknown) => void;
   readonly clipOf?: (world: World, entity: EntityId) => StageClipSpec | undefined;
-  readonly paramsOf?: (world: World, entity: EntityId) => AnimParams;
-  readonly onAnimEvent?: (entity: EntityId, eventId: string) => void;
-  /** Optional floating origin subtracted in f64 before assigning Three.js f32 root positions (prevents jitter in >5km worlds). */
+  /** Optional floating origin subtracted in f64 before assigning Three.js f32 root positions. */
   readonly origin?: Vec3;
   readonly focusPoint?: () => { readonly x: number; readonly z: number };
-  /** Fixed PointLight pool size for VisualAsset.light (default 2 for T480 budget; 2 stage + 2 VFX = 4 total). */
+  /** Fixed PointLight pool size for VisualAsset.light (default 2). */
   readonly maxLights?: number;
 }
 
 export interface Stage {
   readonly origin?: Vec3;
+  readonly cues: StageCues;
   bind(world: World): void;
   root(entity: EntityId): Object3D | undefined;
-  /** Returns the built or loaded model Object3D inside the entity's pivot (undefined while still loading or unknown). */
+  /** Returns the built or loaded model Object3D inside the entity's pivot (undefined for instanced assets or while loading). */
   model(entity: EntityId): Object3D | undefined;
   readonly size: number;
   capture(): void;
@@ -138,7 +139,6 @@ interface StageEntry extends AnimEntryState {
   parent: number;
   baseY: number;
   materials: EmissiveMaterial[];
-  graphInst: AnimGraphInstance | undefined;
 }
 
 const isThreeColor = (v: unknown): v is ThreeColorLike => Predicate.isObject(v) && v.isColor === true && typeof v.setRGB === "function";
@@ -250,7 +250,6 @@ function applyEmissiveBest(mat: EmissiveMaterial, track: SharedMaterialTrack, be
     return;
   }
   if (rimTrack !== undefined) rimTrack.uStrength.value = 0;
-  // Smooth additive blend: base * baseIntensity + add * intensity (never snaps back to base!).
   if (best.tint && !track.baseIsBlack) {
     const sr = track.baseR * track.baseIntensity + best.r * best.intensity;
     const sg = track.baseG * track.baseIntensity + best.g * best.intensity;
@@ -359,9 +358,12 @@ function readAttachedIfRegistered(world: World): { readonly parent: ReturnType<W
   return { parent: world.read(Attached.fields.parent), socket: world.read(Attached.fields.socket) };
 }
 
-function validateStageOptions(options: StageOptions): void {
+function validateStageOptions(options: StageOptions): ReadonlyArray<InstancedAssetConfig> {
   const builderKeys = Object.keys(options.builders ?? {});
-  for (const asset of options.assets) {
+  const instConfigs: InstancedAssetConfig[] = [];
+  for (let i = 0; i < options.assets.length; i += 1) {
+    const asset = options.assets[i];
+    if (asset === undefined) continue;
     if (asset.url !== undefined) {
       if (options.load === undefined) {
         throw new RangeError(`Stage asset "${asset.id}" specifies url "${asset.url}" but options.load was not provided`);
@@ -369,11 +371,22 @@ function validateStageOptions(options: StageOptions): void {
     } else if (options.builders?.[asset.id] === undefined) {
       throw new RangeError(`Stage asset "${asset.id}" has no url and no matching builder. Available builders: [${builderKeys.join(", ")}]`);
     }
+    if (asset.instances !== undefined) {
+      if (!Number.isInteger(asset.instances) || asset.instances <= 0) {
+        throw new RangeError(`Stage asset "${asset.id}" invalid instances capacity: ${String(asset.instances)}`);
+      }
+      if ((asset.sockets?.length ?? 0) > 0 || asset.upperBone !== undefined) {
+        throw new RangeError(`Stage asset "${asset.id}" cannot combine instances with sockets or upperBone`);
+      }
+      instConfigs.push({ assetIndex: i + 1, assetId: asset.id, capacity: asset.instances, shadows: asset.shadows !== false });
+    }
   }
+  return instConfigs;
 }
 
 export function makeStage(options: StageOptions): Stage {
-  validateStageOptions(options);
+  const instConfigs = validateStageOptions(options);
+  const crowd = makeStageInstancedCrowd(options.scene, instConfigs);
   const entries = new Map<EntityId, StageEntry>();
   const cache = new Map<string, Promise<LoadedModel>>();
   const sharedMats = new WeakMap<EmissiveMaterial, SharedMaterialTrack>();
@@ -382,7 +395,8 @@ export function makeStage(options: StageOptions): Stage {
   const lightPool = makeStageLightPool(options.scene, options.maxLights);
   const lightCandidates: EntityLightCandidate[] = [];
   const tmpWorldPos = new Vector3();
-  const ref: { world?: World } = {};
+  let worldRef: World | undefined;
+  let disposed = false;
 
   const loadOnce = (url: string): Promise<LoadedModel> => {
     const existing = cache.get(url);
@@ -392,6 +406,50 @@ export function makeStage(options: StageOptions): Stage {
     cache.set(url, pending);
     return pending;
   };
+
+  async function loadInstancedGlb(cfg: InstancedAssetConfig, assetDef: VisualAsset, url: string): Promise<void> {
+    try {
+      const clipSpecs = Object.entries(assetDef.clips ?? {}).map(([key, src]) => ({
+        key,
+        url: typeof src === "string" ? src : src.url,
+        clipName: typeof src === "string" ? undefined : src.clip,
+      }));
+      const [loaded, ...extLoaded] = await Promise.all([
+        loadOnce(url),
+        ...clipSpecs.map(async (c) => ({ key: c.key, clipName: c.clipName, animations: (await loadOnce(c.url)).animations })),
+      ]);
+      if (disposed) return;
+      const obj = cloneSkinned(loaded.scene);
+      if (assetDef.height !== undefined) normalizeHeight(obj, assetDef.height);
+      // Put explicit `VisualAsset.clips` overrides FIRST so they win over embedded clips with the same name (matches non-instanced Stage!).
+      const resolvedClips: AnimationClip[] = [];
+      for (const ext of extLoaded) {
+        const picked = ext.clipName === undefined ? ext.animations[0] : ext.animations.find((a) => a.name === ext.clipName);
+        if (picked === undefined) {
+          throw new RangeError(`Missing clip "${ext.clipName ?? "(index 0)"}" for key "${ext.key}" on instanced asset "${assetDef.id}"`);
+        }
+        const renamed = picked.clone();
+        renamed.name = ext.key;
+        resolvedClips.push(renamed);
+      }
+      for (const emb of loaded.animations) resolvedClips.push(emb);
+      crowd.bindAssetModel(cfg.assetIndex, obj, resolvedClips);
+    } catch (err: unknown) {
+      if (options.onLoadError !== undefined) options.onLoadError(url, err);
+      else crowd.setLoadError(cfg.assetIndex, err);
+    }
+  }
+
+  for (const cfg of instConfigs) {
+    const assetDef = options.assets[cfg.assetIndex - 1];
+    if (assetDef === undefined) continue;
+    if (assetDef.url === undefined) {
+      const built = options.builders?.[assetDef.id]?.();
+      if (built !== undefined) crowd.bindAssetModel(cfg.assetIndex, built, built.animations);
+    } else {
+      void loadInstancedGlb(cfg, assetDef, assetDef.url);
+    }
+  }
 
   function rescanMaterials(entry: StageEntry): void {
     for (const mat of entry.materials) setMaterialEmissive(sharedMats, mat, entry.entity, ZERO_EMISSIVE);
@@ -455,7 +513,7 @@ export function makeStage(options: StageOptions): Stage {
       prev: { x: 0, y: 0, z: 0, yaw: 0 }, subMeshes: [], springs: new Map(),
       actions: new Map<string, AnimationAction>(), upperActions: new Map<string, AnimationAction>(), lowerActions: new Map<string, AnimationAction>(),
       mixer: undefined, activeAction: undefined, clipLoop: true, clipPlay: undefined, lowerClip: "",
-      recoil: undefined, flash: undefined, loadError: undefined, parent: 0, baseY: 0, materials: [], graphInst: undefined,
+      recoil: undefined, flash: undefined, loadError: undefined, parent: 0, baseY: 0, materials: [],
     };
     entries.set(id, entry);
     options.scene.add(root);
@@ -540,27 +598,7 @@ export function makeStage(options: StageOptions): Stage {
     entry.root.rotation.y = lerpYaw(p.yaw, ctx.yaw.get(slot), ctx.alpha);
   }
 
-  function stepEntryAnimation(ctx: ProjectContext, entry: StageEntry, id: EntityId, assetIdx: number): void {
-    if (entry.mixer === undefined) return;
-    const assetDef = options.assets[assetIdx - 1];
-    const assetId = assetDef?.id ?? `#${String(assetIdx)}`;
-    const dt = ctx.dtOf === undefined ? 0 : ctx.dtOf(id);
-    if (assetDef?.graph !== undefined) {
-      if (options.clipOf?.(ctx.world, id) !== undefined) {
-        throw new RangeError(`Asset "${assetId}" cannot use both VisualAsset.graph and StageOptions.clipOf`);
-      }
-      const onEv = options.onAnimEvent === undefined ? undefined : (evId: string): void => { options.onAnimEvent?.(id, evId); };
-      stepAnimGraphEntry(entry, assetDef.graph, options.paramsOf?.(ctx.world, id) ?? {}, dt, onEv);
-      entry.mixer.update(0);
-      return;
-    }
-    if (options.clipOf !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id), assetId);
-    entry.mixer.update(dt);
-  }
-
-  function projectOne(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number): void {
-    const assetIdx = ctx.asset.get(slot);
-    if (assetIdx === 0) return;
+  function projectSingleEntry(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number, assetIdx: number): void {
     const existing = entries.get(id);
     const entry = existing ?? spawnEntry(id, assetIdx);
     if (entry.loadError !== undefined) {
@@ -577,20 +615,87 @@ export function makeStage(options: StageOptions): Stage {
       attachEntryToSocket(entry, ctx.attached.parent.get(slot), ctx.attached.socket.get(slot));
     if (!didAttach) projectDetachedPose(ctx, entry, slot);
     pushEntityLight(entry, id, assetIdx, didAttach);
-    stepEntryAnimation(ctx, entry, id, assetIdx);
+    if (entry.mixer !== undefined) {
+      const assetId = options.assets[assetIdx - 1]?.id ?? `#${String(assetIdx)}`;
+      if (options.clipOf !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id), assetId);
+      entry.mixer.update(ctx.dtOf === undefined ? 0 : ctx.dtOf(id));
+    }
+  }
+
+  function projectOne(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number): void {
+    const assetIdx = ctx.asset.get(slot);
+    if (assetIdx === 0) return;
+    if (!crowd.isInstanced(assetIdx)) {
+      crowd.drop(id);
+      projectSingleEntry(ctx, id, slot, assetIdx);
+      return;
+    }
+    const old = entries.get(id);
+    if (old !== undefined) dropEntry(id, old);
+    crowd.syncEntity({
+      world: ctx.world,
+      id,
+      assetIndex: assetIdx,
+      pose: { x: ctx.x.get(slot), y: ctx.y.get(slot), z: ctx.z.get(slot), yaw: ctx.yaw.get(slot) },
+      alpha: ctx.alpha,
+      dt: ctx.dtOf === undefined ? 0 : ctx.dtOf(id),
+      clipSpec: options.clipOf?.(ctx.world, id),
+      origin: options.origin,
+    });
+  }
+
+  function setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay = 14): void {
+    if (!Number.isFinite(peak) || !Number.isFinite(decay) || decay <= 0) throw new RangeError(`Invalid paramSpring peak=${String(peak)} decay=${String(decay)}`);
+    const entry = entries.get(entity);
+    if (entry === undefined) return;
+    entry.springs.set(param, { value: peak, rest: restForParam(param), decay });
+    applyParamValue(sharedMats, entry, param, peak);
+  }
+
+  function triggerRecoil(entity: EntityId, spec: RecoilSpec): void {
+    const recoil = makeRecoilState(spec);
+    const entry = entries.get(entity);
+    if (entry === undefined) return;
+    entry.recoil = recoil;
+    entry.pivot.position.set(recoil.dx, recoil.dy, recoil.dz);
+    entry.pivot.rotation.x = recoil.pitch;
+  }
+
+  function triggerFlash(entity: EntityId, spec: FlashSpec): void {
+    if (crowd.triggerFlash(entity, spec)) return;
+    const flash = makeFlashState(spec);
+    const entry = entries.get(entity);
+    if (entry === undefined) return;
+    entry.flash = flash;
+    syncEntryEmissive(sharedMats, entry);
   }
 
   return {
     ...(options.origin === undefined ? {} : { origin: options.origin }),
+    cues: {
+      flash(spec, ctx): void {
+        const entity = spec.on === "source" ? ctx.source : ctx.target;
+        if (entity !== 0) triggerFlash(entity, spec);
+      },
+      recoil(spec, ctx): void {
+        const entity = spec.on === "source" ? ctx.source : ctx.target;
+        if (entity !== 0) triggerRecoil(entity, spec);
+      },
+      paramSpring(spec, ctx): void {
+        const entity = spec.on === "source" ? ctx.source : ctx.target;
+        if (entity !== 0) setParamSpring(entity, spec.param, spec.peak, spec.decay);
+      },
+    },
     bind(nextWorld: World): void {
       for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
-      ref.world = nextWorld;
+      crowd.clear();
+      worldRef = nextWorld;
     },
     root: (id) => entries.get(id)?.root,
     model: (id) => entries.get(id)?.pivot.children[0],
-    get size(): number { return entries.size; },
+    get size(): number { return entries.size + crowd.size; },
     capture(): void {
-      const w = ref.world;
+      const w = worldRef;
       if (w === undefined) return;
       const x = w.read(Transform.fields.x); const y = w.read(Transform.fields.y); const z = w.read(Transform.fields.z); const yaw = w.read(Transform.fields.yaw);
       for (const [id, entry] of entries) {
@@ -598,9 +703,10 @@ export function makeStage(options: StageOptions): Stage {
         if (s === undefined || !w.has(id, Transform)) continue;
         entry.prev.x = x.get(s); entry.prev.y = y.get(s); entry.prev.z = z.get(s); entry.prev.yaw = yaw.get(s);
       }
+      crowd.capture(w, { x, y, z, yaw });
     },
     project(alpha: number, dtOf?: (entity: EntityId) => number): void {
-      const w = ref.world;
+      const w = worldRef;
       if (w === undefined) return;
       const q = w.query({ all: [Transform, Visual] });
       const ctx: ProjectContext = {
@@ -616,10 +722,12 @@ export function makeStage(options: StageOptions): Stage {
       for (const [id, entry] of Array.from(entries)) {
         if (!active.has(id)) dropEntry(id, entry);
       }
+      crowd.pruneInactive(active);
       for (let i = 0; i < q.count; i += 1) {
         const s = q.slotAt(i);
         if (ctx.asset.get(s) !== 0) projectOne(ctx, q.entityAt(i), s);
       }
+      crowd.flushAll();
       const focus = options.focusPoint?.() ?? { x: 0, z: 0 };
       const orig = options.origin;
       lightPool.sync(lightCandidates, focus.x - (orig?.x ?? 0), focus.z - (orig?.z ?? 0));
@@ -633,37 +741,21 @@ export function makeStage(options: StageOptions): Stage {
       if (entry === undefined) return;
       for (const sub of entry.subMeshes) sub.obj.visible = (((maskU32 >>> sub.bit) & 1) === 1);
     },
-    setParamSpring(entity, param, peak, decay = 14): void {
-      if (!Number.isFinite(peak) || !Number.isFinite(decay) || decay <= 0) throw new RangeError(`Invalid paramSpring peak=${String(peak)} decay=${String(decay)}`);
-      const entry = entries.get(entity);
-      if (entry === undefined) return;
-      entry.springs.set(param, { value: peak, rest: restForParam(param), decay });
-      applyParamValue(sharedMats, entry, param, peak);
-    },
-    triggerRecoil(entity, spec): void {
-      const recoil = makeRecoilState(spec);
-      const entry = entries.get(entity);
-      if (entry === undefined) return;
-      entry.recoil = recoil;
-      entry.pivot.position.set(recoil.dx, recoil.dy, recoil.dz);
-      entry.pivot.rotation.x = recoil.pitch;
-    },
-    triggerFlash(entity, spec): void {
-      const flash = makeFlashState(spec);
-      const entry = entries.get(entity);
-      if (entry === undefined) return;
-      entry.flash = flash;
-      syncEntryEmissive(sharedMats, entry);
-    },
+    setParamSpring,
+    triggerRecoil,
+    triggerFlash,
     stepPresentation(fxClock): void {
       for (const entry of entries.values()) {
         const dt = fxClock.entityDt(entry.entity);
         if (dt > 0) stepEntryPresentation(sharedMats, entry, dt);
       }
+      crowd.stepPresentation(fxClock);
     },
     dispose(): void {
+      disposed = true;
       for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
       entries.clear();
+      crowd.dispose();
       lightPool.dispose();
     },
   };

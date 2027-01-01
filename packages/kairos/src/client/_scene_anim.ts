@@ -23,7 +23,6 @@ import {
   type Object3D,
   type Scene,
 } from "three/webgpu";
-import type { AnimGraph, AnimGraphInstance, AnimParams } from "./_anim_graph.ts";
 import { Predicate } from "effect";
 import { abs, length, max, positionLocal } from "three/tsl";
 import type { EntityId } from "../protocol/ids.ts";
@@ -193,38 +192,6 @@ export function playClipSpec(entry: AnimEntryState, spec: StageClipSpec | undefi
     next.time = clamped;
   } else {
     next.timeScale = 1;
-  }
-}
-
-export function stepAnimGraphEntry(
-  entry: AnimEntryState & { graphInst: AnimGraphInstance | undefined },
-  graph: AnimGraph,
-  params: AnimParams,
-  dtSec: number,
-  onEvent?: (eventId: string) => void,
-): void {
-  if (entry.graphInst === undefined) {
-    const durs = new Map<string, number>();
-    for (const [k, act] of entry.actions) durs.set(k, act.getClip().duration);
-    for (const needed of graph.clipNames) {
-      if (!entry.actions.has(needed)) {
-        throw new RangeError(`AnimGraph references unknown clip "${needed}". Available clips: [${Array.from(entry.actions.keys()).join(", ")}]`);
-      }
-    }
-    entry.graphInst = graph.instantiate(durs);
-  }
-  entry.graphInst.step(params, dtSec, onEvent);
-  for (const [clipName, action] of entry.actions) {
-    const w = entry.graphInst.weights.get(clipName) ?? 0;
-    if (w > 1e-5) {
-      action.enabled = true;
-      action.timeScale = 0;
-      action.setEffectiveWeight(w);
-      action.time = entry.graphInst.times.get(clipName) ?? 0;
-      action.play();
-    } else {
-      action.setEffectiveWeight(0);
-    }
   }
 }
 

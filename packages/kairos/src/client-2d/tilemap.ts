@@ -100,7 +100,7 @@ fn mainFrag(@location(0) vUV: vec2<f32>) -> @location(0) vec4<f32> {
 }
 `;
 
-export const TILEMAP_GLSL_VERT = `#version 300 es
+const TILEMAP_GLSL_VERT = `#version 300 es
 in vec2 aPosition;
 in vec2 aUV;
 out vec2 vUV;
@@ -114,7 +114,7 @@ void main() {
 }
 `;
 
-export const TILEMAP_GLSL_FRAG = `#version 300 es
+const TILEMAP_GLSL_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUV;
 out vec4 finalColor;
@@ -156,7 +156,7 @@ function packTile(bytes: Uint8Array, cellIdx: number, tileId: number, flip: numb
   bytes[o + 3] = 255;
 }
 
-export function makeTilemap2d(options: Tilemap2dOptions): Tilemap2d {
+export function makeTilemap(options: Tilemap2dOptions): Tilemap2d {
   if (!Number.isInteger(options.cols) || options.cols <= 0 || !Number.isInteger(options.rows) || options.rows <= 0) {
     throw new RangeError(`Invalid tilemap grid: ${String(options.cols)}x${String(options.rows)}`);
   }

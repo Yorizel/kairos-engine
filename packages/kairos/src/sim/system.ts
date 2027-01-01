@@ -1,16 +1,15 @@
-// kairos/sim/system — Scoped SystemView (whole-component + field + event owns/reads, ViewOf<typeof SYS>, ref, single, ContactView returns).
+// kairos/sim/system — Contravariant [Grants] SystemView, defineRoutine + uses + ViewFor, defineSystem (zero phase numbers!), view.cue(id, at?), stats.base, setStatBase/setModifiers, catalog.
 
-import type { CueBinding } from "../protocol/cue.ts";
 import type { ControllerId, EntityId, SimTick } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";
-import type { PhaseMask } from "../protocol/phase.ts";
-import type { VolumeShape } from "../protocol/volume.ts";
-import type { CueEmitSpec } from "./_cues.ts";
+import type { LayerMask } from "../protocol/phase.ts";
+import type { Vec3, VolumeShape } from "../protocol/volume.ts";
 import type { WindowEventView } from "./_window_leases.ts";
 import type { ActionDef, CompiledProfile } from "./actions.ts";
 import type { RngStream } from "./clock.ts";
 import type {
   AnyComponentDef,
+  CatalogKey,
   ComponentDef,
   ComponentShape,
   DenseSlot,
@@ -23,9 +22,10 @@ import type { EffectOp } from "./effects.ts";
 import type { AnyEventDef, EventDef, EventPayload, EventView } from "./events.ts";
 import type { SpawnOptions } from "./prefab.ts";
 import type { ContactFilter, ContactView } from "./spatial.ts";
+import type { StatModifier } from "./stats.ts";
 import type { TagGraph, TagQuery } from "./tags.ts";
 
-export type ValidateDisjoint<Owns extends string, Reads extends string> = Extract<Owns, Reads> extends never
+export type ValidateDisjoint<Writes extends string, Reads extends string> = Extract<Writes, Reads> extends never
   ? true
   : never;
 
@@ -62,6 +62,14 @@ export interface AddTagOptions {
   readonly ticks?: number;
 }
 
+export interface CueAtOptions {
+  readonly source?: EntityId;
+  readonly target?: EntityId;
+  readonly point?: Vec3;
+  readonly normal?: Vec3;
+  readonly key?: string;
+}
+
 export interface SystemClockView {
   readonly tick: SimTick;
   readonly fixedDt: number;
@@ -78,6 +86,7 @@ export interface SystemTagsView {
 
 export interface SystemStatsView {
   get(entity: EntityId, stat: string): number;
+  base(entity: EntityId, stat: string): number;
 }
 
 export interface SystemPossessionView {
@@ -91,7 +100,7 @@ export interface SystemIntentsView {
 }
 
 export interface SystemSpatialView {
-  phaseOf(entity: EntityId): PhaseMask;
+  layersOf(entity: EntityId): LayerMask;
 }
 
 export interface SystemActionsView {
@@ -117,29 +126,22 @@ export interface SystemCommandsView {
   addTag(entity: EntityId, tag: string, opts?: { readonly ticks?: number }): void;
   removeTag(entity: EntityId, tag: string): void;
   setProfile(entity: EntityId, profile: CompiledProfile | undefined): void;
+  /** Deferred until the end of the current schedule step (note: `stats.get()` reflects changes after step flush). */
+  setStatBase(entity: EntityId, stat: string, value: number): void;
+  /** Replaces all modifiers belonging to non-negative `owner` on `entity` at step flush (owner < 0 is reserved). */
+  setModifiers(entity: EntityId, owner: number, modifiers: ReadonlyArray<StatModifier>): void;
 }
 
-export interface SystemCuesView {
-  readonly count: number;
-  emit(spec: CueEmitSpec): void;
-  emitContactAt(
-    binding: CueBinding,
-    source: EntityId,
-    contacts: ContactView,
-    contactIndex: number,
-    key?: string,
-  ): void;
-  cueIdAt(index: number): string;
-  sourceAt(index: number): EntityId;
-  targetAt(index: number): EntityId | 0;
-}
+declare const Grants: unique symbol;
 
 export interface SystemView<
-  OwnsFields extends string = string,
+  WritesFields extends string = string,
   ReadsFields extends string = string,
-  OwnsEvents extends string = string,
+  WritesEvents extends string = string,
   ReadsEvents extends string = string,
 > {
+  /** Contravariant grant witness: a view with MORE grants is assignable to a view requiring FEWER grants, closing method bivariance! */
+  readonly [Grants]?: (writes: WritesFields, reads: ReadsFields, writeEvents: WritesEvents, readEvents: ReadsEvents) => void;
   readonly clock: SystemClockView;
   readonly spatial: SystemSpatialView;
   readonly tags: SystemTagsView;
@@ -150,51 +152,87 @@ export interface SystemView<
   readonly commands: SystemCommandsView;
   readonly windowEvents: WindowEventView;
   readonly tickIntents: TickIntentView;
-  readonly cues: SystemCuesView;
   readonly entityCount: number;
-  read<K extends ReadsFields | OwnsFields>(field: FieldHandle<K>): ReadonlyNumericColumn;
-  write<K extends OwnsFields>(field: FieldHandle<K>): WriteNumericColumn;
-  ref<K extends ReadsFields | OwnsFields>(field: FieldHandle<K, "entity">, slot: DenseSlot): EntityId | 0;
+  read<K extends ReadsFields | WritesFields>(field: FieldHandle<K>): ReadonlyNumericColumn;
+  write<K extends WritesFields>(field: FieldHandle<K>): WriteNumericColumn;
+  ref<K extends ReadsFields | WritesFields>(field: FieldHandle<K, "entity">, slot: DenseSlot): EntityId | 0;
   single(component: AnyComponentDef): DenseSlot;
-  emit<Name extends OwnsEvents, Shape extends ComponentShape>(event: EventDef<Name, Shape>, payload: EventPayload<Shape>): void;
-  events<Name extends ReadsEvents | OwnsEvents, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
+  emit<Name extends WritesEvents, Shape extends ComponentShape>(event: EventDef<Name, Shape>, payload: EventPayload<Shape>): void;
+  events<Name extends ReadsEvents | WritesEvents, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
   table<T>(key: TableKey<T>): Readonly<T>;
+  catalog<T>(key: CatalogKey<T>): Readonly<Record<string, Readonly<T>>>;
+  cue(id: string, at?: CueAtOptions): void;
   query(spec: EntityQuerySpec): EntityQueryView;
   slotOf(entity: EntityId): DenseSlot | undefined;
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
   has(entity: EntityId, component: AnyComponentDef): boolean;
-  queryEntityContacts(originEntity: EntityId, shape: VolumeShape, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
+  queryEntityContacts(originEntity: EntityId, shape: VolumeShape, layerMask: LayerMask, filter?: ContactFilter): ContactView;
   applyEffects(source: EntityId, target: EntityId, effects: ReadonlyArray<EffectOp>, extraTargetTags?: ReadonlyArray<string>): void;
-  emitWindowContacts(entity: EntityId, windowIndex: number, phaseMask: PhaseMask, filter?: ContactFilter): ContactView;
+  emitWindowContacts(entity: EntityId, windowIndex: number, layerMask: LayerMask, filter?: ContactFilter): ContactView;
 }
 
-declare const SystemViewBrand: unique symbol;
+declare const AccessBrand: unique symbol;
 
-export interface SystemDef<
-  OwnsFields extends string = string,
+export interface AccessOwner<
+  WritesFields extends string = string,
   ReadsFields extends string = string,
-  OwnsEvents extends string = string,
+  WritesEvents extends string = string,
   ReadsEvents extends string = string,
 > {
-  readonly id: string;
-  readonly phase: number;
-  readonly owns: ReadonlyArray<FieldHandle>;
+  readonly writes: ReadonlyArray<FieldHandle>;
   readonly reads: ReadonlyArray<FieldHandle>;
-  readonly ownsEvents: ReadonlyArray<AnyEventDef>;
+  readonly writesEvents: ReadonlyArray<AnyEventDef>;
   readonly readsEvents: ReadonlyArray<AnyEventDef>;
-  readonly run: (view: SystemView) => void;
-  readonly [SystemViewBrand]?: readonly [OwnsFields, ReadsFields, OwnsEvents, ReadsEvents];
+  readonly [AccessBrand]?: readonly [WritesFields, ReadsFields, WritesEvents, ReadsEvents];
 }
 
-export type ViewOf<S> = S extends SystemDef<infer OF, infer RF, infer OE, infer RE>
-  ? SystemView<OF, RF, OE, RE>
-  : never;
+export interface RoutineDef<
+  WritesFields extends string = string,
+  ReadsFields extends string = string,
+  WritesEvents extends string = string,
+  ReadsEvents extends string = string,
+  Args extends ReadonlyArray<unknown> = ReadonlyArray<unknown>,
+  Ret = unknown,
+> extends AccessOwner<WritesFields, ReadsFields, WritesEvents, ReadsEvents> {
+  (view: SystemView<WritesFields, WritesFields | ReadsFields, WritesEvents, WritesEvents | ReadsEvents>, ...args: Args): Ret;
+}
+
+export interface SystemDef<
+  WritesFields extends string = string,
+  ReadsFields extends string = string,
+  WritesEvents extends string = string,
+  ReadsEvents extends string = string,
+> extends AccessOwner<WritesFields, ReadsFields, WritesEvents, ReadsEvents> {
+  readonly id: string;
+  readonly run: (view: SystemView) => void;
+}
+
+type WOf<U> = U extends AccessOwner<infer W, infer _R, infer _EW, infer _ER> ? W : never;
+type ROf<U> = U extends AccessOwner<infer _W, infer R, infer _EW, infer _ER> ? R : never;
+type EWOf<U> = U extends AccessOwner<infer _W, infer _R, infer EW, infer _ER> ? EW : never;
+type EROf<U> = U extends AccessOwner<infer _W, infer _R, infer _EW, infer ER> ? ER : never;
+
+/** Extracts the exact `SystemView` type accepted by a `defineRoutine` or `defineSystem` declaration (writes automatically grant reads!). */
+export type ViewFor<U> = SystemView<WOf<U>, WOf<U> | ROf<U>, EWOf<U>, EWOf<U> | EROf<U>>;
+
+type MergedView<W, R, U> = SystemView<
+  FieldKeysOf<W> | WOf<U>,
+  FieldKeysOf<W> | WOf<U> | FieldKeysOf<R> | ROf<U>,
+  EventNamesOf<W> | EWOf<U>,
+  EventNamesOf<W> | EWOf<U> | EventNamesOf<R> | EROf<U>
+>;
 
 function addField(fields: FieldHandle[], seen: Set<string>, f: FieldHandle): void {
   if (seen.has(f.key)) return;
   seen.add(f.key);
   fields.push(f);
+}
+
+function addEvent(events: AnyEventDef[], seen: Set<string>, ev: AnyEventDef): void {
+  if (seen.has(ev.name)) return;
+  seen.add(ev.name);
+  events.push(ev);
 }
 
 function splitAccess(items: ReadonlyArray<AccessItem>): {
@@ -210,46 +248,105 @@ function splitAccess(items: ReadonlyArray<AccessItem>): {
       addField(fields, seenFields, item);
     } else if (item.accessKind === "component") {
       for (const f of item.fieldList) addField(fields, seenFields, f);
-    } else if (!seenEvents.has(item.name)) {
-      seenEvents.add(item.name);
-      events.push(item);
+    } else {
+      addEvent(events, seenEvents, item);
     }
   }
   return { fields, events };
 }
 
-export const System = {
-  define<const Owns extends AccessItem = never, const Reads extends AccessItem = never>(spec: {
+function mergeAccess(
+  directWrites: ReadonlyArray<AccessItem> | undefined,
+  directReads: ReadonlyArray<AccessItem> | undefined,
+  uses: ReadonlyArray<AccessOwner> | undefined,
+): {
+  readonly writes: ReadonlyArray<FieldHandle>;
+  readonly reads: ReadonlyArray<FieldHandle>;
+  readonly writesEvents: ReadonlyArray<AnyEventDef>;
+  readonly readsEvents: ReadonlyArray<AnyEventDef>;
+} {
+  const wDirect = splitAccess(directWrites ?? []);
+  const rDirect = splitAccess(directReads ?? []);
+  const writes: FieldHandle[] = [];
+  const writesEvents: AnyEventDef[] = [];
+  const seenW = new Set<string>();
+  const seenWE = new Set<string>();
+  for (const f of wDirect.fields) addField(writes, seenW, f);
+  for (const e of wDirect.events) addEvent(writesEvents, seenWE, e);
+  for (const u of uses ?? []) {
+    for (const f of u.writes) addField(writes, seenW, f);
+    for (const e of u.writesEvents) addEvent(writesEvents, seenWE, e);
+  }
+  // Subtract writes from merged reads so a system writing X and using a routine reading X never self-conflicts!
+  const reads: FieldHandle[] = [];
+  const readsEvents: AnyEventDef[] = [];
+  const seenR = new Set<string>(seenW);
+  const seenRE = new Set<string>(seenWE);
+  for (const f of rDirect.fields) addField(reads, seenR, f);
+  for (const e of rDirect.events) addEvent(readsEvents, seenRE, e);
+  for (const u of uses ?? []) {
+    for (const f of u.reads) addField(reads, seenR, f);
+    for (const e of u.readsEvents) addEvent(readsEvents, seenRE, e);
+  }
+  return { writes, reads, writesEvents, readsEvents };
+}
+
+/** Declares a reusable simulation routine with explicit `writes`/`reads`/`uses` grants — callable directly AND composable via `uses: [...]`! */
+export function defineRoutine<
+  const W extends AccessItem = never,
+  const R extends AccessItem = never,
+  const U extends AccessOwner = never,
+  Args extends ReadonlyArray<unknown> = [],
+  Ret = void,
+>(
+  spec: {
+    readonly writes?: ReadonlyArray<W>;
+    readonly reads?: ReadonlyArray<R>;
+    readonly uses?: ReadonlyArray<U>;
+  } & (NoInfer<ValidateDisjoint<FieldKeysOf<W>, FieldKeysOf<R>>> extends never ? never : object)
+    & (NoInfer<ValidateDisjoint<EventNamesOf<W>, EventNamesOf<R>>> extends never ? never : object),
+  fn: (view: MergedView<W, R, U>, ...args: Args) => Ret,
+): RoutineDef<
+  FieldKeysOf<W> | WOf<U>,
+  FieldKeysOf<R> | ROf<U>,
+  EventNamesOf<W> | EWOf<U>,
+  EventNamesOf<R> | EROf<U>,
+  Args,
+  Ret
+> {
+  const merged = mergeAccess(spec.writes, spec.reads, spec.uses);
+  // Fresh wrapper so passing the same helper function into two defineRoutine calls never mutates or clobbers grants!
+  const invoke: typeof fn = (view, ...args) => fn(view, ...args);
+  return Object.assign(invoke, merged);
+}
+
+/** Declares a pure ECS simulation system (no manual phase numbers — order is declared via `makeWorld({ schedule })`!). */
+export function defineSystem<
+  const W extends AccessItem = never,
+  const R extends AccessItem = never,
+  const U extends AccessOwner = never,
+>(
+  spec: {
     readonly id: string;
-    readonly phase: number;
-    readonly owns: ReadonlyArray<Owns>;
-    readonly reads: ReadonlyArray<Reads>;
-    readonly run: (
-      view: SystemView<FieldKeysOf<Owns>, FieldKeysOf<Reads>, EventNamesOf<Owns>, EventNamesOf<Reads>>,
-    ) => void;
-  } & (NoInfer<ValidateDisjoint<FieldKeysOf<Owns>, FieldKeysOf<Reads>>> extends never ? never : object)
-    & (NoInfer<ValidateDisjoint<EventNamesOf<Owns>, EventNamesOf<Reads>>> extends never ? never : object)): SystemDef<
-    FieldKeysOf<Owns>,
-    FieldKeysOf<Reads>,
-    EventNamesOf<Owns>,
-    EventNamesOf<Reads>
-  > {
-    if (spec.id.trim().length === 0) throw new RangeError(`Invalid system id: "${spec.id}"`);
-    if (!Number.isInteger(spec.phase) || spec.phase < -0x8000_0000 || spec.phase > 0x7fff_ffff) {
-      throw new RangeError(`Invalid system phase: ${String(spec.phase)}`);
-    }
-    const owned = splitAccess(spec.owns);
-    const read = splitAccess(spec.reads);
-    return {
-      id: spec.id,
-      phase: spec.phase,
-      owns: owned.fields,
-      reads: read.fields,
-      ownsEvents: owned.events,
-      readsEvents: read.events,
-      run: (view: SystemView) => {
-        spec.run(view);
-      },
-    };
-  },
-};
+    readonly writes?: ReadonlyArray<W>;
+    readonly reads?: ReadonlyArray<R>;
+    readonly uses?: ReadonlyArray<U>;
+    readonly run: (view: MergedView<W, R, U>) => void;
+  } & (NoInfer<ValidateDisjoint<FieldKeysOf<W>, FieldKeysOf<R>>> extends never ? never : object)
+    & (NoInfer<ValidateDisjoint<EventNamesOf<W>, EventNamesOf<R>>> extends never ? never : object),
+): SystemDef<
+  FieldKeysOf<W> | WOf<U>,
+  FieldKeysOf<R> | ROf<U>,
+  EventNamesOf<W> | EWOf<U>,
+  EventNamesOf<R> | EROf<U>
+> {
+  if (spec.id.trim().length === 0) throw new RangeError(`Invalid system id: "${spec.id}"`);
+  const merged = mergeAccess(spec.writes, spec.reads, spec.uses);
+  return {
+    id: spec.id,
+    ...merged,
+    run: (view: SystemView) => {
+      spec.run(view);
+    },
+  };
+}

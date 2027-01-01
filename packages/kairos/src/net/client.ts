@@ -46,7 +46,7 @@ const MIN_PING_INTERVAL_MS = 1000;
 const PING_TIMEOUT_MS = 5000;
 const RTT_EMA_ALPHA = 0.25;
 
-export function makeNetClient(options: NetClientOptions): NetClient {
+export function makeClient(options: NetClientOptions): NetClient {
   const maxCatchUp = Math.max(1, Math.floor(options.maxCatchUp ?? 8));
   const queue: Array<Extract<HostNetMessage, { readonly t: "bundle" }>> = [];
   const st: {

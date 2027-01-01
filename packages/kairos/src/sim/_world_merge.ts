@@ -1,4 +1,4 @@
-// Internal plugin merger and strict upfront validator (owns/reads for fields & events, tags, stats, prefabs, inputs, fsms, cues).
+// Internal plugin merger (composite bundles, requires, mergeable catalogs, schedule step validation & strict upfront refs).
 
 import { cueBinding, type CueBinding } from "../protocol/cue.ts";
 import { validateActionDef } from "./_action_patch.ts";
@@ -9,13 +9,16 @@ import type { AnyComponentDef, FieldHandle } from "./columns.ts";
 import { validateEffectOp, validateTagQuery, type EffectOp } from "./effects.ts";
 import type { AnyEventDef } from "./events.ts";
 import type { StateMachineDef } from "./fsm.ts";
-import type { AxisInputRule, HoldInputRule, PluginCueRule, PluginDef, TableEntry } from "./plugin.ts";
+import type { AxisInputRule, CatalogEntry, HoldInputRule, PluginCueRule, PluginDef, RestoreWorldView, TableEntry } from "./plugin.ts";
 import type { PrefabDef, PrefabPart } from "./prefab.ts";
 import type { Conversion, StatDef, StatEdge, StatStore } from "./stats.ts";
 import type { SystemDef } from "./system.ts";
 import type { InteractionRule, TagGraph } from "./tags.ts";
 
+export type ScheduleStep = SystemDef | ReadonlyArray<SystemDef>;
+
 export interface MergedPluginConfig {
+  readonly pluginIds: ReadonlySet<string>;
   readonly tags: string[];
   readonly tagEdges: Array<readonly [string, string]>;
   readonly rules: InteractionRule[];
@@ -27,12 +30,14 @@ export interface MergedPluginConfig {
   readonly prefabs: PrefabDef[];
   readonly cues: PluginCueRule[];
   readonly tables: TableEntry[];
+  readonly catalogs: CatalogEntry[];
   readonly holds: HoldInputRule[];
   readonly axes: AxisInputRule[];
   readonly events: AnyEventDef[];
   readonly fsms: StateMachineDef[];
   readonly components: AnyComponentDef[];
   readonly systems: SystemDef[];
+  readonly onRestores: Array<(world: RestoreWorldView) => void>;
 }
 
 function appendPluginData(cfg: MergedPluginConfig, p: PluginDef): void {
@@ -50,6 +55,7 @@ function appendPluginData(cfg: MergedPluginConfig, p: PluginDef): void {
 function appendPluginRuntime(cfg: MergedPluginConfig, p: PluginDef): void {
   if (p.cues !== undefined) cfg.cues.push(...p.cues);
   if (p.tables !== undefined) cfg.tables.push(...p.tables);
+  if (p.catalogs !== undefined) cfg.catalogs.push(...p.catalogs);
   if (p.inputs?.holds !== undefined) cfg.holds.push(...p.inputs.holds);
   if (p.inputs?.axes !== undefined) cfg.axes.push(...p.inputs.axes);
   if (p.events !== undefined) cfg.events.push(...p.events);
@@ -60,64 +66,149 @@ function appendPluginRuntime(cfg: MergedPluginConfig, p: PluginDef): void {
   }
   if (p.components !== undefined) cfg.components.push(...p.components);
   if (p.systems !== undefined) cfg.systems.push(...p.systems);
+  if (p.onRestore !== undefined) cfg.onRestores.push(p.onRestore);
+}
+
+function flattenPlugins(roots: ReadonlyArray<PluginDef>): ReadonlyArray<PluginDef> {
+  const ordered: PluginDef[] = [];
+  const byId = new Map<string, PluginDef>();
+  const visiting = new Set<PluginDef>();
+
+  function visit(p: PluginDef): void {
+    const existing = byId.get(p.id);
+    if (existing !== undefined) {
+      if (existing === p) return;
+      throw new RangeError(`Duplicate plugin id "${p.id}" with conflicting definitions`);
+    }
+    if (visiting.has(p)) throw new RangeError(`Circular plugin bundle detected at "${p.id}"`);
+    visiting.add(p);
+    for (const child of p.plugins ?? []) visit(child);
+    visiting.delete(p);
+    byId.set(p.id, p);
+    ordered.push(p);
+  }
+
+  for (const root of roots) visit(root);
+  for (const p of ordered) {
+    for (const reqId of p.requires ?? []) {
+      if (!byId.has(reqId)) {
+        throw new RangeError(`Plugin "${p.id}" requires missing plugin "${reqId}"`);
+      }
+    }
+  }
+  return ordered;
 }
 
 export function mergePlugins(plugins: ReadonlyArray<PluginDef>): MergedPluginConfig {
+  const flattened = flattenPlugins(plugins);
+  const pluginIds = new Set<string>(flattened.map((p) => p.id));
   const cfg: MergedPluginConfig = {
+    pluginIds,
     tags: [], tagEdges: [], rules: [], stats: [], statEdges: [], conversions: [],
-    actions: [], profiles: [], prefabs: [], cues: [], tables: [], holds: [], axes: [], events: [], fsms: [], components: [], systems: [],
+    actions: [], profiles: [], prefabs: [], cues: [], tables: [], catalogs: [],
+    holds: [], axes: [], events: [], fsms: [], components: [], systems: [], onRestores: [],
   };
-  const seen = new Set<string>();
-  for (const p of plugins) {
-    if (seen.has(p.id)) throw new RangeError(`Duplicate plugin id "${p.id}"`);
-    seen.add(p.id);
+  for (const p of flattened) {
     appendPluginData(cfg, p);
     appendPluginRuntime(cfg, p);
   }
   return cfg;
 }
 
-interface PhaseAccessCheck {
+interface GroupAccessCheck {
   readonly label: string;
   readonly sysId: string;
-  readonly phase: number;
-  readonly ownKeys: ReadonlyArray<string>;
+  readonly stepIndex: number;
+  readonly writeKeys: ReadonlyArray<string>;
   readonly readKeys: ReadonlyArray<string>;
   readonly known: ReadonlySet<string>;
-  readonly ownsByPhase: Map<number, Set<string>>;
-  readonly readsByPhase: Map<number, Set<string>>;
+  readonly written: Set<string>;
+  readonly read: Set<string>;
 }
 
-function checkPhaseKeys(c: PhaseAccessCheck): void {
-  const owned = c.ownsByPhase.get(c.phase) ?? new Set<string>();
-  const read = c.readsByPhase.get(c.phase) ?? new Set<string>();
-  c.ownsByPhase.set(c.phase, owned);
-  c.readsByPhase.set(c.phase, read);
-  for (const k of c.ownKeys) {
-    if (!c.known.has(k)) throw new RangeError(`System "${c.sysId}" owns unknown ${c.label} "${k}"`);
-    if (owned.has(k)) throw new RangeError(`Phase ${String(c.phase)} has conflicting writers on ${c.label} "${k}" (system "${c.sysId}")`);
-    if (read.has(k)) throw new RangeError(`Phase ${String(c.phase)} has reader + writer conflict on ${c.label} "${k}" (system "${c.sysId}")`);
-    owned.add(k);
+function checkGroupKeys(c: GroupAccessCheck): void {
+  for (const k of c.writeKeys) {
+    if (!c.known.has(k)) throw new RangeError(`System "${c.sysId}" writes unknown ${c.label} "${k}"`);
+    if (c.written.has(k)) throw new RangeError(`Schedule step ${String(c.stepIndex)} has conflicting writers on ${c.label} "${k}" (system "${c.sysId}")`);
+    if (c.read.has(k)) throw new RangeError(`Schedule step ${String(c.stepIndex)} has reader + writer conflict on ${c.label} "${k}" (system "${c.sysId}")`);
+    c.written.add(k);
   }
   for (const k of c.readKeys) {
     if (!c.known.has(k)) throw new RangeError(`System "${c.sysId}" reads unknown ${c.label} "${k}"`);
-    if (owned.has(k)) throw new RangeError(`Phase ${String(c.phase)} has reader + writer conflict on ${c.label} "${k}" (system "${c.sysId}")`);
-    read.add(k);
+    if (c.written.has(k)) throw new RangeError(`Schedule step ${String(c.stepIndex)} has reader + writer conflict on ${c.label} "${k}" (system "${c.sysId}")`);
+    c.read.add(k);
   }
 }
 
-function validateSystemAccess(
-  systems: ReadonlyArray<SystemDef>,
+function validateGroupConflicts(
+  group: ReadonlyArray<SystemDef>,
+  stepIndex: number,
   knownFields: ReadonlySet<string>,
   knownEvents: ReadonlySet<string>,
 ): void {
-  const fieldOwns = new Map<number, Set<string>>();
-  const fieldReads = new Map<number, Set<string>>();
-  const eventOwns = new Map<number, Set<string>>();
-  const eventReads = new Map<number, Set<string>>();
-  for (const sys of systems) {
-    checkPhaseKeys({ label: "field", sysId: sys.id, phase: sys.phase, ownKeys: sys.owns.map((f) => f.key), readKeys: sys.reads.map((f) => f.key), known: knownFields, ownsByPhase: fieldOwns, readsByPhase: fieldReads });
-    checkPhaseKeys({ label: "event", sysId: sys.id, phase: sys.phase, ownKeys: sys.ownsEvents.map((e) => e.name), readKeys: sys.readsEvents.map((e) => e.name), known: knownEvents, ownsByPhase: eventOwns, readsByPhase: eventReads });
+  const fieldWritten = new Set<string>();
+  const fieldRead = new Set<string>();
+  const eventWritten = new Set<string>();
+  const eventRead = new Set<string>();
+  for (const sys of group) {
+    checkGroupKeys({ label: "field", sysId: sys.id, stepIndex, writeKeys: sys.writes.map((f) => f.key), readKeys: sys.reads.map((f) => f.key), known: knownFields, written: fieldWritten, read: fieldRead });
+    checkGroupKeys({ label: "event", sysId: sys.id, stepIndex, writeKeys: sys.writesEvents.map((e) => e.name), readKeys: sys.readsEvents.map((e) => e.name), known: knownEvents, written: eventWritten, read: eventRead });
+  }
+}
+
+export function compileSchedule(
+  pluginSystems: ReadonlyArray<SystemDef>,
+  schedule: ReadonlyArray<ScheduleStep> | undefined,
+  knownFields: ReadonlySet<string>,
+  knownEvents: ReadonlySet<string>,
+): { readonly systemsById: Map<string, SystemDef>; readonly groups: SystemDef[][] } {
+  const rawGroups: SystemDef[][] = schedule === undefined
+    ? pluginSystems.map((s) => [s])
+    : schedule.map((step, idx) => {
+        const grp = "run" in step ? [step] : [...step];
+        if (grp.length === 0) throw new RangeError(`Schedule step ${String(idx)} must not be empty`);
+        return grp;
+      });
+
+  const systemsById = new Map<string, SystemDef>();
+  for (let stepIdx = 0; stepIdx < rawGroups.length; stepIdx += 1) {
+    const grp = rawGroups[stepIdx];
+    if (grp === undefined) continue;
+    for (const sys of grp) {
+      if (systemsById.has(sys.id)) throw new RangeError(`Duplicate system "${sys.id}" in schedule`);
+      systemsById.set(sys.id, sys);
+    }
+    validateGroupConflicts(grp, stepIdx, knownFields, knownEvents);
+  }
+
+  if (schedule !== undefined) {
+    for (const sys of pluginSystems) {
+      const scheduled = systemsById.get(sys.id);
+      if (scheduled !== sys) {
+        throw new RangeError(`System "${sys.id}" registered by plugin is missing from schedule`);
+      }
+    }
+  }
+  return { systemsById, groups: rawGroups };
+}
+
+export function validateShuffledGroups(
+  currentGroups: ReadonlyArray<ReadonlyArray<SystemDef>>,
+  nextGroups: ReadonlyArray<ReadonlyArray<SystemDef>>,
+): void {
+  if (nextGroups.length !== currentGroups.length) {
+    throw new RangeError("shuffleSchedule requires the exact number of schedule groups");
+  }
+  for (let i = 0; i < currentGroups.length; i += 1) {
+    const cur = currentGroups[i] ?? [];
+    const nxt = nextGroups[i] ?? [];
+    if (nxt.length !== cur.length) throw new RangeError(`Schedule group ${String(i)} length mismatch`);
+    const curSet = new Set(cur);
+    const seen = new Set<SystemDef>();
+    for (const s of nxt) {
+      if (!curSet.has(s) || seen.has(s)) throw new RangeError(`Invalid system "${s.id}" in schedule group ${String(i)}`);
+      seen.add(s);
+    }
   }
 }
 
@@ -141,50 +232,42 @@ export function validateSpawnPartsForStore(
   }
 }
 
-export function bindStaticTables(entries: ReadonlyArray<TableEntry>): object {
+export function bindStaticTablesAndCatalogs(
+  tables: ReadonlyArray<TableEntry>,
+  catalogs: ReadonlyArray<CatalogEntry>,
+): object {
   const token = {};
-  const seen = new Set<string>();
-  for (const entry of entries) {
-    if (seen.has(entry.id)) throw new RangeError(`Duplicate static table "${entry.id}"`);
-    seen.add(entry.id);
+  const seenTables = new Set<string>();
+  for (const entry of tables) {
+    if (seenTables.has(entry.id)) throw new RangeError(`Duplicate static table "${entry.id}"`);
+    seenTables.add(entry.id);
     entry.register(token);
   }
+  const byCatalog = new Map<string, { readonly keyRef: object; readonly contribs: CatalogEntry[]; readonly seenKeys: Set<string> }>();
+  for (const contrib of catalogs) {
+    let bucket = byCatalog.get(contrib.id);
+    if (bucket === undefined) {
+      bucket = { keyRef: contrib.keyRef, contribs: [], seenKeys: new Set() };
+      byCatalog.set(contrib.id, bucket);
+    } else if (bucket.keyRef !== contrib.keyRef) {
+      throw new RangeError(`Conflicting CatalogKey definitions for id "${contrib.id}"`);
+    }
+    for (const rowKey of Object.keys(contrib.entries)) {
+      if (bucket.seenKeys.has(rowKey)) {
+        throw new RangeError(`Duplicate catalog key "${rowKey}" in catalog "${contrib.id}"`);
+      }
+      bucket.seenKeys.add(rowKey);
+    }
+    bucket.contribs.push(contrib);
+  }
+  for (const bucket of byCatalog.values()) {
+    const orderedKeys = Array.from(bucket.seenKeys).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const lastIdx = bucket.contribs.length - 1;
+    for (let i = 0; i <= lastIdx; i += 1) {
+      bucket.contribs[i]?.mergeInto(token, orderedKeys, i === lastIdx);
+    }
+  }
   return token;
-}
-
-export function registerSystems(
-  rawSystems: ReadonlyArray<SystemDef>,
-  knownFields: ReadonlySet<string>,
-  knownEvents: ReadonlySet<string>,
-): { readonly systemsById: Map<string, SystemDef>; readonly systems: SystemDef[] } {
-  validateSystemAccess(rawSystems, knownFields, knownEvents);
-  const systemsById = new Map<string, SystemDef>();
-  const systems: SystemDef[] = [];
-  for (const sys of rawSystems) {
-    if (systemsById.has(sys.id)) throw new RangeError(`Duplicate system "${sys.id}"`);
-    systemsById.set(sys.id, sys);
-    systems.push(sys);
-  }
-  systems.sort((a, b) => a.phase - b.phase);
-  return { systemsById, systems };
-}
-
-export function validateOrderedSystems(
-  systems: ReadonlyArray<SystemDef>,
-  systemsById: ReadonlyMap<string, SystemDef>,
-  ordered: ReadonlyArray<SystemDef>,
-): void {
-  if (ordered.length !== systems.length) throw new RangeError("setSystems requires the exact set of registered systems");
-  const seen = new Set<string>();
-  for (const [i, sys] of ordered.entries()) {
-    if (systemsById.get(sys.id) !== sys || seen.has(sys.id)) {
-      throw new RangeError(`Invalid or unregistered system "${sys.id}" in setSystems`);
-    }
-    if (sys.phase < (ordered[i - 1]?.phase ?? sys.phase)) {
-      throw new RangeError(`setSystems violates monotonic phase order at "${sys.id}"`);
-    }
-    seen.add(sys.id);
-  }
 }
 
 export interface WorldRefEnv {

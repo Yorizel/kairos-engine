@@ -1,4 +1,4 @@
-// Shared AST helpers and architectural @kairos/oxlint rules (all path-agnostic, scoped via .oxlintrc.json overrides).
+// Shared AST helpers and architectural @kairos/oxlint rules (scoped via oxlint.config.ts overrides).
 
 export interface AstNode {
   readonly type: string;
@@ -129,8 +129,14 @@ function isInsideFn(node: AstNode): boolean {
   return false;
 }
 
-function isSystemDefineCall(node: AstNode): boolean {
-  return memberPath(node.callee) === "System.define";
+export function isDefineSystemCall(node: AstNode): boolean {
+  const c = unwrapExpr(node.callee);
+  return (c?.type === "Identifier" && c.name === "defineSystem") || memberPath(c) === "System.define";
+}
+
+export function isDefineRoutineCall(node: AstNode): boolean {
+  const c = unwrapExpr(node.callee);
+  return c?.type === "Identifier" && c.name === "defineRoutine";
 }
 
 export const noStringColumn: LintRule = {
@@ -150,7 +156,6 @@ export const noStringColumn: LintRule = {
 function isAddTagCallee(rawCallee: AstNode | undefined): boolean {
   const callee = unwrapExpr(rawCallee);
   if (callee?.type !== "MemberExpression" || propName(callee.property, callee.computed) !== "addTag") return false;
-  // `view.commands.addTag` is deferred and returns no lease.
   const owner = unwrapExpr(callee.object);
   return owner?.type !== "MemberExpression" || propName(owner.property, owner.computed) !== "commands";
 }
@@ -169,25 +174,13 @@ export const noDiscardedLease: LintRule = {
   },
 };
 
-export const noLet: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow `let` everywhere except in the init of a classic `for` header." } },
-  create(context): RuleVisitor {
-    return {
-      VariableDeclaration(node): void {
-        if (node.kind !== "let" || (node.parent?.type === "ForStatement" && node.parent.init === node)) return;
-        context.report({ node, message: "'let' is only allowed in a `for (let i = ...)` header. Prefer const expressions, folds, or pure helpers." });
-      },
-    };
-  },
-};
-
 export const systemTopLevel: LintRule = {
-  meta: { type: "problem", docs: { description: "Require System.define() declarations at module top-level (zero closure state)." } },
+  meta: { type: "problem", docs: { description: "Require defineSystem() and defineRoutine() declarations at module top-level (zero closure state)." } },
   create(context): RuleVisitor {
     return {
       CallExpression(node): void {
-        if (isSystemDefineCall(node) && isInsideFn(node)) {
-          context.report({ node, message: "System.define() must be declared at module top-level without hidden closure state." });
+        if ((isDefineSystemCall(node) || isDefineRoutineCall(node)) && isInsideFn(node)) {
+          context.report({ node, message: "defineSystem() / defineRoutine() must be declared at module top-level without hidden closure state." });
         }
       },
     };
@@ -207,7 +200,6 @@ function isTrivialReturnExpr(rawExpr: AstNode, params: ReadonlyArray<AstNode>): 
   return true;
 }
 
-/** The expression a function returns when returning it is all it does. */
 function soleResult(node: AstNode): AstNode | undefined {
   const body = node.body;
   if (!isAstNode(body)) return undefined;
@@ -230,24 +222,37 @@ export const noTrivialWrapper: LintRule = {
   },
 };
 
-function isInlineSystemRun(node: AstNode): boolean {
+export function isInlineSystemRun(node: AstNode): boolean {
   const wrapped = unwrapParent(node);
   const prop = wrapped.parent;
   if (prop?.type !== "Property" || prop.value !== wrapped || propName(prop.key, prop.computed) !== "run") return false;
   if (prop.parent?.type !== "ObjectExpression") return false;
   const obj = unwrapParent(prop.parent);
   const call = obj.parent;
-  return call?.type === "CallExpression" && call.arguments?.[0] === obj && isSystemDefineCall(call);
+  return call?.type === "CallExpression" && call.arguments?.[0] === obj && isDefineSystemCall(call);
+}
+
+export function isInlineRoutineCallback(node: AstNode): boolean {
+  const wrapped = unwrapParent(node);
+  const call = wrapped.parent;
+  return call?.type === "CallExpression" && call.arguments?.[1] === wrapped && isDefineRoutineCall(call);
+}
+
+function identName(node: AstNode | undefined): string | undefined {
+  const u = unwrapExpr(node);
+  return u?.type === "Identifier" && typeof u.name === "string" ? u.name : undefined;
 }
 
 function extractRunIdent(node: AstNode): string | undefined {
-  if (node.type !== "CallExpression" || !isSystemDefineCall(node)) return undefined;
+  if (node.type !== "CallExpression") return undefined;
+  if (isDefineRoutineCall(node)) return identName(node.arguments?.[1]);
+  if (!isDefineSystemCall(node)) return undefined;
   const arg = unwrapExpr(node.arguments?.[0]);
   if (arg?.type !== "ObjectExpression") return undefined;
   for (const prop of arg.properties ?? []) {
-    if (prop.type !== "Property" || propName(prop.key, prop.computed) !== "run") continue;
-    const val = unwrapExpr(isAstNode(prop.value) ? prop.value : undefined);
-    if (val?.type === "Identifier" && typeof val.name === "string") return val.name;
+    if (prop.type === "Property" && propName(prop.key, prop.computed) === "run") {
+      return identName(isAstNode(prop.value) ? prop.value : undefined);
+    }
   }
   return undefined;
 }
@@ -311,7 +316,7 @@ function isSystemViewTypeNode(node: AstNode | undefined, aliases: ReadonlySet<st
   }
   const name = typeRefName(node);
   if (name === undefined) return false;
-  if (name === "SystemView" || name === "ViewOf" || aliases.has(name)) return true;
+  if (name === "SystemView" || name === "ViewFor" || aliases.has(name)) return true;
   if (!VIEW_WRAPPER_TYPES.has(name)) return false;
   const firstArg = node.typeArguments?.params?.[0] ?? node.typeParameters?.params?.[0];
   return isSystemViewTypeNode(isAstNode(firstArg) ? firstArg : undefined, aliases);
@@ -353,16 +358,17 @@ function findSystemViewParam(node: AstNode, aliases: ReadonlySet<string>): strin
   return undefined;
 }
 
-function createSystemRunTracker(onNestedFn?: (node: AstNode) => void): RunTracker {
+export function createSystemRunTracker(onNestedFn?: (node: AstNode) => void, trackAllFns = false): RunTracker {
   const runNames = new Set<string>();
   const viewAliases = new Set<string>();
   const active: Array<{ readonly node: AstNode; readonly param: string | undefined }> = [];
   const matchTarget = (node: AstNode): { readonly matched: boolean; readonly param: string | undefined } => {
-    if (isInlineSystemRun(node)) return { matched: true, param: firstParamName(node) };
+    if (isInlineSystemRun(node) || isInlineRoutineCallback(node)) return { matched: true, param: firstParamName(node) };
     const name = boundFnName(node);
     if (name !== undefined && runNames.has(name)) return { matched: true, param: firstParamName(node) };
     const viewP = findSystemViewParam(node, viewAliases);
-    return viewP === undefined ? { matched: false, param: undefined } : { matched: true, param: viewP };
+    if (viewP !== undefined) return { matched: true, param: viewP };
+    return trackAllFns ? { matched: true, param: firstParamName(node) } : { matched: false, param: undefined };
   };
   const enter = (node: AstNode): void => {
     if (active.length > 0) {
@@ -416,51 +422,52 @@ const ALLOC_STATIC_CALLS = new Set(["Array.from", "Object.keys", "Object.values"
 export const noAllocInSystem: LintRule = {
   meta: {
     type: "problem",
-    docs: { description: "Disallow heap allocations inside System.define run() except direct object literal args to view.* calls." },
+    docs: { description: "Disallow heap allocations inside defineSystem run() / defineRoutine() except direct object literal args to view.* calls." },
   },
   create(context): RuleVisitor {
     const tracker = createSystemRunTracker((node) => {
-      context.report({ node, message: "Closure allocation is forbidden inside System.define run()." });
+      context.report({ node, message: "Closure allocation is forbidden inside defineSystem / defineRoutine hot path." });
     });
 
     return {
       ...tracker.visitors,
       NewExpression(node): void {
-        if (tracker.inRun()) context.report({ node, message: "Heap allocation 'new ...' is forbidden inside System.define run()." });
+        if (tracker.inRun()) context.report({ node, message: "Heap allocation 'new ...' is forbidden inside defineSystem / defineRoutine hot path." });
       },
       ArrayExpression(node): void {
-        if (tracker.inRun()) context.report({ node, message: "Array literal allocation is forbidden inside System.define run(). Hoist to module top-level with lit([...])." });
+        if (tracker.inRun()) context.report({ node, message: "Array literal allocation is forbidden inside defineSystem / defineRoutine hot path. Hoist to module top-level with lit([...])." });
       },
       ObjectExpression(node): void {
         if (tracker.inRun() && !isAllowedViewArgObject(node, tracker.viewParam())) {
-          context.report({ node, message: "Object literal allocation is forbidden inside System.define run() except as a direct view.* argument. Hoist to module top-level with lit({...})." });
+          context.report({ node, message: "Object literal allocation is forbidden inside defineSystem / defineRoutine hot path except as a direct view.* argument. Hoist to module top-level with lit({...})." });
         }
       },
       SpreadElement(node): void {
-        if (tracker.inRun()) context.report({ node, message: "Spread allocation is forbidden inside System.define run()." });
+        if (tracker.inRun()) context.report({ node, message: "Spread allocation is forbidden inside defineSystem / defineRoutine hot path." });
       },
       CallExpression(node): void {
         if (!tracker.inRun()) return;
         const c = unwrapExpr(node.callee);
-        if (unwrapGlobal(c) === "Array") context.report({ node, message: "Heap allocation 'Array(...)' is forbidden inside System.define run()." });
+        if (unwrapGlobal(c) === "Array") context.report({ node, message: "Heap allocation 'Array(...)' is forbidden inside defineSystem / defineRoutine hot path." });
         if (c?.type !== "MemberExpression") return;
         const prop = propName(c.property, c.computed);
         if (prop === undefined) return;
         if (ALLOC_ARRAY_METHODS.has(prop)) {
-          context.report({ node, message: `Allocating method '.${prop}()' is forbidden inside System.define run().` });
+          context.report({ node, message: `Allocating method '.${prop}()' is forbidden inside defineSystem / defineRoutine hot path.` });
           return;
         }
         const obj = unwrapGlobal(c.object);
         if (obj !== undefined && ALLOC_STATIC_CALLS.has(`${obj}.${prop}`)) {
-          context.report({ node, message: `Allocating call '${obj}.${prop}()' is forbidden inside System.define run().` });
+          context.report({ node, message: `Allocating call '${obj}.${prop}()' is forbidden inside defineSystem / defineRoutine hot path.` });
         }
       },
     };
   },
 };
 
-const PROTOCOL_DISCRIMINANTS = new Set(["kind", "phase", "phaseAt", "shape", "trigger", "triggerAt", "_tag", "type"]);
+const PROTOCOL_DISCRIMINANTS = new Set(["kind", "phase", "phaseAt", "shape", "trigger", "_tag", "type", "op", "accessKind"]);
 const EQUALITY_OPS = new Set(["===", "!==", "==", "!="]);
+const PLUGIN_FILE_RE = /(?:^|[\\/])src[\\/]plugins[\\/]/u;
 
 function isProtocolDiscriminantExpr(rawNode: AstNode | null | undefined): boolean {
   const node = unwrapExpr(rawNode);
@@ -481,9 +488,10 @@ function isProtocolDiscriminantExpr(rawNode: AstNode | null | undefined): boolea
 }
 
 export const noContentIdInSystem: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow hardcoded string content ID comparisons/switches inside System.define run()." } },
+  meta: { type: "problem", docs: { description: "Disallow hardcoded string content ID comparisons/switches inside systems, routines, and helper functions in src/plugins/**." } },
   create(context): RuleVisitor {
-    const tracker = createSystemRunTracker();
+    const trackAllFns = PLUGIN_FILE_RE.test(context.filename);
+    const tracker = createSystemRunTracker(undefined, trackAllFns);
     const discriminants = new Set<string>();
     const isDiscriminant = (raw: AstNode | undefined): boolean => {
       const node = unwrapExpr(raw);
@@ -504,13 +512,13 @@ export const noContentIdInSystem: LintRule = {
         if (!leftStr && !rightStr) return;
         const other = leftStr ? node.right : node.left;
         if (isDiscriminant(other)) return;
-        context.report({ node, message: "Hardcoded content ID string comparison is forbidden inside System.define run(). Drive behavior via data." });
+        context.report({ node, message: "Hardcoded content ID string comparison is forbidden inside systems/plugins. Drive behavior via data." });
       },
       SwitchCase(node): void {
         if (!tracker.inRun() || staticString(node.test) === undefined) return;
         const sw = node.parent;
         if (sw?.type === "SwitchStatement" && isDiscriminant(sw.discriminant)) return;
-        context.report({ node, message: "Hardcoded content ID string switch case is forbidden inside System.define run(). Drive behavior via data." });
+        context.report({ node, message: "Hardcoded content ID string switch case is forbidden inside systems/plugins. Drive behavior via data." });
       },
     };
   },

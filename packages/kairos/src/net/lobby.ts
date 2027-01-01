@@ -1,4 +1,4 @@
-// kairos/net/lobby — Transport-agnostic directory of multiplayer sessions (runs in Bun.serve LAN or a Cloudflare Durable Object Lobby via Alchemy!).
+// kairos/net/lobby — Transport-agnostic directory of multiplayer sessions (`makeRoomDirectory`, runs in LAN or Durable Objects!).
 
 import { Schema } from "effect";
 
@@ -52,7 +52,7 @@ function codeOf(bits: number): string {
   return Array.from({ length: 6 }, (_, i) => ALPHABET.charAt((bits >>> (i * 5)) & 31)).join("");
 }
 
-export function makeLobby(options: LobbyOptions): Lobby {
+export function makeRoomDirectory(options: LobbyOptions): Lobby {
   if (!Number.isInteger(options.maxPlayers) || options.maxPlayers < 1) {
     throw new RangeError(`Invalid Lobby maxPlayers: ${String(options.maxPlayers)}`);
   }

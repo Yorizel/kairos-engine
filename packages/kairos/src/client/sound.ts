@@ -5,7 +5,7 @@
 
 import type { Vec3 } from "../protocol/volume.ts";
 import { makeClientRng } from "./_rng.ts";
-import { cueSeedFor, listAllSoundLeaves, polyBlepOsc, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, runFdnReverb, validateSoundDef, type ResolvedSoundLeaf } from "./_sound_dsp.ts";
+import { cueSeedFor, listAllSoundLeaves, renderFdnImpulseResponse, renderSoundPcm, resolveSoundLeaves, type ResolvedSoundLeaf } from "./_sound_dsp.ts";
 import { inspectAudioPcm } from "./_sound_inspect.ts";
 import { computeSpatialGains, DEFAULT_MASTER_GAIN, encodeWav, makeSoundRecorder, mixSoundTrackPcm, safeGain, safePosRate, type EncodeWavOptions, type MixSoundTrackOptions, type SoundRecorder, type SoundTrackMetaOptions } from "./_sound_mix.ts";
 import { makeSoundStage } from "./_sound_stage.ts";
@@ -27,6 +27,8 @@ import type {
   SoundBank,
   SoundBankOptions,
   SoundBusId,
+  SoundCueSpec,
+  SoundCues,
   SoundDef,
   SoundFilterKind,
   SoundFilterSpec,
@@ -51,17 +53,12 @@ import type {
 } from "./_sound_types.ts";
 
 export {
-  computeSpatialGains,
   encodeWav,
-  inspectAudioPcm,
+  inspectAudioPcm as inspectSound,
   makeSoundRecorder,
   makeSoundStage,
-  mixSoundTrackPcm,
-  polyBlepOsc,
-  renderFdnImpulseResponse,
-  renderSoundPcm,
-  runFdnReverb,
-  validateSoundDef,
+  mixSoundTrackPcm as mixSoundTrack,
+  renderSoundPcm as renderSound,
   type AudioBandEnergy,
   type AudioInspection,
   type AudioIssueCode,
@@ -81,6 +78,8 @@ export {
   type SoundBank,
   type SoundBankOptions,
   type SoundBusId,
+  type SoundCueSpec,
+  type SoundCues,
   type SoundDef,
   type SoundFilterKind,
   type SoundFilterSpec,
@@ -532,6 +531,16 @@ export function makeSoundBank(defs: Readonly<Record<string, SoundDef>>, options:
   }
 
   return {
+    cues: {
+      sound(spec, ctx): void {
+        playInternal(spec.id, {
+          ...(spec.gain === undefined ? {} : { gain: spec.gain }),
+          ...(spec.rate === undefined ? {} : { rate: spec.rate }),
+          ...(spec.variant === undefined ? {} : { variant: spec.variant }),
+          ...(spec.positional === true ? { x: ctx.point.x, y: ctx.point.y, z: ctx.point.z } : {}),
+        });
+      },
+    },
     get output(): GainNode | undefined { ensureContext(); return audio.masterIn; },
     get activeVoices(): number { return activeVoices.size; },
     get muted(): boolean { return audio.muted; },

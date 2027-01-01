@@ -81,7 +81,7 @@ function visitNode2d(
   }
 }
 
-export function auditScene2d(root: Container, budget: Scene2dAuditBudget = {}): Scene2dAuditReport {
+export function auditScene(root: Container, budget: Scene2dAuditBudget = {}): Scene2dAuditReport {
   const issues: Scene2dAuditIssue[] = [];
   const acc = { nodes: 0, draws: 0, maxTex: 0, maxTexObj: "<scene2d>", lastTexUid: -1 };
   visitNode2d(root, issues, acc);

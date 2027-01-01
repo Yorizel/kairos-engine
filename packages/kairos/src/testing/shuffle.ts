@@ -1,8 +1,8 @@
-// kairos/testing/shuffle — deterministic same-phase schedule permutation via Effect Random.shuffle + Random.withSeed.
+// kairos/testing/shuffle — Deterministic within-group schedule permutation via Effect Random.shuffle + Random.withSeed.
 
-import { Array as Arr, Effect, Order, Random } from "effect";
+import { Effect, Random } from "effect";
 import type { StateHash } from "../protocol/ids.ts";
-import { internalSetWorldSystems } from "../sim/_world_internal.ts";
+import { internalSetWorldGroups } from "../sim/_world_internal.ts";
 import type { SystemDef } from "../sim/system.ts";
 import type { World } from "../sim/world.ts";
 
@@ -23,20 +23,19 @@ export interface ScheduleInvarianceReport {
   readonly mismatch?: { readonly baseline: ScheduleShuffleResult; readonly diverging: ScheduleShuffleResult };
 }
 
-const shuffleSamePhase = Effect.fnUntraced(function* (systems: ReadonlyArray<SystemDef>) {
-  const buckets = Arr.sortWith(
-    Object.entries(Arr.groupBy(systems, (s) => String(s.phase))),
-    ([phase]) => Number(phase),
-    Order.Number,
-  );
-  const shuffled = yield* Effect.forEach(buckets, ([, group]) => Random.shuffle(group));
-  return Arr.flatten(shuffled);
+const shuffleGroups = Effect.fnUntraced(function* (groups: ReadonlyArray<ReadonlyArray<SystemDef>>) {
+  return yield* Effect.forEach(groups, (group) => (group.length <= 1 ? Effect.succeed(group) : Random.shuffle(group)));
 });
 
-export function applyScheduleShuffle(world: World, seed: number): ScheduleShuffleOrder {
-  const ordered = Effect.runSync(shuffleSamePhase(world.systems()).pipe(Random.withSeed(seed)));
-  internalSetWorldSystems(world, ordered);
-  return { seed, order: ordered.map((s) => s.id) };
+/** Permutes systems ONLY inside declared parallel schedule groups `[SYS_A, SYS_B]` (sequential steps keep exact order!). */
+export function shuffleSchedule(world: World, seed: number): ScheduleShuffleOrder {
+  const nextGroups = Effect.runSync(shuffleGroups(world.systems()).pipe(Random.withSeed(seed)));
+  internalSetWorldGroups(world, nextGroups);
+  const order: string[] = [];
+  for (const grp of nextGroups) {
+    for (const s of grp) order.push(s.id);
+  }
+  return { seed, order };
 }
 
 export function proveScheduleInvariance(

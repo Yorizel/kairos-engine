@@ -1,7 +1,7 @@
 // kairos/sim/spatial — Flat f64 SpatialIndex reading directly from ECS Transform (conservative AABB reject, distance, nearest, filtered views).
 
 import { entityId, type EntityId } from "../protocol/ids.ts";
-import { PHASE_ALL, phaseMaskIntersects, type PhaseMask } from "../protocol/phase.ts";
+import { ALL_LAYERS, layersIntersect, type LayerMask } from "../protocol/phase.ts";
 import { fnvMixU32 } from "../protocol/snapshot.ts";
 import {
   fillVolumeContext,
@@ -52,15 +52,15 @@ export interface SpatialSource {
 
 export interface SpatialIndex {
   worldPosition(entity: EntityId, out: Float64Array): void;
-  setPhase(entity: EntityId, mask: PhaseMask): void;
-  phaseOf(entity: EntityId): PhaseMask;
+  setLayers(entity: EntityId, mask: LayerMask): void;
+  layersOf(entity: EntityId): LayerMask;
   remove(entity: EntityId): void;
   resetContacts(): void;
   emptyContacts(): ContactView;
   queryEntityContacts(
     originEntity: EntityId,
     shape: VolumeShape,
-    phaseMask: PhaseMask,
+    layerMask: LayerMask,
     filter?: ContactFilter,
     tags?: RefTagSet,
   ): ContactView;
@@ -85,7 +85,7 @@ interface ContactArena {
 
 interface SpatialState {
   readonly source: SpatialSource;
-  readonly phases: Map<number, PhaseMask>;
+  readonly layers: Map<number, LayerMask>;
   readonly arena: ContactArena;
   readonly ctx: VolumeTestContext;
   epoch: number;
@@ -212,12 +212,12 @@ function copyArenaEntry(arena: ContactArena, from: number, to: number): void {
 function matchesEntityMeta(
   st: SpatialState,
   target: number,
-  mask: PhaseMask,
+  mask: LayerMask,
   filter: ContactFilter | undefined,
   tags: RefTagSet | undefined,
 ): boolean {
   if (target === filter?.excludeSource) return false;
-  if (!phaseMaskIntersects(st.phases.get(target) ?? PHASE_ALL, mask)) return false;
+  if (!layersIntersect(st.layers.get(target) ?? ALL_LAYERS, mask)) return false;
   const req = filter?.requiredTags;
   return req === undefined || tags === undefined || tags.matches(entityId(target), req);
 }
@@ -251,7 +251,7 @@ function wrapContactView(
 function scanContacts(
   st: SpatialState,
   shape: VolumeShape,
-  mask: PhaseMask,
+  mask: LayerMask,
   filter: ContactFilter | undefined,
   tags: RefTagSet | undefined,
 ): ContactView {
@@ -303,17 +303,18 @@ function requireTransformSlot(source: SpatialSource, entity: EntityId): number {
 
 function hashSpatialEntries(st: SpatialState, h: number): number {
   const { count, entities } = st.source;
-  for (let slot = 0, acc = fnvMixU32(h, count); ; slot += 1) {
-    if (slot === count) return acc;
+  let acc = fnvMixU32(h, count);
+  for (let slot = 0; slot < count; slot += 1) {
     const id = entities[slot] ?? 0;
-    acc = fnvMixU32(acc, st.phases.get(id) ?? PHASE_ALL);
+    acc = fnvMixU32(acc, st.layers.get(id) ?? ALL_LAYERS);
   }
+  return acc;
 }
 
 export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
   const st: SpatialState = {
     source,
-    phases: new Map<number, PhaseMask>(),
+    layers: new Map<number, LayerMask>(),
     arena: makeContactArena(128),
     ctx: makeVolumeContext(),
     epoch: 0,
@@ -328,13 +329,13 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
       out[1] = tx.y[slot] ?? 0;
       out[2] = tx.z[slot] ?? 0;
     },
-    setPhase(entity, mask): void {
+    setLayers(entity, mask): void {
       requireSlot(source, entity);
-      st.phases.set(entity, mask >>> 0);
+      st.layers.set(entity, mask >>> 0);
     },
-    phaseOf: (entity) => st.phases.get(entity) ?? PHASE_ALL,
+    layersOf: (entity) => st.layers.get(entity) ?? ALL_LAYERS,
     remove(entity): void {
-      st.phases.delete(entity);
+      st.layers.delete(entity);
       st.epoch = (st.epoch + 1) >>> 0;
     },
     resetContacts(): void {
@@ -386,12 +387,12 @@ export function makeSpatialIndex(source: SpatialSource): SpatialIndex {
     },
     save(): ReadonlyArray<readonly [number, number]> {
       const out: Array<readonly [number, number]> = [];
-      for (const [ent, mask] of st.phases) out.push([ent, mask >>> 0]);
+      for (const [ent, mask] of st.layers) out.push([ent, mask >>> 0]);
       return out;
     },
     load(entries): void {
-      st.phases.clear();
-      for (const [ent, mask] of entries) st.phases.set(ent, mask >>> 0);
+      st.layers.clear();
+      for (const [ent, mask] of entries) st.layers.set(ent, mask >>> 0);
       st.arena.top = 0;
       st.epoch = (st.epoch + 1) >>> 0;
     },

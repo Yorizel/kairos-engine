@@ -212,7 +212,12 @@ function growEcsStoreTo(s: EcsStore, minCap: number): void {
 export function saveEcsStore(s: EcsStore): SavedEcsState {
   const columns: Record<string, number[]> = {};
   for (const entry of s.allColumns) {
-    columns[entry.backing.field.key] = Array.from(entry.backing.data.subarray(0, s.count));
+    const data = entry.backing.data;
+    let nonZero = false;
+    for (let i = 0; i < s.count; i += 1) {
+      if ((data[i] ?? 0) !== 0) { nonZero = true; break; }
+    }
+    if (nonZero) columns[entry.backing.field.key] = Array.from(data.subarray(0, s.count));
   }
   return {
     nextEntity: s.nextEntity,
@@ -228,11 +233,9 @@ function validateSavedEcs(s: EcsStore, saved: SavedEcsState): void {
   if (saved.presenceLo.length !== n || saved.presenceHi.length !== n) {
     throw new RangeError("Corrupt SavedEcsState presence lengths");
   }
-  for (const entry of s.allColumns) {
-    const vals = saved.columns[entry.backing.field.key];
-    if (vals === undefined || vals.length !== n) {
-      throw new RangeError(`Missing or mismatched ECS column "${entry.backing.field.key}" in WorldState`);
-    }
+  for (const [key, vals] of Object.entries(saved.columns)) {
+    if (!s.columnsByKey.has(key)) throw new RangeError(`Unknown ECS column "${key}" in WorldState`);
+    if (vals.length !== n) throw new RangeError(`Mismatched ECS column "${key}" length in WorldState`);
   }
 }
 
@@ -251,7 +254,11 @@ export function loadEcsStore(s: EcsStore, saved: SavedEcsState): void {
   }
   for (const entry of s.allColumns) {
     const vals = saved.columns[entry.backing.field.key];
-    if (vals === undefined) continue;
+    const clearEnd = Math.max(n, oldCount);
+    if (vals === undefined) {
+      for (let i = 0; i < clearEnd; i += 1) clearSlot(entry.backing.data, denseSlot(i));
+      continue;
+    }
     for (let i = 0; i < n; i += 1) entry.backing.data[i] = vals[i] ?? 0;
     for (let i = n; i < oldCount; i += 1) clearSlot(entry.backing.data, denseSlot(i));
   }
@@ -432,6 +439,29 @@ function computeEcsStateHash(
   acc.h = inp.events.hashState(acc.h, s.hashScratch);
   acc.h = inp.extraHash(acc.h);
   return hashSnapshotColumns(tick, entityCount, s.entities, hashCols, acc.h);
+}
+
+export function computeWorldStateHash(inp: SnapshotInputs): StateHash {
+  const s = inp.store;
+  const entityCount = s.count;
+  const hashCols: ColumnHashEntry[] = [];
+  for (const entry of s.allColumns) {
+    hashCols.push({ name: entry.backing.field.key, data: entry.backing.data, length: entityCount });
+  }
+  const statNames = inp.stats.graph.names;
+  for (let idx = 0; idx < statNames.length; idx += 1) {
+    const statName = statNames[idx];
+    if (statName === undefined) continue;
+    const reusable = s.statScratch[idx];
+    const data = reusable !== undefined && reusable.length >= entityCount ? reusable : new Float64Array(Math.max(s.capacity, entityCount));
+    s.statScratch[idx] = data;
+    for (let slot = 0; slot < entityCount; slot += 1) {
+      const id = s.entities[slot] ?? 0;
+      data[slot] = id === 0 ? 0 : inp.stats.getByIndex(entityId(id), idx);
+    }
+    hashCols.push({ name: `stat.${statName}`, data, length: entityCount });
+  }
+  return computeEcsStateHash(inp, inp.clock.tick, entityCount, hashCols);
 }
 
 export function buildEcsSnapshot(inp: SnapshotInputs): ReadonlySnapshot {

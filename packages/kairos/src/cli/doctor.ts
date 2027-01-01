@@ -1,9 +1,9 @@
-// kairos/cli/doctor — Three-free GPU-free dispatcher auditing 3D scenes/models/GLBs AND 2D PixiJS v8 scenes (`view2d()` / `createScene2d()`) against configurable budgets.
+// kairos/cli/doctor — Three-free GPU-free dispatcher auditing 3D scenes/GLBs, 2D PixiJS v8 scenes, and audio against budgets.
 
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
 import { installPeerDedupe } from "./_dedupe.ts";
+import { loadEntryModule } from "./_load_entry.ts";
 
 export interface DoctorBudget {
   readonly maxDraws?: number;
@@ -39,7 +39,6 @@ export interface DoctorReport {
   readonly summary: string;
   readonly issues: ReadonlyArray<DoctorIssue>;
   readonly metrics?: { readonly drawCalls: number; readonly pointLights?: number; readonly maxTextureDim: number };
-  /** Per-sound structured audio metrics returned by `kairos doctor --audio` (includes clean sounds too!). */
   readonly sounds?: ReadonlyArray<DoctorAudioSoundMetrics>;
 }
 
@@ -51,11 +50,11 @@ const DEFAULT_BUDGET: { readonly maxDraws: number; readonly maxLights: number; r
 
 async function doctorView2d(factory: () => unknown, budget: { readonly maxDraws: number; readonly maxTextureSize: number }): Promise<DoctorReport> {
   const { Container } = await import("pixi.js");
-  const { auditScene2d } = await import("../testing/scene-2d.ts");
+  const { auditScene } = await import("../testing/scene-2d.ts");
   const built: unknown = await factory();
   const root = built instanceof Container ? built : Predicate.isObject(built) && built.root instanceof Container ? built.root : undefined;
   if (root === undefined) throw new RangeError("view2d() / createScene2d() must return a PixiJS Container or { root }");
-  const rep = auditScene2d(root, budget);
+  const rep = auditScene(root, budget);
   const summary = `[kairos doctor 2d] nodes=${String(rep.metrics.nodes)} draws=${String(rep.metrics.drawEstimate)}/${String(budget.maxDraws)} maxTex=${String(rep.metrics.maxTextureDim)}/${String(budget.maxTextureSize)}px issues=${String(rep.issues.length)}`;
   return {
     ok: rep.ok,
@@ -81,10 +80,9 @@ export async function runDoctor(filePath: string, budgetOpt: DoctorBudget = {}):
     const { doctorGlb3d } = await import("./_doctor_3d.ts");
     return doctorGlb3d(abs, budget);
   }
-  const mod: unknown = await import(pathToFileURL(abs).href);
-  if (!Predicate.isObject(mod)) throw new RangeError(`Doctor entry "${filePath}" must export createScene(), model(), or view2d()`);
+  const mod = await loadEntryModule(abs, `Doctor entry "${filePath}" must export createScene(), model(), or view2d()`);
   const fn2d = typeof mod.createScene2d === "function" ? mod.createScene2d : typeof mod.view2d === "function" ? mod.view2d : undefined;
   if (fn2d !== undefined) return doctorView2d(() => fn2d(), budget);
   const { doctorModule3d } = await import("./_doctor_3d.ts");
-  return doctorModule3d({ ...mod }, filePath, budget);
+  return doctorModule3d(mod, filePath, budget);
 }

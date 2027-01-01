@@ -1,4 +1,4 @@
-// kairos/sim/events — Typed SoA Events (`Event.define`) with 1-full-tick lifetime until the same phase of the next tick + StateHash.
+// kairos/sim/events — Typed SoA Events (`defineEvent`) with 1-full-tick lifetime until the same schedule step of the next tick + StateHash.
 
 import { entityId, type EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32, type NumericTypedArray } from "../protocol/snapshot.ts";
@@ -35,25 +35,23 @@ export interface EventView<Shape extends ComponentShape = ComponentShape> {
   get<K extends keyof Shape & string>(field: K, index: number): EventFieldValue<Shape[K]["kind"]>;
 }
 
-export const Event = {
-  define<const Name extends string, const Shape extends ComponentShape>(
-    name: Name,
-    shape: Shape,
-  ): EventDef<Name, Shape> {
-    if (name.trim().length === 0 || name !== name.trim()) {
-      throw new RangeError(`Invalid event name: "${name}"`);
+export function defineEvent<const Name extends string, const Shape extends ComponentShape>(
+  name: Name,
+  shape: Shape,
+): EventDef<Name, Shape> {
+  if (name.trim().length === 0 || name !== name.trim()) {
+    throw new RangeError(`Invalid event name: "${name}"`);
+  }
+  const fieldList: EventFieldSpec[] = [];
+  for (const [field, spec] of Object.entries(shape)) {
+    if (field.trim().length === 0 || field !== field.trim()) {
+      throw new RangeError(`Invalid field name "${field}" on event "${name}"`);
     }
-    const fieldList: EventFieldSpec[] = [];
-    for (const [field, spec] of Object.entries(shape)) {
-      if (field.trim().length === 0 || field !== field.trim()) {
-        throw new RangeError(`Invalid field name "${field}" on event "${name}"`);
-      }
-      fieldList.push({ name: field, kind: spec.kind });
-    }
-    if (fieldList.length === 0) throw new RangeError(`Event "${name}" requires at least one field`);
-    return { accessKind: "event", name, shape, fieldList };
-  },
-};
+    fieldList.push({ name: field, kind: spec.kind });
+  }
+  if (fieldList.length === 0) throw new RangeError(`Event "${name}" requires at least one field`);
+  return { accessKind: "event", name, shape, fieldList };
+}
 
 interface EventColumn {
   readonly name: string;
@@ -65,7 +63,7 @@ interface EventChannel {
   readonly def: AnyEventDef;
   readonly columns: ReadonlyArray<EventColumn>;
   readonly colByName: ReadonlyMap<string, EventColumn>;
-  phases: Int32Array<ArrayBuffer>;
+  steps: Int32Array<ArrayBuffer>;
   cap: number;
   count: number;
   readonly view: EventView;
@@ -83,7 +81,7 @@ function makeChannel(def: AnyEventDef, initialCap: number): EventChannel {
     def,
     columns,
     colByName,
-    phases: new Int32Array(cap),
+    steps: new Int32Array(cap),
     cap,
     count: 0,
     view: {
@@ -104,35 +102,34 @@ function makeChannel(def: AnyEventDef, initialCap: number): EventChannel {
 
 function growChannel(ch: EventChannel): void {
   ch.cap *= 2;
-  const nextPhases = new Int32Array(ch.cap);
-  nextPhases.set(ch.phases);
-  ch.phases = nextPhases;
+  const nextSteps = new Int32Array(ch.cap);
+  nextSteps.set(ch.steps);
+  ch.steps = nextSteps;
   for (const col of ch.columns) col.data = growNumericArray(col.data, ch.cap);
 }
 
 export interface EventStore {
   register(def: AnyEventDef): void;
-  emit(def: AnyEventDef, payload: Readonly<Record<string, number>>, phase: number): void;
+  emit(def: AnyEventDef, payload: Readonly<Record<string, number>>, stepIndex: number): void;
   read(def: AnyEventDef): EventView;
-  clearPhase(phase: number): void;
+  clearStep(stepIndex: number): void;
   save(): ReadonlyArray<SavedEventChannel>;
   load(channels: ReadonlyArray<SavedEventChannel>): void;
   hashState(h: number, scratch: DataView): number;
 }
 
-function compactChannelPhase(ch: EventChannel, phase: number): void {
+function compactChannelStep(ch: EventChannel, stepIndex: number): void {
   if (ch.count === 0) return;
-  const cursor = { write: 0 };
+  let write = 0;
   for (let i = 0; i < ch.count; i += 1) {
-    if (ch.phases[i] === phase) continue;
-    const w = cursor.write;
-    if (w !== i) {
-      ch.phases[w] = ch.phases[i] ?? 0;
-      for (const col of ch.columns) col.data[w] = col.data[i] ?? 0;
+    if (ch.steps[i] === stepIndex) continue;
+    if (write !== i) {
+      ch.steps[write] = ch.steps[i] ?? 0;
+      for (const col of ch.columns) col.data[write] = col.data[i] ?? 0;
     }
-    cursor.write = w + 1;
+    write += 1;
   }
-  ch.count = cursor.write;
+  ch.count = write;
 }
 
 export function makeEventStore(initialCap = 32): EventStore {
@@ -157,7 +154,7 @@ export function makeEventStore(initialCap = 32): EventStore {
       ordered.push(ch);
       ordered.sort((a, b) => (a.def.name < b.def.name ? -1 : a.def.name > b.def.name ? 1 : 0));
     },
-    emit(def, payload, phase): void {
+    emit(def, payload, stepIndex): void {
       const ch = requireChannel(def);
       if (ch.count >= ch.cap) growChannel(ch);
       const idx = ch.count;
@@ -166,14 +163,14 @@ export function makeEventStore(initialCap = 32): EventStore {
         if (raw === undefined) throw new RangeError(`Missing field "${col.name}" when emitting event "${def.name}"`);
         col.data[idx] = validateColumnValue(col.kind, raw);
       }
-      ch.phases[idx] = phase;
+      ch.steps[idx] = stepIndex;
       ch.count = idx + 1;
     },
     read(def): EventView {
       return requireChannel(def).view;
     },
-    clearPhase(phase): void {
-      for (const ch of ordered) compactChannelPhase(ch, phase);
+    clearStep(stepIndex): void {
+      for (const ch of ordered) compactChannelStep(ch, stepIndex);
     },
     save(): ReadonlyArray<SavedEventChannel> {
       const out: SavedEventChannel[] = [];
@@ -181,7 +178,7 @@ export function makeEventStore(initialCap = 32): EventStore {
         if (ch.count === 0) continue;
         const columns: Record<string, number[]> = {};
         for (const col of ch.columns) columns[col.name] = Array.from(col.data.subarray(0, ch.count));
-        out.push({ name: ch.def.name, phases: Array.from(ch.phases.subarray(0, ch.count)), columns });
+        out.push({ name: ch.def.name, steps: Array.from(ch.steps.subarray(0, ch.count)), columns });
       }
       return out;
     },
@@ -190,9 +187,9 @@ export function makeEventStore(initialCap = 32): EventStore {
       for (const saved of channels) {
         const ch = byName.get(saved.name);
         if (ch === undefined) throw new RangeError(`Cannot restore unknown event channel "${saved.name}"`);
-        const n = saved.phases.length;
+        const n = saved.steps.length;
         while (ch.cap < n) growChannel(ch);
-        for (let i = 0; i < n; i += 1) ch.phases[i] = saved.phases[i] ?? 0;
+        for (let i = 0; i < n; i += 1) ch.steps[i] = saved.steps[i] ?? 0;
         for (const col of ch.columns) {
           const vals = saved.columns[col.name];
           if (vals === undefined || vals.length !== n) throw new RangeError(`Corrupt event column "${col.name}" on "${saved.name}"`);
@@ -202,15 +199,15 @@ export function makeEventStore(initialCap = 32): EventStore {
       }
     },
     hashState(h, scratch): number {
-      const acc = { h: fnvMixU32(h, ordered.length) };
+      let acc = fnvMixU32(h, ordered.length);
       for (const ch of ordered) {
-        acc.h = fnvMixU32(fnvMixString(acc.h, ch.def.name), ch.count);
+        acc = fnvMixU32(fnvMixString(acc, ch.def.name), ch.count);
         for (let i = 0; i < ch.count; i += 1) {
-          acc.h = fnvMixU32(acc.h, (ch.phases[i] ?? 0) >>> 0);
-          for (const col of ch.columns) acc.h = fnvMixF64(acc.h, col.data[i] ?? 0, scratch);
+          acc = fnvMixU32(acc, (ch.steps[i] ?? 0) >>> 0);
+          for (const col of ch.columns) acc = fnvMixF64(acc, col.data[i] ?? 0, scratch);
         }
       }
-      return acc.h;
+      return acc;
     },
   };
 }

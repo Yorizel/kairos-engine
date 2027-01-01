@@ -12,6 +12,8 @@ export interface DiscreteIntent {
   readonly value?: number;
   /** Optional target entity ID (may already be dead when read by systems — check `world.isAlive(target)`). Included in deterministic hash. */
   readonly target?: EntityId;
+  /** True when emitted by held-key/button `repeat` sampling (never re-acquires hold tags). */
+  readonly repeat?: boolean;
 }
 
 export interface AnalogIntent {

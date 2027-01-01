@@ -17,24 +17,23 @@ function showHarnessNotice(message: string): void {
 }
 
 async function mount2dPreview(factory: (renderer: unknown) => unknown): Promise<void> {
-  const { createKairos2dRenderer } = await import("../client-2d/renderer.ts");
+  const { makeRenderer } = await import("../client-2d/renderer.ts");
   const { Container } = await import("pixi.js");
   const container = document.getElementById("app") ?? document.body;
-  const kr = await createKairos2dRenderer({ container, width: window.innerWidth, height: window.innerHeight, drs: false });
+  const kr = await makeRenderer({ container, width: window.innerWidth, height: window.innerHeight, drs: false, autoResize: true });
   const built = await Promise.resolve(factory(kr.renderer));
   const root = built instanceof Container ? built : Predicate.isObject(built) && built.root instanceof Container ? built.root : undefined;
   if (root === undefined) throw new RangeError("2D preview export must return a PixiJS Container or { root }");
   const loop = (): void => { kr.render(root); requestAnimationFrame(loop); };
-  window.addEventListener("resize", () => { kr.resize(window.innerWidth, window.innerHeight); });
   requestAnimationFrame(loop);
 }
 
 async function mount3dPreview(build: () => unknown): Promise<void> {
   const { Box3, Color, Object3D, PerspectiveCamera, Scene, Vector3 } = await import("three/webgpu");
-  const { createKairosRenderer } = await import("../client/renderer.ts");
+  const { makeRenderer } = await import("../client/renderer.ts");
   const { makeLightRig } = await import("../client/light.ts");
   const container = document.getElementById("app") ?? document.body;
-  const kr = await createKairosRenderer({ container, width: window.innerWidth, height: window.innerHeight, drs: false });
+  const kr = await makeRenderer({ container, width: window.innerWidth, height: window.innerHeight, drs: false, autoResize: true });
   const built = await Promise.resolve(build());
   const scene = built instanceof Scene ? built : Predicate.isObject(built) && built.scene instanceof Scene ? built.scene : new Scene();
   const customCam = Predicate.isObject(built) && built.camera instanceof PerspectiveCamera ? built.camera : undefined;

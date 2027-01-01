@@ -108,24 +108,22 @@ function buildFields<Name extends string, Shape extends ComponentShape>(
   return { fields, fieldList };
 }
 
-export const Component = {
-  define<const Name extends string, const Shape extends ComponentShape>(
-    name: Name,
-    shape: Shape,
-  ): ComponentDef<Name, Shape> {
-    if (name.trim().length === 0 || name !== name.trim()) {
-      throw new RangeError(`Invalid component name: "${name}"`);
-    }
-    if (name === "stat" || name.startsWith("stat.")) {
-      throw new RangeError(`Component name "${name}" is reserved`);
-    }
-    const { fields, fieldList } = buildFields(name, shape);
-    return { accessKind: "component", name, fields, fieldList };
-  },
-};
+export function defineComponent<const Name extends string, const Shape extends ComponentShape>(
+  name: Name,
+  shape: Shape,
+): ComponentDef<Name, Shape> {
+  if (name.trim().length === 0 || name !== name.trim()) {
+    throw new RangeError(`Invalid component name: "${name}"`);
+  }
+  if (name === "stat" || name.startsWith("stat.")) {
+    throw new RangeError(`Component name "${name}" is reserved`);
+  }
+  const { fields, fieldList } = buildFields(name, shape);
+  return { accessKind: "component", name, fields, fieldList };
+}
 
 // Built-in Transform component — single source of truth for spatial position and heading across the entire World!
-export const Transform = Component.define("transform", {
+export const Transform = defineComponent("transform", {
   x: Col.f64,
   y: Col.f64,
   z: Col.f64,
@@ -133,11 +131,11 @@ export const Transform = Component.define("transform", {
 });
 
 // Pure ECS visual identity & socket attachment components (zero `three`, 100% deterministic in StateHash & Prefab!).
-export const Visual = Component.define("visual", {
+export const Visual = defineComponent("visual", {
   asset: Col.u16,
 });
 
-export const Attached = Component.define("attached", {
+export const Attached = defineComponent("attached", {
   parent: Col.entity,
   socket: Col.u8,
 });
@@ -146,4 +144,10 @@ export interface TableKey<T = unknown> {
   readonly id: string;
   readonly readFrom: (token: object) => Readonly<T> | undefined;
   readonly bindTo: (token: object, data: Readonly<T>) => void;
+}
+
+export interface CatalogKey<T = unknown> {
+  readonly id: string;
+  readonly readFrom: (token: object) => Readonly<Record<string, Readonly<T>>> | undefined;
+  readonly bindTo: (token: object, data: Readonly<Record<string, Readonly<T>>>) => void;
 }

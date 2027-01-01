@@ -65,7 +65,7 @@ function makeRngStream(name: string, initialSeed: number): InternalRngStream {
   };
 }
 
-export function makeSimClock(options: SimClockOptions): SimClock {
+export function makeClock(options: SimClockOptions): SimClock {
   if (!Number.isFinite(options.fixedDt) || options.fixedDt <= 0) {
     throw new RangeError(`Invalid fixedDt: ${String(options.fixedDt)}`);
   }

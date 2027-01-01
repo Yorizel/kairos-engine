@@ -1,6 +1,7 @@
-// Internal WorldState composition (`world.save()` / `world.restore(state)`), schema fingerprint, and CompiledProfile/ActionDef registry.
+// Internal WorldState composition (`world.save()` / `world.restore(state)`), schema fingerprint (step index + sorted group IDs), and CompiledProfile/ActionDef registry.
 
-import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32, type ReadonlySnapshot } from "../protocol/snapshot.ts";
+import type { StateHash } from "../protocol/ids.ts";
+import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { WorldState } from "../protocol/state.ts";
 import { hashActionDef, type ActionDef, type CompiledProfile } from "./_action_patch.ts";
 import type { CueQueue } from "./_cues.ts";
@@ -15,6 +16,7 @@ import type { IntentScheduler } from "./intents.ts";
 import type { CommandQueue } from "./prefab.ts";
 import type { SpatialIndex } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
+import type { SystemDef } from "./system.ts";
 import type { RefTagSet } from "./tags.ts";
 
 export interface ProfileRegistry {
@@ -48,44 +50,51 @@ export function buildProfileRegistry(defaultProfile: CompiledProfile, cfg: Merge
 }
 
 function hashComponentsAndTags(store: EcsStore, cfg: MergedPluginConfig, h: number): number {
-  const acc = { h };
+  let acc = h;
   for (const [name, def] of store.compDefByName) {
-    acc.h = fnvMixString(acc.h, name);
-    for (const f of def.fieldList) acc.h = fnvMixString(fnvMixString(acc.h, f.key), f.kind);
+    acc = fnvMixString(acc, name);
+    for (const f of def.fieldList) acc = fnvMixString(fnvMixString(acc, f.key), f.kind);
   }
-  for (const t of cfg.tags) acc.h = fnvMixString(acc.h, t);
-  for (const [a, b] of cfg.tagEdges) acc.h = fnvMixString(fnvMixString(acc.h, a), b);
-  for (const r of cfg.rules) acc.h = fnvMixString(fnvMixString(fnvMixString(acc.h, r.kind), r.when), r.target);
-  return acc.h;
+  for (const t of cfg.tags) acc = fnvMixString(acc, t);
+  for (const [a, b] of cfg.tagEdges) acc = fnvMixString(fnvMixString(acc, a), b);
+  for (const r of cfg.rules) acc = fnvMixString(fnvMixString(fnvMixString(acc, r.kind), r.when), r.target);
+  return acc;
 }
 
 function hashStatsAndEvents(cfg: MergedPluginConfig, h: number, scratch: DataView): number {
-  const acc = { h };
-  for (const s of cfg.stats) acc.h = fnvMixF64(fnvMixString(acc.h, s.name), s.base, scratch);
-  for (const e of cfg.statEdges) acc.h = fnvMixString(fnvMixString(acc.h, e.from), e.to);
-  for (const c of cfg.conversions) acc.h = fnvMixF64(fnvMixString(fnvMixString(acc.h, c.from), c.to), c.ratio, scratch);
+  let acc = h;
+  for (const s of cfg.stats) acc = fnvMixF64(fnvMixString(acc, s.name), s.base, scratch);
+  for (const e of cfg.statEdges) acc = fnvMixString(fnvMixString(acc, e.from), e.to);
+  for (const c of cfg.conversions) acc = fnvMixF64(fnvMixString(fnvMixString(acc, c.from), c.to), c.ratio, scratch);
   for (const ev of cfg.events) {
-    acc.h = fnvMixString(acc.h, ev.name);
-    for (const f of ev.fieldList) acc.h = fnvMixString(fnvMixString(acc.h, f.name), f.kind);
+    acc = fnvMixString(acc, ev.name);
+    for (const f of ev.fieldList) acc = fnvMixString(fnvMixString(acc, f.name), f.kind);
   }
-  return acc.h;
+  return acc;
 }
 
 export function computeWorldFingerprint(
   store: EcsStore,
   cfg: MergedPluginConfig,
+  groups: ReadonlyArray<ReadonlyArray<SystemDef>>,
   registry: ProfileRegistry,
   defaultBufferTicks: number,
 ): number {
   const sc = store.hashScratch;
-  const h1 = hashComponentsAndTags(store, cfg, FNV_OFFSET_BASIS);
-  const acc = { h: hashStatsAndEvents(cfg, h1, sc) };
-  for (const pf of cfg.prefabs) acc.h = fnvMixString(acc.h, pf.id);
-  for (const hash of Array.from(registry.byHash.keys()).toSorted((a, b) => a - b)) acc.h = fnvMixU32(acc.h, hash);
-  for (const hd of cfg.holds) acc.h = fnvMixString(fnvMixString(acc.h, hd.action), hd.tag);
-  for (const ax of cfg.axes) acc.h = fnvMixString(fnvMixString(acc.h, ax.axisId), ax.x.key);
-  for (const sys of cfg.systems) acc.h = fnvMixU32(fnvMixString(acc.h, sys.id), sys.phase);
-  return fnvMixU32(acc.h, defaultBufferTicks);
+  let acc = hashStatsAndEvents(cfg, hashComponentsAndTags(store, cfg, FNV_OFFSET_BASIS), sc);
+  for (const pf of cfg.prefabs) acc = fnvMixString(acc, pf.id);
+  for (const hash of Array.from(registry.byHash.keys()).toSorted((a, b) => a - b)) acc = fnvMixU32(acc, hash);
+  for (const hd of cfg.holds) acc = fnvMixString(fnvMixString(acc, hd.action), hd.tag);
+  for (const ax of cfg.axes) acc = fnvMixString(fnvMixString(acc, ax.axisId), ax.x.key);
+  acc = fnvMixU32(acc, groups.length);
+  for (let stepIdx = 0; stepIdx < groups.length; stepIdx += 1) {
+    const grp = groups[stepIdx] ?? [];
+    acc = fnvMixU32(fnvMixU32(acc, stepIdx), grp.length);
+    for (const id of grp.map((s) => s.id).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      acc = fnvMixString(acc, id);
+    }
+  }
+  return fnvMixU32(acc, defaultBufferTicks);
 }
 
 export interface WorldStateHost {
@@ -107,7 +116,7 @@ export interface WorldStateHost {
   readonly cues: CueQueue;
   readonly events: EventStore;
   restoreEpoch: number;
-  snapshot(): ReadonlySnapshot;
+  stateHash(): StateHash;
 }
 
 export function saveWorldState(w: WorldStateHost): WorldState {
@@ -124,12 +133,11 @@ export function saveWorldState(w: WorldStateHost): WorldState {
       throw new RangeError(`Cannot save unregistered active action "${act.actionId}"; register its profile via PluginDef.profiles`);
     }
   }
-  const snap = w.snapshot();
   return {
     v: 1,
     fingerprint: w.fingerprint,
     fixedDt: w.clock.fixedDt,
-    hash: snap.stateHash,
+    hash: w.stateHash(),
     ecs: saveEcsStore(w.store),
     clock: w.clock.save(),
     tags: w.tags.save(),
@@ -137,7 +145,7 @@ export function saveWorldState(w: WorldStateHost): WorldState {
     timedTags: w.timedTags.save(),
     holds: w.holds.save(),
     stats: w.stats.save(),
-    spatialPhases: w.spatial.save(),
+    spatialLayers: w.spatial.save(),
     actions: savedActions,
     intents: w.intents.save(),
     windowEvents: w.winBuf.save(),
@@ -180,7 +188,7 @@ export function restoreWorldState(w: WorldStateHost, state: WorldState): void {
     w.timedTags.load(state.timedTags);
     w.holds.load(state.holds);
     w.stats.load(state.stats);
-    w.spatial.load(state.spatialPhases);
+    w.spatial.load(state.spatialLayers);
     w.actions.load(
       state.actions,
       (ch) => w.profileRegistry.byHash.get(ch),
@@ -189,7 +197,7 @@ export function restoreWorldState(w: WorldStateHost, state: WorldState): void {
     w.intents.load(state.intents);
     w.winBuf.load(state.windowEvents);
     w.events.load(state.events);
-    const restoredHash = w.snapshot().stateHash;
+    const restoredHash = w.stateHash();
     if (restoredHash !== state.hash) {
       throw new RangeError(`WorldState hash verification failed after restore: expected ${String(state.hash)}, got ${String(restoredHash)}`);
     }

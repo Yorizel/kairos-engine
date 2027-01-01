@@ -529,17 +529,29 @@ export function makeSoundRecorder(
     active: boolean;
   }> = [];
 
+  function playRecorded(id: string, opts?: SoundPlayOptions): void {
+    if (!Object.hasOwn(defs, id)) throw new RangeError(`Unknown sound id "${id}"`);
+    const minGap = defs[id]?.minGapSec;
+    if (minGap !== undefined && minGap > 0) {
+      const prev = lastPlayed.get(id);
+      if (prev !== undefined && clock.sec - prev < minGap) return;
+      lastPlayed.set(id, clock.sec);
+    }
+    events.push(buildTrackEvent(id, clock.sec, opts));
+  }
+
   return {
-    play(id, opts): void {
-      if (!Object.hasOwn(defs, id)) throw new RangeError(`Unknown sound id "${id}"`);
-      const minGap = defs[id]?.minGapSec;
-      if (minGap !== undefined && minGap > 0) {
-        const prev = lastPlayed.get(id);
-        if (prev !== undefined && clock.sec - prev < minGap) return;
-        lastPlayed.set(id, clock.sec);
-      }
-      events.push(buildTrackEvent(id, clock.sec, opts));
+    cues: {
+      sound(spec, ctx): void {
+        playRecorded(spec.id, {
+          ...(spec.gain === undefined ? {} : { gain: spec.gain }),
+          ...(spec.rate === undefined ? {} : { rate: spec.rate }),
+          ...(spec.variant === undefined ? {} : { variant: spec.variant }),
+          ...(spec.positional === true ? { x: ctx.point.x, y: ctx.point.y, z: ctx.point.z } : {}),
+        });
+      },
     },
+    play: playRecorded,
     loop(id, opts): SoundLoopHandle {
       if (!Object.hasOwn(defs, id)) throw new RangeError(`Unknown sound id "${id}"`);
       const rec = {

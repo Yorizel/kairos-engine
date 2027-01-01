@@ -1,4 +1,5 @@
-// kairos/client/input — Genre-agnostic InputRouter: PhysicalCode, pointer bitmask, 1D/2D AxisBinding (space: "basis"|"raw", normalize),
+// kairos/client/input — Genre-agnostic InputRouter (`makeInput`): PhysicalCode, pointer bitmask, 1D/2D AxisBinding,
+// deterministic held-key/gamepad `repeat` (`{ afterTicks, everyTicks }`, `bufferTicks: 0`, never OS `ev.repeat`),
 // pointerLock + relative lookX/lookY + wheel, canvas-scoped pointerdown/wheel isolation, IME/editable guard.
 
 import { Predicate } from "effect";
@@ -16,11 +17,20 @@ export interface InputBasis {
 export type KeyCodeList = string | ReadonlyArray<string>;
 export type AxisSpace = "basis" | "raw";
 
+export interface RepeatSpec {
+  /** Number of sim ticks after initial press before the first repeated emission (integer >= 1). */
+  readonly afterTicks: number;
+  /** Number of sim ticks between subsequent repeated emissions while held (integer >= 1). */
+  readonly everyTicks: number;
+}
+
 export interface DiscreteBinding {
   readonly code: string;
   readonly actions: ReadonlyArray<string>;
   readonly bufferTicks?: number;
   readonly value?: number;
+  /** Deterministic sim-tick repeat while held (emitted inside `sample(tick)` with `bufferTicks: 0` & `repeat: true`). */
+  readonly repeat?: RepeatSpec;
 }
 
 export interface Axis1DBinding {
@@ -47,6 +57,7 @@ export interface GamepadButtonBinding {
   readonly actions: ReadonlyArray<string>;
   readonly bufferTicks?: number;
   readonly value?: number;
+  readonly repeat?: RepeatSpec;
 }
 
 export interface GamepadStickBinding {
@@ -81,7 +92,7 @@ export interface InputBindings {
   readonly gamepad?: GamepadBinding;
 }
 
-export interface InputRouterOptions extends InputBindings {
+export interface InputOptions extends InputBindings {
   readonly controller: ControllerId;
   readonly pointerLock?: boolean;
   /** Suppresses browser scroll/contextmenu on game keys (`Arrow*`, `Space`, `Slash` by default, or custom key codes; `false` disables). */
@@ -133,7 +144,8 @@ export interface InputRouter {
   readonly lookY: number;
   readonly wheel: number;
   readonly pointerLocked: boolean;
-  sampleAxes(tick: SimTick, basis?: InputBasis): void;
+  /** Samples analog axes AND fires deterministic `repeat` discrete intents for held keys/gamepad buttons (idempotent per tick!). */
+  sample(tick: SimTick, basis?: InputBasis): void;
   drain(visit: (envelope: IntentEnvelope) => void): number;
   clearKeys(tick?: SimTick): void;
   attachWindow(target: InputWindowTarget, getTick: () => SimTick, surface?: InputSurfaceTarget): () => void;
@@ -246,16 +258,16 @@ function attachInputListeners(ctx: AttachContext): () => void {
   if (pointerLock && surface === undefined) {
     throw new RangeError("InputRouter with pointerLock: true requires a surface element in attachWindow()");
   }
-  const pointer = { buttons: 0 };
+  let pointerButtons = 0;
   const downHost = surface !== undefined && surface.addEventListener !== undefined && surface.removeEventListener !== undefined ? surface : target;
   const doc = resolveDocTarget(target);
   const isDocLocked = (): boolean =>
     doc !== undefined && (surface !== undefined ? doc.pointerLockElement === surface : doc.pointerLockElement !== null && doc.pointerLockElement !== undefined);
   router.setPointerLocked(isDocLocked());
 
-  const syncPointerButtons = (nextMask: number, tick: SimTick, changed = pointer.buttons ^ nextMask): void => {
+  const syncPointerButtons = (nextMask: number, tick: SimTick, changed = pointerButtons ^ nextMask): void => {
     if (changed === 0) return;
-    pointer.buttons = nextMask;
+    pointerButtons = nextMask;
     for (const [bit, code] of POINTER_BUTTON_BITS) {
       if ((changed & bit) !== 0) router.setKey(code, (nextMask & bit) !== 0, tick);
     }
@@ -265,13 +277,12 @@ function attachInputListeners(ctx: AttachContext): () => void {
     syncPointerButtons(0, tick);
     for (const code of windowKeys) router.setKey(code, false, tick);
     windowKeys.clear();
+    router.clearKeys(tick);
   };
 
   const onKeyDown = (ev: Event): void => {
     if (!Predicate.isObject(ev) || typeof ev.code !== "string") return;
     if (isTyping(ev)) return;
-    // Call preventDefault BEFORE `ev.repeat` early return so held Arrow/Space keys never scroll,
-    // while leaving Space free on focused HUD <button>/<a> controls for keyboard activation!
     const skipActivate = ev.code === "Space" && isInteractive(ev);
     if (!skipActivate && preventCodes?.has(ev.code) === true && typeof ev.preventDefault === "function") ev.preventDefault();
     if (ev.repeat === true || ev.isComposing === true) return;
@@ -294,14 +305,13 @@ function attachInputListeners(ctx: AttachContext): () => void {
       if (!pointerLock || router.pointerLocked) router.addLookDelta(ev.movementX, ev.movementY);
     }
     const mask = readPointerButtons(ev);
-    // Only sync button chords when an accepted pointerdown started the gesture (prevents HUD & lock-click leaks!).
-    if (mask !== undefined && pointer.buttons !== 0 && (!pointerLock || router.pointerLocked)) syncPointerButtons(mask, getTick());
+    if (mask !== undefined && pointerButtons !== 0 && (!pointerLock || router.pointerLocked)) syncPointerButtons(mask, getTick());
   };
 
   const onPointerUpOrLost = (ev: Event): void => {
     updatePointerFromEvent(router, target, surface, ev);
     const mask = readPointerButtons(ev);
-    if (mask !== undefined && pointer.buttons !== 0) syncPointerButtons(mask, getTick());
+    if (mask !== undefined && pointerButtons !== 0) syncPointerButtons(mask, getTick());
   };
 
   const onPointerDown = (ev: Event): void => {
@@ -311,7 +321,7 @@ function attachInputListeners(ctx: AttachContext): () => void {
       return;
     }
     const mask = readPointerButtons(ev);
-    if (mask !== undefined) syncPointerButtons(mask, getTick(), pointer.buttons | mask);
+    if (mask !== undefined) syncPointerButtons(mask, getTick(), pointerButtons | mask);
   };
 
   const onWheel = (ev: Event): void => {
@@ -358,13 +368,25 @@ function attachInputListeners(ctx: AttachContext): () => void {
   };
 }
 
+function validateRepeat(rep: RepeatSpec | undefined, label: string): void {
+  if (rep === undefined) return;
+  if (!Number.isInteger(rep.afterTicks) || rep.afterTicks < 1 || !Number.isInteger(rep.everyTicks) || rep.everyTicks < 1) {
+    throw new RangeError(`Invalid repeat on ${label}: afterTicks and everyTicks must be integers >= 1`);
+  }
+}
+
 function buildDiscreteMap(bindings: ReadonlyArray<DiscreteBinding> | undefined): Map<string, DiscreteBinding> {
   const next = new Map<string, DiscreteBinding>();
   for (const b of bindings ?? []) {
     if (next.has(b.code)) throw new RangeError(`Duplicate discrete binding for key code "${b.code}"`);
+    validateRepeat(b.repeat, `key "${b.code}"`);
     next.set(b.code, b);
   }
   return next;
+}
+
+function validateGamepadBinding(cfg: GamepadBinding | undefined): void {
+  for (const b of cfg?.buttons ?? []) validateRepeat(b.repeat, `gamepad button ${String(b.button)}`);
 }
 
 function isGamepadLike(v: unknown): v is GamepadLike {
@@ -386,10 +408,11 @@ function resolvePreventCodes(opt: boolean | ReadonlyArray<string> | undefined): 
   return new Set(DEFAULT_PREVENT_CODES);
 }
 
-export function makeInputRouter(options: InputRouterOptions): InputRouter {
+export function makeInput(options: InputOptions): InputRouter {
   const discreteByCode = buildDiscreteMap(options.discrete);
+  validateGamepadBinding(options.gamepad);
   const axesList: AxisBinding[] = [...(options.axes ?? [])];
-  const gamepadRef: { cfg: GamepadBinding | undefined } = { cfg: options.gamepad };
+  let gamepadCfg: GamepadBinding | undefined = options.gamepad;
   const gamepadHeld = new Set<number>();
   const gamepadStick = { x: 0, y: 0, active: false };
   const pointerLock = options.pointerLock === true;
@@ -397,41 +420,32 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
 
   const held = new Set<string>();
   const windowKeys = new Set<string>();
-  const state: {
-    queue: IntentEnvelope[];
-    nextSeq: number;
-    pointerNdcX: number;
-    pointerNdcY: number;
-    worldPoint: Vec3 | undefined;
-    lookX: number;
-    lookY: number;
-    wheel: number;
-    pointerLocked: boolean;
-  } = {
-    queue: [],
-    nextSeq: 0,
-    pointerNdcX: 0,
-    pointerNdcY: 0,
-    worldPoint: undefined,
-    lookX: 0,
-    lookY: 0,
-    wheel: 0,
-    pointerLocked: false,
-  };
+  const keyNextRepeat = new Map<string, number>();
+  const padNextRepeat = new Map<number, number>();
+  let lastSampledRepeatTick = -1;
+
+  let queue: IntentEnvelope[] = [];
+  let nextSeq = 0;
+  let pointerNdcX = 0;
+  let pointerNdcY = 0;
+  let worldPoint: Vec3 | undefined;
+  let lookX = 0;
+  let lookY = 0;
+  let wheel = 0;
+  let pointerLocked = false;
 
   function nextSeqNo(): SeqNo {
-    const s = seqNo(state.nextSeq);
-    state.nextSeq = state.nextSeq === 0xffff_ffff ? 0 : state.nextSeq + 1;
+    const s = seqNo(nextSeq);
+    nextSeq = nextSeq === 0xffff_ffff ? 0 : nextSeq + 1;
     return s;
   }
 
   function copyPoint(): Vec3 | undefined {
-    const wp = state.worldPoint;
-    return wp === undefined ? undefined : { x: wp.x, y: wp.y, z: wp.z };
+    return worldPoint === undefined ? undefined : { x: worldPoint.x, y: worldPoint.y, z: worldPoint.z };
   }
 
   function enqueue(intent: Intent, tick: SimTick, bufferTicks?: number): void {
-    state.queue.push({
+    queue.push({
       tick,
       controller: options.controller,
       seq: nextSeqNo(),
@@ -467,7 +481,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     }
     const kx = axisPair(axis.posX, axis.negX);
     const ky = axisPair(axis.posY, axis.negY);
-    const matchStick = gamepadRef.cfg?.stick?.axisId === axis.axisId;
+    const matchStick = gamepadCfg?.stick?.axisId === axis.axisId;
     const useStick = matchStick && gamepadStick.active && kx === 0 && ky === 0;
     const projected = projectAxisToBasis(useStick ? gamepadStick.x : kx, useStick ? gamepadStick.y : ky, axis.space === "raw" ? undefined : basis, !useStick && axis.normalize !== false);
     enqueue({ kind: "analog", axisId: axis.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
@@ -475,7 +489,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
   }
 
   function releaseGamepadButtons(tick: SimTick | undefined): void {
-    const cfg = gamepadRef.cfg;
+    const cfg = gamepadCfg;
     if (tick !== undefined && cfg !== undefined && gamepadHeld.size > 0) {
       const pt = copyPoint();
       for (const b of cfg.buttons ?? []) {
@@ -485,6 +499,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       }
     }
     gamepadHeld.clear();
+    padNextRepeat.clear();
     gamepadStick.x = 0; gamepadStick.y = 0; gamepadStick.active = false;
   }
 
@@ -503,14 +518,64 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     );
   }
 
+  function enqueueRepeat(actions: ReadonlyArray<string>, value: number | undefined, tick: SimTick, pt: Vec3 | undefined): void {
+    enqueue(
+      { kind: "discrete", actions, pressed: true, repeat: true, ...(pt === undefined ? {} : { point: pt }), ...(value === undefined ? {} : { value }) },
+      tick,
+      0,
+    );
+  }
+
+  function sampleKeyRepeats(tick: SimTick, pt: Vec3 | undefined): void {
+    for (const [code, nextTickAt] of keyNextRepeat) {
+      const b = discreteByCode.get(code);
+      if (b?.repeat === undefined || !held.has(code)) { keyNextRepeat.delete(code); continue; }
+      if (tick >= nextTickAt) {
+        enqueueRepeat(b.actions, b.value, tick, pt);
+        keyNextRepeat.set(code, tick + b.repeat.everyTicks);
+      }
+    }
+  }
+
+  function resetRepeatBackwards(tick: SimTick): void {
+    for (const code of keyNextRepeat.keys()) {
+      const b = discreteByCode.get(code);
+      if (b?.repeat !== undefined && held.has(code)) keyNextRepeat.set(code, tick + b.repeat.afterTicks);
+      else keyNextRepeat.delete(code);
+    }
+    for (const b of gamepadCfg?.buttons ?? []) {
+      if (padNextRepeat.has(b.button) && b.repeat !== undefined && gamepadHeld.has(b.button)) {
+        padNextRepeat.set(b.button, tick + b.repeat.afterTicks);
+      }
+    }
+  }
+
+  function sampleRepeats(tick: SimTick, pt: Vec3 | undefined): void {
+    if (tick === lastSampledRepeatTick) return;
+    if (tick < lastSampledRepeatTick) resetRepeatBackwards(tick);
+    lastSampledRepeatTick = tick;
+    sampleKeyRepeats(tick, pt);
+    for (const b of gamepadCfg?.buttons ?? []) {
+      const nextTickAt = padNextRepeat.get(b.button);
+      if (nextTickAt === undefined || b.repeat === undefined || !gamepadHeld.has(b.button)) continue;
+      if (tick >= nextTickAt) {
+        enqueueRepeat(b.actions, b.value, tick, pt);
+        padNextRepeat.set(b.button, tick + b.repeat.everyTicks);
+      }
+    }
+  }
+
   return {
     setKey(code: string, pressed: boolean, tick: SimTick): void {
       const wasHeld = held.has(code);
       if (pressed) held.add(code);
-      else held.delete(code);
+      else { held.delete(code); keyNextRepeat.delete(code); }
       if (wasHeld === pressed) return;
       const binding = discreteByCode.get(code);
-      if (binding !== undefined) enqueueDiscrete(binding, pressed, tick);
+      if (binding !== undefined) {
+        enqueueDiscrete(binding, pressed, tick);
+        if (pressed && binding.repeat !== undefined) keyNextRepeat.set(code, tick + binding.repeat.afterTicks);
+      }
     },
     isHeld: (code) => held.has(code),
     push(intent, tick, bufferTicks): void { enqueue(intent, tick, bufferTicks); },
@@ -536,12 +601,17 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
         const next = buildDiscreteMap(bindings.discrete);
         discreteByCode.clear();
         for (const [k, v] of next) discreteByCode.set(k, v);
+        keyNextRepeat.clear();
       }
       if (bindings.axes !== undefined) axesList.splice(0, axesList.length, ...bindings.axes);
-      if (bindings.gamepad !== undefined) gamepadRef.cfg = bindings.gamepad;
+      if (bindings.gamepad !== undefined) {
+        validateGamepadBinding(bindings.gamepad);
+        gamepadCfg = bindings.gamepad;
+        padNextRepeat.clear();
+      }
     },
     pollGamepad(tick, injectedPad): void {
-      const cfg = gamepadRef.cfg;
+      const cfg = gamepadCfg;
       if (cfg === undefined) return;
       const pad = injectedPad === undefined ? readBrowserGamepad(cfg.index) : (injectedPad ?? undefined);
       if (pad === undefined) {
@@ -552,7 +622,13 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       for (const b of cfg.buttons ?? []) {
         const down = pad.buttons[b.button]?.pressed === true;
         if (down === gamepadHeld.has(b.button)) continue;
-        if (down) gamepadHeld.add(b.button); else gamepadHeld.delete(b.button);
+        if (down) {
+          gamepadHeld.add(b.button);
+          if (b.repeat !== undefined) padNextRepeat.set(b.button, tick + b.repeat.afterTicks);
+        } else {
+          gamepadHeld.delete(b.button);
+          padNextRepeat.delete(b.button);
+        }
         const pt = copyPoint();
         enqueue(
           { kind: "discrete", actions: b.actions, pressed: down, ...(pt === undefined ? {} : { point: pt }), ...(b.value === undefined ? {} : { value: b.value }) },
@@ -563,63 +639,61 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
     },
     setPointerNdc(ndcX: number, ndcY: number): void {
       if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) return;
-      state.pointerNdcX = ndcX;
-      state.pointerNdcY = ndcY;
+      pointerNdcX = ndcX;
+      pointerNdcY = ndcY;
     },
     setWorldPoint(point: Vec3 | undefined): void {
-      if (point === undefined) {
-        state.worldPoint = undefined;
-        return;
-      }
+      if (point === undefined) { worldPoint = undefined; return; }
       if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return;
-      state.worldPoint = { x: point.x, y: point.y, z: point.z };
+      worldPoint = { x: point.x, y: point.y, z: point.z };
     },
     addLookDelta(dx: number, dy: number): void {
-      if (Number.isFinite(dx)) state.lookX += dx;
-      if (Number.isFinite(dy)) state.lookY += dy;
+      if (Number.isFinite(dx)) lookX += dx;
+      if (Number.isFinite(dy)) lookY += dy;
     },
     addWheel(delta: number): void {
-      if (Number.isFinite(delta)) state.wheel += delta;
+      if (Number.isFinite(delta)) wheel += delta;
     },
     setPointerLocked(locked: boolean, tick?: SimTick): void {
-      const wasLocked = state.pointerLocked;
-      state.pointerLocked = locked;
+      const wasLocked = pointerLocked;
+      pointerLocked = locked;
       if (wasLocked && !locked) this.clearKeys(tick);
     },
     consumeLook(): { readonly dx: number; readonly dy: number } {
-      const out = { dx: state.lookX, dy: state.lookY };
-      state.lookX = 0;
-      state.lookY = 0;
+      const out = { dx: lookX, dy: lookY };
+      lookX = 0;
+      lookY = 0;
       return out;
     },
     consumeWheel(): number {
-      const out = state.wheel;
-      state.wheel = 0;
+      const out = wheel;
+      wheel = 0;
       return out;
     },
-    get pointerNdcX(): number { return state.pointerNdcX; },
-    get pointerNdcY(): number { return state.pointerNdcY; },
-    get worldPoint(): Vec3 | undefined { return state.worldPoint; },
-    get lookX(): number { return state.lookX; },
-    get lookY(): number { return state.lookY; },
-    get wheel(): number { return state.wheel; },
-    get pointerLocked(): boolean { return state.pointerLocked; },
-    sampleAxes(tick: SimTick, basis?: InputBasis): void {
+    get pointerNdcX(): number { return pointerNdcX; },
+    get pointerNdcY(): number { return pointerNdcY; },
+    get worldPoint(): Vec3 | undefined { return worldPoint; },
+    get lookX(): number { return lookX; },
+    get lookY(): number { return lookY; },
+    get wheel(): number { return wheel; },
+    get pointerLocked(): boolean { return pointerLocked; },
+    sample(tick: SimTick, basis?: InputBasis): void {
       const pt = copyPoint();
-      const stickCfg = gamepadRef.cfg?.stick;
-      const stickConsumed = { done: false };
+      sampleRepeats(tick, pt);
+      const stickCfg = gamepadCfg?.stick;
+      let stickConsumed = false;
       for (const axis of axesList) {
-        if (sampleOneAxis(axis, tick, basis, pt)) stickConsumed.done = true;
+        if (sampleOneAxis(axis, tick, basis, pt)) stickConsumed = true;
       }
-      if (stickCfg !== undefined && !stickConsumed.done) {
+      if (stickCfg !== undefined && !stickConsumed) {
         const projected = projectAxisToBasis(gamepadStick.x, gamepadStick.y, stickCfg.space === "raw" ? undefined : basis, false);
         enqueue({ kind: "analog", axisId: stickCfg.axisId, x: projected.x, y: projected.y, magnitude: projected.mag, ...(pt === undefined ? {} : { point: pt }) }, tick);
       }
     },
     drain(visit: (envelope: IntentEnvelope) => void): number {
-      if (state.queue.length === 0) return 0;
-      const batch = state.queue;
-      state.queue = [];
+      if (queue.length === 0) return 0;
+      const batch = queue;
+      queue = [];
       for (const item of batch) visit(item);
       return batch.length;
     },
@@ -632,6 +706,7 @@ export function makeInputRouter(options: InputRouterOptions): InputRouter {
       }
       held.clear();
       windowKeys.clear();
+      keyNextRepeat.clear();
       releaseGamepadButtons(tick);
     },
     attachWindow(target: InputWindowTarget, getTick: () => SimTick, surface?: InputSurfaceTarget): () => void {

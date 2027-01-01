@@ -3,9 +3,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
-import { encodeWav, mixSoundTrackPcm, type BusConfig, type SoundBusId, type SoundDef, type SoundTrackEvent, type SoundTrackListenerSample, type SoundTrackLoop } from "../client/sound.ts";
+import { encodeWav, mixSoundTrack, type BusConfig, type SoundBusId, type SoundDef, type SoundTrackEvent, type SoundTrackListenerSample, type SoundTrackLoop } from "../client/sound.ts";
 import { decodeLocalAudioViaFfmpeg } from "./_audio.ts";
 import {
   awaitNextFrame,
@@ -18,6 +17,7 @@ import {
   type RgbaOverlay,
 } from "./_dawn.ts";
 import { installPeerDedupe } from "./_dedupe.ts";
+import { loadEntryModule } from "./_load_entry.ts";
 
 export type ShotOverlay =
   | RgbaOverlay
@@ -236,7 +236,7 @@ function muxAudioOntoMp4(
   const sr = audio.sampleRate ?? 44100;
   const dur = audio.durationSec ?? Math.max(0.1, frameCount / Math.max(1, meta.fps));
   const entryDir = dirname(resolve(entryPath));
-  const stereo = mixSoundTrackPcm(audio.defs, audio.events, dur, {
+  const stereo = mixSoundTrack(audio.defs, audio.events, dur, {
     sampleRate: sr,
     ...(audio.loops === undefined ? {} : { loops: audio.loops }),
     ...(audio.listeners === undefined ? {} : { listeners: audio.listeners }),
@@ -294,7 +294,7 @@ export async function runDawnShot(opts: DawnShotOptions): Promise<ReadonlyArray<
   }
 
   try {
-    const loaded: unknown = await import(pathToFileURL(resolve(opts.entry)).href);
+    const loaded = await loadEntryModule(opts.entry, `Shot entry "${opts.entry}" must default-export an object/function`);
     if (!Predicate.isObject(loaded) || typeof loaded.default !== "function") {
       throw new RangeError(`Shot entry "${opts.entry}" must default-export async ({ canvas, adapter, device, width, height, saveFrame }) => void`);
     }

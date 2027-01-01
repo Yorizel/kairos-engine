@@ -12,7 +12,7 @@ export interface CueBinding {
 }
 
 export interface ContactConfirmed {
-  readonly source: EntityId;
+  readonly source: EntityId | 0;
   readonly target?: EntityId;
   readonly point: Vec3;
   readonly normal: Vec3;
@@ -26,11 +26,7 @@ export interface CueEmission {
   readonly payload: ContactConfirmed;
 }
 
-export function cueBinding(
-  trigger: CueTrigger,
-  key: string,
-  cueId: string,
-): CueBinding {
+export function cueBinding(trigger: CueTrigger, key: string, cueId: string): CueBinding {
   if (key.trim().length === 0) throw new RangeError(`Invalid CueBinding key: "${key}"`);
   if (cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${cueId}"`);
   return { trigger, key, cueId };

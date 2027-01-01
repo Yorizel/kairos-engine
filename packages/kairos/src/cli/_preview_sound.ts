@@ -2,7 +2,6 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
 import { renderSoundPcm, validateSoundDef } from "../client/_sound_dsp.ts";
 import { fftRadix2, inspectAudioPcm } from "../client/_sound_inspect.ts";
@@ -10,6 +9,7 @@ import type { LayeredSoundDef, SoundDef, StereoPcm, UrlSoundDef } from "../clien
 import { decodeLocalStereoAudioViaFfmpeg, readWavSampleRate } from "./_audio.ts";
 import { drawBitmapLabel } from "./_bitmap_font.ts";
 import { encodePng } from "./_dawn.ts";
+import { loadEntryModule } from "./_load_entry.ts";
 import type { DoctorAudioSoundMetrics, DoctorIssue, DoctorReport } from "./doctor.ts";
 
 const IMG_W = 960;
@@ -383,8 +383,7 @@ export async function runPreviewSoundDetailed(
   const resolved: { readonly label: string; readonly pcm: Float32Array | StereoPcm } = isAudioFilePath(abs)
     ? { label: soundId === "*" ? filePath : soundId, pcm: decodeLocalStereoAudioViaFfmpeg(abs, sampleRate, undefined, opts?.publicDir) }
     : await (async () => {
-        const mod: unknown = await import(pathToFileURL(abs).href);
-        if (!Predicate.isObject(mod)) throw new RangeError(`Audio preview file "${filePath}" did not export an object`);
+        const mod = await loadEntryModule(abs, `Audio preview file "${filePath}" did not export an object`);
         const ctx: AudioResolveCtx = { baseDir: dirname(abs), sampleRate, ...(opts?.publicDir === undefined ? {} : { publicDir: opts.publicDir }) };
         const chosen = selectPreviewVariant(collectModuleSounds(mod), soundId, ctx, filePath);
         return { label: chosen.label, pcm: chosen.render().stereo };
@@ -464,8 +463,7 @@ export async function runDoctorAudio(
     sounds.push({ id: filePath, ok: rep.issues.length === 0, issues: rep.issues, metrics: toStructuredMetrics(rep) });
     return { ok: issues.length === 0, summary: `[kairos doctor audio] ${filePath} ${rep.summary}`, issues, sounds };
   }
-  const mod: unknown = await import(pathToFileURL(abs).href);
-  if (!Predicate.isObject(mod)) throw new RangeError(`Audio doctor file "${filePath}" did not export an object`);
+  const mod = await loadEntryModule(abs, `Audio doctor file "${filePath}" did not export an object`);
   const catalog = collectModuleSounds(mod);
   if (catalog.size === 0) throw new RangeError(`No SoundDef exports found in "${filePath}"`);
   const ctx: AudioResolveCtx = { baseDir: dirname(abs), sampleRate, ...(opts?.publicDir === undefined ? {} : { publicDir: opts.publicDir }) };

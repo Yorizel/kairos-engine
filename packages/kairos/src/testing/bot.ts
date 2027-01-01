@@ -7,7 +7,7 @@ import type { World } from "../sim/world.ts";
 
 export interface BotCueRecord {
   readonly cueId: string;
-  readonly source: EntityId;
+  readonly source: EntityId | 0;
   readonly target: EntityId | 0;
   readonly tick: SimTick;
 }

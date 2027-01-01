@@ -2,6 +2,7 @@
 // compact-in-place stepping, 2D motion ribbons (Mesh/MeshGeometry), and pre-warm buffer sizing.
 
 import { Mesh, MeshGeometry, Particle, ParticleContainer, Texture, type BLEND_MODES, type Container, type Renderer } from "pixi.js";
+import type { CueContext } from "../client/cues.ts";
 import { makeClientRng } from "../client/_rng.ts";
 
 export type Vfx2dCurve = readonly [from: number, to: number];
@@ -49,14 +50,27 @@ export interface Vfx2dRibbon {
   readonly pointCount: number;
 }
 
+export interface Vfx2dCueSpec {
+  readonly ops: ReadonlyArray<Vfx2dBurstOp>;
+  readonly tint?: number;
+}
+
+export interface Vfx2dCues {
+  readonly vfx: (spec: Vfx2dCueSpec, ctx: CueContext) => void;
+}
+
 export interface Vfx2dOptions {
   readonly parent: Container;
   readonly textures: Readonly<Record<string, Texture>>;
   readonly capacityPerBatch?: number;
+  /** Optional world-to-screen mapping for `vfx.cues` (defaults to `plane: "xz"`, `pixelsPerMeter: 1`). */
+  readonly plane?: "xz" | "xy";
+  readonly pixelsPerMeter?: number;
   readonly seed?: number;
 }
 
 export interface Vfx2d {
+  readonly cues: Vfx2dCues;
   play(ops: ReadonlyArray<Vfx2dBurstOp>, at: Vfx2dAt): void;
   step(dtSec: number): void;
   ribbon(spec: Vfx2dRibbonSpec): Vfx2dRibbon;
@@ -178,8 +192,10 @@ function makeRibbon2d(parent: Container, spec: Vfx2dRibbonSpec, onDispose: (r: V
   return handle;
 }
 
-export function makeVfx2d(options: Vfx2dOptions): Vfx2d {
+export function makeVfx(options: Vfx2dOptions): Vfx2d {
   const cap = Math.max(1, Math.floor(options.capacityPerBatch ?? 512));
+  const ppm = options.pixelsPerMeter ?? 1;
+  const plane = options.plane ?? "xz";
   const batches = new Map<string, Batch2d>();
   const ribbons = new Set<Vfx2dRibbon>();
   const rng = makeClientRng(options.seed ?? 1);
@@ -266,11 +282,23 @@ export function makeVfx2d(options: Vfx2dOptions): Vfx2d {
     batch.container.update();
   }
 
+  function play(ops: ReadonlyArray<Vfx2dBurstOp>, at: Vfx2dAt): void {
+    if (!Number.isFinite(at.x) || !Number.isFinite(at.y)) throw new RangeError("Vfx2dAt position must be finite");
+    for (const op of ops) emitBurst2d(op, at);
+  }
+
   return {
-    play(ops, at): void {
-      if (!Number.isFinite(at.x) || !Number.isFinite(at.y)) throw new RangeError("Vfx2dAt position must be finite");
-      for (const op of ops) emitBurst2d(op, at);
+    cues: {
+      vfx(spec, ctx): void {
+        play(spec.ops, {
+          x: ctx.point.x * ppm,
+          y: plane === "xz" ? ctx.point.z * ppm : -ctx.point.y * ppm,
+          ...(ctx.sourceYaw === undefined ? {} : { angle: ctx.sourceYaw }),
+          ...(spec.tint === undefined ? {} : { tint: spec.tint }),
+        });
+      },
     },
+    play,
     step(dtSec): void {
       const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
       for (const batch of batches.values()) stepBatch(batch, dt);

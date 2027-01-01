@@ -1,20 +1,32 @@
-// kairos/client/fx-clock — Presentation clock decoupled from SimClock (exact partial-frame scaling for global & per-EntityId dilation).
+// kairos/client/fx-clock — Presentation clock decoupled from SimClock (exact partial-frame scaling + direct `makePresenter` cues).
 
 import type { EntityId } from "../protocol/ids.ts";
+import type { CueContext } from "./cues.ts";
 
 interface TimedScale {
   scale: number;
   remainingSec: number;
 }
 
+export interface FxTimeScaleCueSpec {
+  readonly on: "global" | "source" | "target";
+  readonly scale: number;
+  readonly durationSec: number;
+}
+
+export interface FxClockCues {
+  readonly timeScale: (spec: FxTimeScaleCueSpec, ctx: CueContext) => void;
+}
+
 export interface FxClock {
   readonly elapsedSec: number;
   readonly globalScale: number;
+  readonly cues: FxClockCues;
   setGlobalScale(scale: number, durationSec: number): void;
   setEntityScale(entity: EntityId, scale: number, durationSec: number): void;
   entityScale(entity: EntityId): number;
   advance(realDtSec: number): number;
-  // Presentation time the entity lived during the last advance(): the integral of globalScale(t) * entityScale(t).
+  /** Presentation time the entity lived during the last advance(): the integral of globalScale(t) * entityScale(t). */
   entityDt(entity: EntityId): number;
   reset(): void;
 }
@@ -49,65 +61,70 @@ function computeJointDt(
 }
 
 export function makeFxClock(): FxClock {
-  const st = {
-    elapsedSec: 0,
-    frameDt: 0,
-    globalScale: 1,
-    globalRemaining: 0,
-  };
+  let elapsedSec = 0;
+  let frameDt = 0;
+  let globalScale = 1;
+  let globalRemaining = 0;
   const entityScales = new Map<number, TimedScale>();
-  // Exact integral of globalScale(t) * entityScale(t) over the frame most recently stepped by advance().
   const frameEntityDts = new Map<number, number>();
 
+  function setGlobalScale(scale: number, durationSec: number): void {
+    assertValidScale(scale, durationSec);
+    if (durationSec === 0) {
+      globalScale = 1;
+      globalRemaining = 0;
+      return;
+    }
+    if (globalRemaining > 0) {
+      globalScale = Math.min(globalScale, scale);
+      globalRemaining = Math.max(globalRemaining, durationSec);
+      return;
+    }
+    globalScale = scale;
+    globalRemaining = durationSec;
+  }
+
+  function setEntityScale(entity: EntityId, scale: number, durationSec: number): void {
+    assertValidScale(scale, durationSec);
+    if (durationSec === 0) {
+      entityScales.delete(entity);
+      return;
+    }
+    const existing = entityScales.get(entity);
+    if (existing === undefined) entityScales.set(entity, { scale, remainingSec: durationSec });
+    else {
+      existing.scale = Math.min(existing.scale, scale);
+      existing.remainingSec = Math.max(existing.remainingSec, durationSec);
+    }
+  }
+
+  const cues: FxClockCues = {
+    timeScale(spec, ctx): void {
+      if (spec.on === "global") { setGlobalScale(spec.scale, spec.durationSec); return; }
+      const entity = spec.on === "source" ? ctx.source : ctx.target;
+      if (entity !== 0) setEntityScale(entity, spec.scale, spec.durationSec);
+    },
+  };
+
   return {
-    get elapsedSec(): number {
-      return st.elapsedSec;
-    },
-    get globalScale(): number {
-      return st.globalScale;
-    },
-    setGlobalScale(scale: number, durationSec: number): void {
-      assertValidScale(scale, durationSec);
-      if (durationSec === 0) {
-        st.globalScale = 1;
-        st.globalRemaining = 0;
-        return;
-      }
-      // Never let a shorter/weaker dilation overwrite or shorten a stronger/longer active dilation!
-      if (st.globalRemaining > 0) {
-        st.globalScale = Math.min(st.globalScale, scale);
-        st.globalRemaining = Math.max(st.globalRemaining, durationSec);
-        return;
-      }
-      st.globalScale = scale;
-      st.globalRemaining = durationSec;
-    },
-    setEntityScale(entity: EntityId, scale: number, durationSec: number): void {
-      assertValidScale(scale, durationSec);
-      if (durationSec === 0) {
-        entityScales.delete(entity);
-        return;
-      }
-      const existing = entityScales.get(entity);
-      if (existing === undefined) entityScales.set(entity, { scale, remainingSec: durationSec });
-      else {
-        existing.scale = Math.min(existing.scale, scale);
-        existing.remainingSec = Math.max(existing.remainingSec, durationSec);
-      }
-    },
+    get elapsedSec(): number { return elapsedSec; },
+    get globalScale(): number { return globalScale; },
+    cues,
+    setGlobalScale,
+    setEntityScale,
     entityScale: (entity) => entityScales.get(entity)?.scale ?? 1,
     advance(realDtSec: number): number {
       if (!Number.isFinite(realDtSec) || realDtSec < 0) throw new RangeError(`Invalid FxClock dt: ${String(realDtSec)}`);
-      const frameGlobalScale = st.globalScale;
-      const frameGlobalRemaining = st.globalRemaining;
+      const frameGlobalScale = globalScale;
+      const frameGlobalRemaining = globalRemaining;
       const effectiveDt = computeSplitDt(realDtSec, frameGlobalScale, frameGlobalRemaining);
-      st.frameDt = effectiveDt;
-      st.elapsedSec += effectiveDt;
-      if (st.globalRemaining > 0) {
-        st.globalRemaining -= realDtSec;
-        if (st.globalRemaining <= 0) {
-          st.globalRemaining = 0;
-          st.globalScale = 1;
+      frameDt = effectiveDt;
+      elapsedSec += effectiveDt;
+      if (globalRemaining > 0) {
+        globalRemaining -= realDtSec;
+        if (globalRemaining <= 0) {
+          globalRemaining = 0;
+          globalScale = 1;
         }
       }
       frameEntityDts.clear();
@@ -119,12 +136,12 @@ export function makeFxClock(): FxClock {
       }
       return effectiveDt;
     },
-    entityDt: (entity) => frameEntityDts.get(entity) ?? st.frameDt,
+    entityDt: (entity) => frameEntityDts.get(entity) ?? frameDt,
     reset(): void {
-      st.elapsedSec = 0;
-      st.frameDt = 0;
-      st.globalScale = 1;
-      st.globalRemaining = 0;
+      elapsedSec = 0;
+      frameDt = 0;
+      globalScale = 1;
+      globalRemaining = 0;
       entityScales.clear();
       frameEntityDts.clear();
     },

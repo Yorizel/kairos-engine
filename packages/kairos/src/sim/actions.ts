@@ -100,7 +100,7 @@ export function defineAction(spec: ActionInput): ActionDef {
   return action;
 }
 
-export function definePatch(patch: ActionPatch): ActionPatch {
+export function defineActionPatch(patch: ActionPatch): ActionPatch {
   return validateActionPatch(patch);
 }
 

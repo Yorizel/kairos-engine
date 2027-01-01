@@ -1,10 +1,14 @@
-// kairos/client-2d/stage — PixiJS v8 2D Stage (`isRenderGroup: true` world + parallax layers, sprite/sheet projection,
-// pooled overlay flash, pooled BitmapText floaters, Culler) and pure 2D Camera (deadzone, look-ahead, zoom, room bounds, directional shake).
+// kairos/client-2d/stage — PixiJS v8 2D Stage (`makeStage`: `isRenderGroup: true` world + parallax layers, sprite/sheet projection,
+// pooled overlay flash, pooled BitmapText floaters, Culler, `.cues` for `makePresenter`), `makeCamera` (+ `.cues`), and `makeRgbaTexture`.
 
-import { BitmapText, BufferImageSource, Container, Culler, Sprite, Texture, type Rectangle } from "pixi.js";
+import { BitmapText, BufferImageSource, Container, Culler, Sprite, Texture } from "pixi.js";
+import type { CueContext } from "../client/cues.ts";
+import { entityId, type EntityId } from "../protocol/ids.ts";
+import { Transform, Visual } from "../sim/columns.ts";
+import type { World } from "../sim/world.ts";
 
 /** Creates a PixiJS v8 Texture from raw straight-alpha RGBA8 bytes (CPU-premultiplied by default so WebGPU Dawn & WebGL match 1:1!). */
-export function makeRgbaTexture2d(
+export function makeRgbaTexture(
   rgba: Uint8Array,
   width: number,
   height: number,
@@ -41,32 +45,29 @@ export function makeRgbaTexture2d(
   });
   return new Texture({ source });
 }
-import { entityId, type EntityId } from "../protocol/ids.ts";
-import { Transform, Visual } from "../sim/columns.ts";
-import type { World } from "../sim/world.ts";
 
 export interface Vec2Like {
   readonly x: number;
   readonly y: number;
 }
 
-export interface RoomBounds2d {
+export interface RoomBounds {
   readonly minX: number;
   readonly maxX: number;
   readonly minY: number;
   readonly maxY: number;
 }
 
-export interface Camera2dOptions {
+export interface CameraOptions {
   readonly deadzone?: readonly [w: number, h: number];
   readonly lookAhead?: number;
   readonly zoom?: readonly [min: number, max: number];
   readonly initialZoom?: number;
   readonly smoothing?: number;
-  readonly bounds?: RoomBounds2d;
+  readonly bounds?: RoomBounds;
 }
 
-export interface Camera2dPose {
+export interface CameraPose2d {
   readonly x: number;
   readonly y: number;
   readonly zoom: number;
@@ -74,32 +75,37 @@ export interface Camera2dPose {
   readonly shakeY: number;
 }
 
-export interface Camera2dShake {
+export interface CameraShakeSpec {
   readonly dirX: number;
   readonly dirY: number;
   readonly amplitude: number;
   readonly decay?: number;
 }
 
+export interface CameraShakeCueSpec extends CameraShakeSpec {
+  readonly onlyFocus?: boolean;
+}
+
+export interface Camera2dCues {
+  readonly cameraShake: (spec: CameraShakeCueSpec, ctx: CueContext) => void;
+}
+
 export interface Camera2d {
-  readonly pose: Camera2dPose;
-  setBounds(bounds: RoomBounds2d | undefined): void;
+  readonly pose: CameraPose2d;
+  readonly cues: Camera2dCues;
+  setBounds(bounds: RoomBounds | undefined): void;
   setZoom(zoom: number): void;
-  /** Pans camera immediately in world units, clamped to room bounds when viewport is supplied. */
-  pan(dxWorld: number, dyWorld: number, viewport?: readonly [w: number, h: number]): Camera2dPose;
-  /** Zooms toward a screen-space cursor position keeping the world point beneath it stationary. */
-  zoomAt(nextZoom: number, screenPos: Vec2Like, viewport: readonly [w: number, h: number]): Camera2dPose;
-  /** Computes center & zoom to frame all given world targets with pixel/world margin inside viewport, clamped to zoom & bounds. */
-  frameTargets(points: ReadonlyArray<Vec2Like>, viewport: readonly [w: number, h: number], margin?: number): { readonly target: Vec2Like; readonly zoom: number };
-  shake(spec: Camera2dShake): void;
-  step(target: Vec2Like, viewport: readonly [w: number, h: number], dtSec: number, velocity?: Vec2Like): Camera2dPose;
+  pan(dxWorld: number, dyWorld: number, viewport?: readonly [w: number, h: number]): CameraPose2d;
+  zoomAt(nextZoom: number, screenPos: Vec2Like, viewport: readonly [w: number, h: number]): CameraPose2d;
+  shake(spec: CameraShakeSpec): void;
+  step(target: Vec2Like, viewport: readonly [w: number, h: number], dtSec: number, velocity?: Vec2Like): CameraPose2d;
 }
 
 const assertFinite2d = (v: number, label: string): void => {
   if (!Number.isFinite(v)) throw new RangeError(`Non-finite 2D ${label}: ${String(v)}`);
 };
 
-function clampToBounds(x: number, y: number, zoom: number, viewport: readonly [number, number], b: RoomBounds2d | undefined): { readonly x: number; readonly y: number } {
+function clampToBounds(x: number, y: number, zoom: number, viewport: readonly [number, number], b: RoomBounds | undefined): { readonly x: number; readonly y: number } {
   if (b === undefined) return { x, y };
   const halfW = viewport[0] / (2 * Math.max(0.01, zoom));
   const halfH = viewport[1] / (2 * Math.max(0.01, zoom));
@@ -108,8 +114,8 @@ function clampToBounds(x: number, y: number, zoom: number, viewport: readonly [n
   return { x: cx, y: cy };
 }
 
-/** Pure 2D camera (zero Pixi runtime calls): deadzone, look-ahead, dynamic zoom, room bounds & directional shake. */
-export function makeCamera2d(options: Camera2dOptions = {}): Camera2d {
+/** Pure 2D camera (zero Pixi runtime calls): deadzone, look-ahead, dynamic zoom, room bounds, directional shake & `.cues`. */
+export function makeCamera(options: CameraOptions = {}): Camera2d {
   const dzW = Math.max(0, options.deadzone?.[0] ?? 0);
   const dzH = Math.max(0, options.deadzone?.[1] ?? 0);
   const lookAhead = options.lookAhead ?? 0;
@@ -117,112 +123,106 @@ export function makeCamera2d(options: Camera2dOptions = {}): Camera2d {
   const maxZoom = Math.max(minZoom, options.zoom?.[1] ?? 3);
   const smooth = Math.max(0.1, options.smoothing ?? 10);
 
-  const st: {
-    x: number; y: number; zoom: number; targetZoom: number;
-    shakeX: number; shakeY: number; shakeAmp: number; shakeDx: number; shakeDy: number; shakeDecay: number; shakePhase: number;
-    bounds: RoomBounds2d | undefined; seeded: boolean;
-  } = {
-    x: 0, y: 0,
-    zoom: Math.max(minZoom, Math.min(maxZoom, options.initialZoom ?? 1)),
-    targetZoom: Math.max(minZoom, Math.min(maxZoom, options.initialZoom ?? 1)),
-    shakeX: 0, shakeY: 0, shakeAmp: 0, shakeDx: 1, shakeDy: 0, shakeDecay: 14, shakePhase: 0,
-    bounds: options.bounds,
-    seeded: false,
-  };
+  let x = 0;
+  let y = 0;
+  let zoom = Math.max(minZoom, Math.min(maxZoom, options.initialZoom ?? 1));
+  let targetZoom = zoom;
+  let shakeX = 0;
+  let shakeY = 0;
+  let shakeAmp = 0;
+  let shakeDx = 1;
+  let shakeDy = 0;
+  let shakeDecay = 14;
+  let shakePhase = 0;
+  let bounds: RoomBounds | undefined = options.bounds;
+  let seeded = false;
+
+  function shake(spec: CameraShakeSpec): void {
+    assertFinite2d(spec.amplitude, "shake amplitude");
+    const len = Math.hypot(spec.dirX, spec.dirY);
+    shakeDx = len > 1e-6 ? spec.dirX / len : 1;
+    shakeDy = len > 1e-6 ? spec.dirY / len : 0;
+    shakeAmp = Math.max(shakeAmp, Math.abs(spec.amplitude));
+    shakeDecay = Math.max(1, spec.decay ?? 14);
+    shakePhase = 0;
+  }
 
   return {
-    get pose(): Camera2dPose { return { x: st.x, y: st.y, zoom: st.zoom, shakeX: st.shakeX, shakeY: st.shakeY }; },
-    setBounds(bounds): void { st.bounds = bounds; },
-    setZoom(zoom): void {
-      assertFinite2d(zoom, "camera zoom");
-      st.targetZoom = Math.max(minZoom, Math.min(maxZoom, zoom));
+    get pose(): CameraPose2d { return { x, y, zoom, shakeX, shakeY }; },
+    cues: {
+      cameraShake(spec, ctx): void {
+        if (spec.onlyFocus === true && !ctx.focused) return;
+        shake(spec);
+      },
     },
-    pan(dxWorld, dyWorld, viewport): Camera2dPose {
+    setBounds(next): void { bounds = next; },
+    setZoom(next): void {
+      assertFinite2d(next, "camera zoom");
+      targetZoom = Math.max(minZoom, Math.min(maxZoom, next));
+    },
+    pan(dxWorld, dyWorld, viewport): CameraPose2d {
       assertFinite2d(dxWorld, "pan.dx");
       assertFinite2d(dyWorld, "pan.dy");
-      st.seeded = true;
-      const nx = st.x + dxWorld;
-      const ny = st.y + dyWorld;
-      const c = viewport !== undefined ? clampToBounds(nx, ny, st.zoom, viewport, st.bounds) : { x: nx, y: ny };
-      st.x = c.x; st.y = c.y;
+      seeded = true;
+      const nx = x + dxWorld;
+      const ny = y + dyWorld;
+      const c = viewport !== undefined ? clampToBounds(nx, ny, zoom, viewport, bounds) : { x: nx, y: ny };
+      x = c.x; y = c.y;
       return this.pose;
     },
-    zoomAt(nextZoom, screenPos, viewport): Camera2dPose {
+    zoomAt(nextZoom, screenPos, viewport): CameraPose2d {
       assertFinite2d(nextZoom, "zoomAt.zoom");
       assertFinite2d(screenPos.x, "zoomAt.x");
       assertFinite2d(screenPos.y, "zoomAt.y");
-      st.seeded = true;
+      seeded = true;
       const clampedZ = Math.max(minZoom, Math.min(maxZoom, nextZoom));
       const dxScreen = screenPos.x - viewport[0] * 0.5;
       const dyScreen = screenPos.y - viewport[1] * 0.5;
-      const worldX = st.x + dxScreen / st.zoom;
-      const worldY = st.y + dyScreen / st.zoom;
-      st.zoom = clampedZ;
-      st.targetZoom = clampedZ;
-      const c = clampToBounds(worldX - dxScreen / clampedZ, worldY - dyScreen / clampedZ, clampedZ, viewport, st.bounds);
-      st.x = c.x; st.y = c.y;
+      const worldX = x + dxScreen / zoom;
+      const worldY = y + dyScreen / zoom;
+      zoom = clampedZ;
+      targetZoom = clampedZ;
+      const c = clampToBounds(worldX - dxScreen / clampedZ, worldY - dyScreen / clampedZ, clampedZ, viewport, bounds);
+      x = c.x; y = c.y;
       return this.pose;
     },
-    frameTargets(points, viewport, margin = 96): { readonly target: Vec2Like; readonly zoom: number } {
-      if (points.length === 0) return { target: { x: st.x, y: st.y }, zoom: st.targetZoom };
-      const b = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
-      for (const p of points) {
-        if (p.x < b.minX) b.minX = p.x; if (p.x > b.maxX) b.maxX = p.x;
-        if (p.y < b.minY) b.minY = p.y; if (p.y > b.maxY) b.maxY = p.y;
-      }
-      const spanW = Math.max(1, b.maxX - b.minX + margin * 2);
-      const spanH = Math.max(1, b.maxY - b.minY + margin * 2);
-      const z = Math.max(minZoom, Math.min(maxZoom, Math.min(viewport[0] / spanW, viewport[1] / spanH)));
-      const center = clampToBounds((b.minX + b.maxX) * 0.5, (b.minY + b.maxY) * 0.5, z, viewport, st.bounds);
-      st.targetZoom = z;
-      return { target: center, zoom: z };
-    },
-    shake(spec): void {
-      assertFinite2d(spec.amplitude, "shake amplitude");
-      const len = Math.hypot(spec.dirX, spec.dirY);
-      st.shakeDx = len > 1e-6 ? spec.dirX / len : 1;
-      st.shakeDy = len > 1e-6 ? spec.dirY / len : 0;
-      st.shakeAmp = Math.max(st.shakeAmp, Math.abs(spec.amplitude));
-      st.shakeDecay = Math.max(1, spec.decay ?? 14);
-      st.shakePhase = 0;
-    },
-    step(target, viewport, dtSec, velocity): Camera2dPose {
+    shake,
+    step(target, viewport, dtSec, velocity): CameraPose2d {
       const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
       const aimX = target.x + (velocity?.x ?? 0) * lookAhead;
       const aimY = target.y + (velocity?.y ?? 0) * lookAhead;
-      if (!st.seeded) {
-        st.seeded = true;
-        const c = clampToBounds(aimX, aimY, st.zoom, viewport, st.bounds);
-        st.x = c.x; st.y = c.y;
+      if (!seeded) {
+        seeded = true;
+        const c = clampToBounds(aimX, aimY, zoom, viewport, bounds);
+        x = c.x; y = c.y;
       } else {
-        const dx = aimX - st.x;
-        const dy = aimY - st.y;
-        const desiredX = Math.abs(dx) > dzW * 0.5 ? aimX - Math.sign(dx) * dzW * 0.5 : st.x;
-        const desiredY = Math.abs(dy) > dzH * 0.5 ? aimY - Math.sign(dy) * dzH * 0.5 : st.y;
+        const dx = aimX - x;
+        const dy = aimY - y;
+        const desiredX = Math.abs(dx) > dzW * 0.5 ? aimX - Math.sign(dx) * dzW * 0.5 : x;
+        const desiredY = Math.abs(dy) > dzH * 0.5 ? aimY - Math.sign(dy) * dzH * 0.5 : y;
         const k = 1 - Math.exp(-smooth * dt);
-        st.zoom += (st.targetZoom - st.zoom) * k;
-        const c = clampToBounds(st.x + (desiredX - st.x) * k, st.y + (desiredY - st.y) * k, st.zoom, viewport, st.bounds);
-        st.x = c.x; st.y = c.y;
+        zoom += (targetZoom - zoom) * k;
+        const c = clampToBounds(x + (desiredX - x) * k, y + (desiredY - y) * k, zoom, viewport, bounds);
+        x = c.x; y = c.y;
       }
-      if (st.shakeAmp > 0.05) {
-        st.shakePhase += dt * 52;
-        const osc = Math.cos(st.shakePhase);
-        st.shakeX = st.shakeDx * st.shakeAmp * osc;
-        st.shakeY = st.shakeDy * st.shakeAmp * osc;
-        st.shakeAmp *= Math.exp(-st.shakeDecay * dt);
+      if (shakeAmp > 0.05) {
+        shakePhase += dt * 52;
+        const osc = Math.cos(shakePhase);
+        shakeX = shakeDx * shakeAmp * osc;
+        shakeY = shakeDy * shakeAmp * osc;
+        shakeAmp *= Math.exp(-shakeDecay * dt);
       } else {
-        st.shakeAmp = 0; st.shakeX = 0; st.shakeY = 0;
+        shakeAmp = 0; shakeX = 0; shakeY = 0;
       }
       return this.pose;
     },
   };
 }
 
-export interface SpriteAsset2d {
+export interface SpriteAsset {
   readonly id: string;
   readonly texture: Texture;
   readonly frames?: ReadonlyArray<Texture>;
-  /** Optional baked white silhouette texture for pure additive/solid white flash without per-sprite filters. */
   readonly flashTexture?: Texture;
   readonly anchor?: readonly [x: number, y: number];
   readonly scale?: number;
@@ -232,25 +232,37 @@ export interface SpriteAsset2d {
 export interface ParallaxLayerSpec {
   readonly id: string;
   readonly parallax: number;
-  readonly cullArea?: Rectangle;
 }
 
-export interface Flash2dOptions {
+export interface FlashOptions {
   readonly color?: number;
   readonly durationSec?: number;
   readonly alpha?: number;
 }
 
-export interface Floater2dOptions {
+export interface FloaterOptions {
   readonly color?: number;
   readonly vy?: number;
   readonly life?: number;
   readonly fontSize?: number;
 }
 
+export interface Stage2dFlashCueSpec extends FlashOptions {
+  readonly on: "source" | "target";
+}
+
+export interface Stage2dFloaterCueSpec extends FloaterOptions {
+  readonly text: string;
+}
+
+export interface Stage2dCues {
+  readonly flash: (spec: Stage2dFlashCueSpec, ctx: CueContext) => void;
+  readonly floater: (spec: Stage2dFloaterCueSpec, ctx: CueContext) => void;
+}
+
 export interface Stage2dOptions {
   readonly root: Container;
-  readonly assets: ReadonlyArray<SpriteAsset2d>;
+  readonly assets: ReadonlyArray<SpriteAsset>;
   /** World-to-screen mapping: `"xz"` (top-down: x -> x, z -> y) or `"xy"` (side view: x -> x, y up -> screen -y). */
   readonly plane: "xz" | "xy";
   readonly pixelsPerMeter: number;
@@ -262,14 +274,15 @@ export interface Stage2dOptions {
 
 export interface Stage2d {
   readonly worldLayer: Container;
+  readonly cues: Stage2dCues;
   bind(world: World): void;
   capture(): void;
   project(alpha: number): void;
-  applyCamera(pose: Camera2dPose, viewport: readonly [w: number, h: number]): void;
+  applyCamera(pose: CameraPose2d, viewport: readonly [w: number, h: number]): void;
   layer(id: string): Container | undefined;
   sprite(entity: EntityId): Sprite | undefined;
-  flash(entity: EntityId, opts?: Flash2dOptions): void;
-  floater(worldX: number, worldY: number, text: string, opts?: Floater2dOptions): void;
+  flash(entity: EntityId, opts?: FlashOptions): void;
+  floater(worldX: number, worldY: number, text: string, opts?: FloaterOptions): void;
   stepPresentation(dtSec: number): void;
   cull(view: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }): void;
   dispose(): void;
@@ -277,7 +290,7 @@ export interface Stage2d {
 
 interface Stage2dEntry {
   readonly sprite: Sprite;
-  readonly asset: SpriteAsset2d;
+  readonly asset: SpriteAsset;
   readonly assetIndex: number;
   readonly prev: { x: number; y: number; rot: number; sx: number; sy: number };
   flashOverlay: Sprite | undefined;
@@ -304,7 +317,6 @@ function makeLayerGroups(root: Container, specs: ReadonlyArray<ParallaxLayerSpec
   for (const l of specs ?? []) {
     const c = new Container({ isRenderGroup: true });
     c.label = l.id;
-    if (l.cullArea !== undefined) { c.cullable = true; c.cullArea = l.cullArea; }
     root.addChild(c);
     map.set(l.id, { container: c, parallax: l.parallax });
   }
@@ -333,17 +345,17 @@ function makeFloaterPool(worldLayer: Container, cfg: Stage2dOptions["floaters"])
   });
 }
 
-export function makeStage2d(options: Stage2dOptions): Stage2d {
+export function makeStage(options: Stage2dOptions): Stage2d {
   if (!Number.isFinite(options.pixelsPerMeter) || options.pixelsPerMeter <= 0) {
     throw new RangeError(`Invalid pixelsPerMeter: ${String(options.pixelsPerMeter)}`);
   }
   const ppm = options.pixelsPerMeter;
   const { map: layers, worldLayer } = makeLayerGroups(options.root, options.layers);
   const floaters = makeFloaterPool(worldLayer, options.floaters);
-  const floaterCursor = { next: 0 };
+  let floaterCursor = 0;
   const overlayPool: Sprite[] = [];
   const entries = new Map<EntityId, Stage2dEntry>();
-  const worldRef: { w: World | undefined } = { w: undefined };
+  let worldRef: World | undefined;
 
   const toScreen = (wx: number, wy: number, wz: number): { readonly x: number; readonly y: number } =>
     options.plane === "xz" ? { x: wx * ppm, y: wz * ppm } : { x: wx * ppm, y: -wy * ppm };
@@ -409,11 +421,56 @@ export function makeStage2d(options: Stage2dOptions): Stage2d {
     syncOverlayTransform(entry);
   }
 
+  function flash(entity: EntityId, opts?: FlashOptions): void {
+    const entry = entries.get(entity);
+    if (entry === undefined) return;
+    entry.flashDur = Math.max(0.01, opts?.durationSec ?? 0.08);
+    entry.flashRem = entry.flashDur;
+    entry.flashAlpha = Math.max(0, Math.min(1, opts?.alpha ?? 0.95));
+    const col = opts?.color ?? 0xffffff;
+    if (entry.asset.flashTexture !== undefined && entry.sprite.parent !== null) {
+      const ov = entry.flashOverlay ?? overlayPool.pop() ?? new Sprite(entry.asset.flashTexture);
+      ov.texture = entry.asset.flashTexture;
+      ov.tint = col;
+      ov.alpha = entry.flashAlpha;
+      entry.flashOverlay = ov;
+      syncOverlayTransform(entry);
+      if (ov.parent !== entry.sprite.parent) entry.sprite.parent.addChild(ov);
+    } else {
+      entry.sprite.tint = col;
+    }
+  }
+
+  function floater(worldX: number, worldY: number, text: string, opts?: FloaterOptions): void {
+    if (floaters.length === 0) return;
+    const slot = floaters[floaterCursor % floaters.length];
+    floaterCursor = (floaterCursor + 1) % floaters.length;
+    if (slot === undefined) return;
+    slot.label.text = text;
+    slot.label.tint = opts?.color ?? 0xffffff;
+    slot.label.position.set(worldX * ppm, options.plane === "xz" ? worldY * ppm : -worldY * ppm);
+    slot.label.alpha = 1;
+    slot.label.visible = true;
+    slot.active = true;
+    slot.age = 0;
+    slot.life = Math.max(0.05, opts?.life ?? 0.65);
+    slot.vy = opts?.vy ?? -48;
+  }
+
   return {
     worldLayer,
-    bind(world: World): void { worldRef.w = world; },
+    cues: {
+      flash(spec, ctx): void {
+        const ent = spec.on === "source" ? ctx.source : ctx.target;
+        if (ent !== 0) flash(ent, spec);
+      },
+      floater(spec, ctx): void {
+        floater(ctx.point.x, options.plane === "xz" ? ctx.point.z : ctx.point.y, spec.text, spec);
+      },
+    },
+    bind(world: World): void { worldRef = world; },
     capture(): void {
-      const w = worldRef.w;
+      const w = worldRef;
       if (w === undefined) return;
       const cx = w.read(Transform.fields.x); const cy = w.read(Transform.fields.y); const cz = w.read(Transform.fields.z);
       const cyaw = w.read(Transform.fields.yaw);
@@ -426,7 +483,7 @@ export function makeStage2d(options: Stage2dOptions): Stage2d {
       }
     },
     project(alpha: number): void {
-      const w = worldRef.w;
+      const w = worldRef;
       if (w === undefined) return;
       const a = Math.max(0, Math.min(1, alpha));
       const cx = w.read(Transform.fields.x); const cy = w.read(Transform.fields.y); const cz = w.read(Transform.fields.z);
@@ -451,7 +508,7 @@ export function makeStage2d(options: Stage2dOptions): Stage2d {
         if (!seen.has(id)) removeEntry(id, entry);
       }
     },
-    applyCamera(pose: Camera2dPose, viewport: readonly [w: number, h: number]): void {
+    applyCamera(pose: CameraPose2d, viewport: readonly [w: number, h: number]): void {
       const halfW = viewport[0] * 0.5;
       const halfH = viewport[1] * 0.5;
       const camX = pose.x + pose.shakeX;
@@ -463,41 +520,8 @@ export function makeStage2d(options: Stage2dOptions): Stage2d {
     },
     layer: (id) => layers.get(id)?.container,
     sprite: (entity) => entries.get(entity)?.sprite,
-    flash(entity, opts): void {
-      const entry = entries.get(entity);
-      if (entry === undefined) return;
-      entry.flashDur = Math.max(0.01, opts?.durationSec ?? 0.08);
-      entry.flashRem = entry.flashDur;
-      entry.flashAlpha = Math.max(0, Math.min(1, opts?.alpha ?? 0.95));
-      const col = opts?.color ?? 0xffffff;
-      if (entry.asset.flashTexture !== undefined && entry.sprite.parent !== null) {
-        const ov = entry.flashOverlay ?? overlayPool.pop() ?? new Sprite(entry.asset.flashTexture);
-        ov.texture = entry.asset.flashTexture;
-        ov.tint = col;
-        ov.alpha = entry.flashAlpha;
-        entry.flashOverlay = ov;
-        syncOverlayTransform(entry);
-        // Attach as sibling on the layer Container (PixiJS v8 forbids Sprite.addChild!)
-        if (ov.parent !== entry.sprite.parent) entry.sprite.parent.addChild(ov);
-      } else {
-        entry.sprite.tint = col;
-      }
-    },
-    floater(worldX, worldY, text, opts): void {
-      if (floaters.length === 0) return;
-      const slot = floaters[floaterCursor.next % floaters.length];
-      floaterCursor.next = (floaterCursor.next + 1) % floaters.length;
-      if (slot === undefined) return;
-      slot.label.text = text;
-      slot.label.tint = opts?.color ?? 0xffffff;
-      slot.label.position.set(worldX * ppm, options.plane === "xz" ? worldY * ppm : -worldY * ppm);
-      slot.label.alpha = 1;
-      slot.label.visible = true;
-      slot.active = true;
-      slot.age = 0;
-      slot.life = Math.max(0.05, opts?.life ?? 0.65);
-      slot.vy = opts?.vy ?? -48;
-    },
+    flash,
+    floater,
     stepPresentation(dtSec: number): void {
       const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
       for (const entry of entries.values()) {

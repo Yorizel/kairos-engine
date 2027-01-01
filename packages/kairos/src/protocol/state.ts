@@ -120,7 +120,7 @@ export interface SavedWindowEventsState {
 
 export interface SavedEventChannel {
   readonly name: string;
-  readonly phases: ReadonlyArray<number>;
+  readonly steps: ReadonlyArray<number>;
   readonly columns: Readonly<Record<string, ReadonlyArray<number>>>;
 }
 
@@ -136,7 +136,7 @@ export interface WorldState {
   readonly timedTags: ReadonlyArray<SavedTimedTagEntry>;
   readonly holds: ReadonlyArray<SavedHoldEntry>;
   readonly stats: SavedStatsState;
-  readonly spatialPhases: ReadonlyArray<readonly [entity: number, mask: number]>;
+  readonly spatialLayers: ReadonlyArray<readonly [entity: number, mask: number]>;
   readonly actions: SavedActionsState;
   readonly intents: SavedIntentsState;
   readonly windowEvents: SavedWindowEventsState;

@@ -1,4 +1,4 @@
-// Shared deterministic tick-bundle applicator used by BOTH `makeNetHost` and `makeNetClient` (guarantees identical execution order!).
+// Shared deterministic tick-bundle applicator used by BOTH `makeHost` and `makeClient` (guarantees identical execution order!).
 
 import type { ControllerId, SimTick } from "../protocol/ids.ts";
 import type { IntentEnvelope } from "../protocol/intent.ts";

@@ -1,6 +1,8 @@
-// kairos/client/camera — Composable genre-agnostic CameraStack with decoupled InputBasis, independent 7-DOF peak springs (x/y/z/pitch/yaw/roll/fov), exposed offset, and waves.
+// kairos/client/camera — Composable genre-agnostic CameraStack (`makeCamera`, `syncCamera`) with decoupled InputBasis,
+// 7-DOF peak springs, waves, and direct `.cues` handlers for `makePresenter`.
 
 import type { Vec3 } from "../protocol/volume.ts";
+import type { CueContext } from "./cues.ts";
 import type { InputBasis } from "./input.ts";
 
 export interface SyncableThreeCamera {
@@ -55,7 +57,22 @@ export interface WaveSpec {
   readonly decay: number;
 }
 
+export interface CameraWaveCueSpec extends WaveSpec {
+  readonly onlyFocus?: boolean;
+}
+
+export interface CameraSpringCueSpec {
+  readonly spec: SpringSpec;
+  readonly onlyFocus?: boolean;
+}
+
+export interface CameraCues {
+  readonly cameraWave: (spec: CameraWaveCueSpec, ctx: CueContext) => void;
+  readonly cameraSpring: (spec: CameraSpringCueSpec, ctx: CueContext) => void;
+}
+
 export interface CameraStack {
+  readonly cues: CameraCues;
   addLayer(layer: CameraLayer): void;
   addSpringOffset(spec: SpringSpec): void;
   addWave(spec: WaveSpec): void;
@@ -113,7 +130,6 @@ function stepImpulse(s: ImpulseSpring, dt: number): boolean {
   return energy > 1e-4;
 }
 
-// Critically-damped impulse initial velocity for a desired peak displacement (peak = v0 / (e * sqrt(k))).
 const peakVelocity = (peak: number, stiffness: number): number => peak * Math.E * Math.sqrt(stiffness);
 
 function validateSpringSpec(spec: SpringSpec): void {
@@ -141,7 +157,6 @@ function applyAnglesToPose(pose: CameraPose, off: CameraOffset): CameraPose {
   const hLen = Math.hypot(fYawX, fYawZ);
   const rx = hLen > 1e-6 ? -fYawZ / hLen : 1;
   const rz = hLen > 1e-6 ? fYawX / hLen : 0;
-  // Local up = right x forward (unit vector strictly orthogonal to forward at every pitch angle!)
   const ux = -fy * rz;
   const uy = rz * fYawX - rx * fYawZ;
   const uz = rx * fy;
@@ -163,63 +178,77 @@ function applyAnglesToPose(pose: CameraPose, off: CameraOffset): CameraPose {
   };
 }
 
-export function makeCameraStack(initialPose: CameraPose): CameraStack {
+export function makeCamera(initialPose: CameraPose): CameraStack {
   const layers: CameraLayer[] = [];
   const springs: ImpulseSpring[] = [];
   const wave: WaveState = { amplitude: 0, frequencyHz: 22, decay: 12, phase: 0 };
-  const basis = { live: basisFromPose(initialPose) };
+  let liveBasis = basisFromPose(initialPose);
   const curOffset = { x: 0, y: 0, z: 0, pitch: 0, yaw: 0, roll: 0, fov: 0 };
 
+  function addSpringOffset(spec: SpringSpec): void {
+    validateSpringSpec(spec);
+    const k = Math.max(1, Math.min(1000, spec.stiffness ?? 180));
+    const d = Math.max(0.5, Math.min(200, spec.damping ?? Math.sqrt(k) * 2));
+    if (springs.length >= MAX_ACTIVE_SPRINGS) springs.shift();
+    springs.push({
+      px: 0, py: 0, pz: 0, pp: 0, pyaw: 0, pr: 0, pfov: 0,
+      vx: peakVelocity(spec.x ?? 0, k),
+      vy: peakVelocity(spec.y ?? 0, k),
+      vz: peakVelocity(spec.z ?? 0, k),
+      vp: peakVelocity(spec.pitch ?? 0, k),
+      vyaw: peakVelocity(spec.yaw ?? 0, k),
+      vr: peakVelocity(spec.roll ?? 0, k),
+      vfov: peakVelocity(spec.fov ?? 0, k),
+      stiffness: k,
+      damping: d,
+    });
+  }
+
+  function addWave(spec: WaveSpec): void {
+    if (!Number.isFinite(spec.amplitude) || spec.amplitude < 0 || !Number.isFinite(spec.frequencyHz) || spec.frequencyHz <= 0 || !Number.isFinite(spec.decay) || spec.decay < 0) {
+      throw new RangeError("Invalid WaveSpec parameters");
+    }
+    if (spec.amplitude < wave.amplitude) return;
+    wave.amplitude = spec.amplitude;
+    wave.frequencyHz = spec.frequencyHz;
+    wave.decay = spec.decay;
+  }
+
   return {
+    cues: {
+      cameraWave(spec, ctx): void {
+        if (spec.onlyFocus === true && !ctx.focused) return;
+        addWave(spec);
+      },
+      cameraSpring(spec, ctx): void {
+        if (spec.onlyFocus === true && !ctx.focused) return;
+        addSpringOffset(spec.spec);
+      },
+    },
     addLayer(layer: CameraLayer): void {
       const idx = layers.findIndex((l) => l.id === layer.id);
       if (idx >= 0) layers.splice(idx, 1);
       layers.push(layer);
       layers.sort((a, b) => (a.priority === b.priority ? (a.id < b.id ? -1 : 1) : a.priority - b.priority));
     },
-    addSpringOffset(spec: SpringSpec): void {
-      validateSpringSpec(spec);
-      const k = Math.max(1, Math.min(1000, spec.stiffness ?? 180));
-      const d = Math.max(0.5, Math.min(200, spec.damping ?? Math.sqrt(k) * 2));
-      if (springs.length >= MAX_ACTIVE_SPRINGS) springs.shift();
-      springs.push({
-        px: 0, py: 0, pz: 0, pp: 0, pyaw: 0, pr: 0, pfov: 0,
-        vx: peakVelocity(spec.x ?? 0, k),
-        vy: peakVelocity(spec.y ?? 0, k),
-        vz: peakVelocity(spec.z ?? 0, k),
-        vp: peakVelocity(spec.pitch ?? 0, k),
-        vyaw: peakVelocity(spec.yaw ?? 0, k),
-        vr: peakVelocity(spec.roll ?? 0, k),
-        vfov: peakVelocity(spec.fov ?? 0, k),
-        stiffness: k,
-        damping: d,
-      });
-    },
-    addWave(spec: WaveSpec): void {
-      if (!Number.isFinite(spec.amplitude) || spec.amplitude < 0 || !Number.isFinite(spec.frequencyHz) || spec.frequencyHz <= 0 || !Number.isFinite(spec.decay) || spec.decay < 0) {
-        throw new RangeError("Invalid WaveSpec parameters");
-      }
-      if (spec.amplitude < wave.amplitude) return;
-      wave.amplitude = spec.amplitude;
-      wave.frequencyHz = spec.frequencyHz;
-      wave.decay = spec.decay;
-    },
-    get inputBasis(): InputBasis { return basis.live; },
+    addSpringOffset,
+    addWave,
+    get inputBasis(): InputBasis { return liveBasis; },
     get offset(): CameraOffset { return { ...curOffset }; },
     step(basePose: CameraPose, dtSec: number): CameraPose {
       const dt = Math.max(0, Math.min(0.1, Number.isFinite(dtSec) ? dtSec : 0));
       const pose = layers.reduce((acc, layer) => layer.evaluate(acc, dt), basePose);
-      basis.live = basisFromPose(pose);
+      liveBasis = basisFromPose(pose);
 
       const sum = { x: 0, y: 0, z: 0, pitch: 0, yaw: 0, roll: 0, fov: 0 };
-      const cursor = { write: 0 };
+      let write = 0;
       for (const sp of springs) {
         const alive = dt > 0 ? stepImpulse(sp, dt) : true;
         sum.x += sp.px; sum.y += sp.py; sum.z += sp.pz;
         sum.pitch += sp.pp; sum.yaw += sp.pyaw; sum.roll += sp.pr; sum.fov += sp.pfov;
-        if (alive) { springs[cursor.write] = sp; cursor.write += 1; }
+        if (alive) { springs[write] = sp; write += 1; }
       }
-      springs.length = cursor.write;
+      springs.length = write;
 
       const active = wave.amplitude > 1e-4;
       if (active) wave.phase += dt * wave.frequencyHz * Math.PI * 2;
@@ -246,7 +275,7 @@ export function makeCameraStack(initialPose: CameraPose): CameraStack {
   };
 }
 
-export function syncThreeCamera(pose: CameraPose, camera: SyncableThreeCamera): void {
+export function syncCamera(pose: CameraPose, camera: SyncableThreeCamera): void {
   camera.position.set(pose.position.x, pose.position.y, pose.position.z);
   camera.up.set(pose.up.x, pose.up.y, pose.up.z);
   camera.lookAt(pose.target.x, pose.target.y, pose.target.z);

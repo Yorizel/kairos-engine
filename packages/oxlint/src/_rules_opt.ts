@@ -1,58 +1,6 @@
-// Optional & anti-bloat @kairos/oxlint rules (all path-agnostic, scoped via .oxlintrc.json overrides).
+// Optional & architectural @kairos/oxlint rules (scoped via oxlint.config.ts overrides).
 
-import { isAstNode, propName, staticString, unwrapExpr, type AstNode, type LintRule, type RuleVisitor } from "./_rules_extra.ts";
-
-// Disallows disguised `let` boxes: local `const box = { v: 0 }` with 1 primitive property mutated inside the same function!
-function isSinglePrimitiveBox(init: AstNode | undefined): string | undefined {
-  const expr = unwrapExpr(init);
-  if (expr?.type !== "ObjectExpression" || expr.properties?.length !== 1) return undefined;
-  const prop = expr.properties[0];
-  if (prop?.type !== "Property" || prop.kind !== "init") return undefined;
-  const key = propName(prop.key, prop.computed);
-  if (key === undefined) return undefined;
-  const val = unwrapExpr(isAstNode(prop.value) ? prop.value : undefined);
-  if (!val) return undefined;
-  if (val.type === "Literal" || (val.type === "Identifier" && val.name === "undefined") || val.type === "UnaryExpression") {
-    return key;
-  }
-  return undefined;
-}
-
-export const noBoxedLet: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow single-property local const objects mutated as disguised `let` variables." } },
-  create(context): RuleVisitor {
-    const scopes: Array<Map<string, { readonly prop: string; readonly node: AstNode; reported: boolean }>> = [];
-    const enterFn = (): void => { scopes.push(new Map()); };
-    const exitFn = (): void => { scopes.pop(); };
-    const checkMutation = (target: AstNode | undefined): void => {
-      const m = unwrapExpr(target);
-      if (m?.type !== "MemberExpression" || m.object?.type !== "Identifier") return;
-      const objName = m.object.name;
-      const field = propName(m.property, m.computed);
-      if (objName === undefined || field === undefined) return;
-      const current = scopes[scopes.length - 1];
-      const box = current?.get(objName);
-      if (box !== undefined && box.prop === field && !box.reported) {
-        box.reported = true;
-        context.report({ node: box.node, message: `Disguised 'let' box 'const ${objName} = { ${field}: ... }' is forbidden. Use pure expressions, folds, or for-header counters.` });
-      }
-    };
-    return {
-      FunctionDeclaration: enterFn, "FunctionDeclaration:exit": exitFn,
-      FunctionExpression: enterFn, "FunctionExpression:exit": exitFn,
-      ArrowFunctionExpression: enterFn, "ArrowFunctionExpression:exit": exitFn,
-      VariableDeclarator(node): void {
-        const current = scopes[scopes.length - 1];
-        if (!current || node.parent?.type !== "VariableDeclaration" || node.parent.kind !== "const") return;
-        if (node.id?.type !== "Identifier" || typeof node.id.name !== "string") return;
-        const prop = isSinglePrimitiveBox(node.init ?? undefined);
-        if (prop !== undefined) current.set(node.id.name, { prop, node, reported: false });
-      },
-      AssignmentExpression(node): void { checkMutation(node.left); },
-      UpdateExpression(node): void { checkMutation(node.argument); },
-    };
-  },
-};
+import { propName, staticString, unwrapExpr, type AstNode, type LintRule, type RuleVisitor } from "./_rules_extra.ts";
 
 const WINDOW_NUM_PATH = /^windows\.\d+(?:\.|$)/u;
 
@@ -94,7 +42,7 @@ function isCueIdExpr(raw: AstNode | null | undefined): boolean {
 }
 
 export const noCueBranch: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow if/switch branching on cueId or cue strings (`vfx.*`/`sfx.*`); use a declarative cue table." } },
+  meta: { type: "problem", docs: { description: "Disallow if/switch branching on cueId or cue strings (`vfx.*`/`sfx.*`); use a declarative Presenter." } },
   create(context): RuleVisitor {
     return {
       BinaryExpression(node): void {
@@ -103,18 +51,18 @@ export const noCueBranch: LintRule = {
         const rightStr = staticString(node.right);
         const str = leftStr ?? rightStr;
         if (str !== undefined && (CUE_PREFIX.test(str) || isCueIdExpr(node.left) || isCueIdExpr(node.right))) {
-          context.report({ node, message: `Branching on cue ID '${str}' is forbidden. Map cue IDs in a declarative table.` });
+          context.report({ node, message: `Branching on cue ID '${str}' is forbidden. Map cue IDs in a declarative Presenter table.` });
         }
       },
       SwitchStatement(node): void {
         if (isCueIdExpr(node.discriminant)) {
-          context.report({ node, message: "Switching on cueId is forbidden. Map cue IDs in a declarative CuePresenter table." });
+          context.report({ node, message: "Switching on cueId is forbidden. Map cue IDs in a declarative Presenter table." });
         }
       },
       SwitchCase(node): void {
         const str = staticString(node.test);
         if (str !== undefined && CUE_PREFIX.test(str)) {
-          context.report({ node, message: `Switching on cue ID '${str}' is forbidden. Map cue IDs in a declarative table.` });
+          context.report({ node, message: `Switching on cue ID '${str}' is forbidden. Map cue IDs in a declarative Presenter table.` });
         }
       },
     };
@@ -134,6 +82,52 @@ export const dataIsDeclarative: LintRule = {
       WhileStatement: reject,
       DoWhileStatement: reject,
       SwitchStatement: reject,
+    };
+  },
+};
+
+const WORLD_UNIQUE_WRITES = new Set([
+  "addTag", "removeTag", "despawn", "setProfile", "applyEffects", "emitWindowContacts",
+  "setStatBase", "setModifiers", "addModifier", "removeModifiers", "setLayers",
+]);
+const WORLD_SHARED_WRITES = new Set(["write", "attach", "detach", "emit", "spawn", "spawnPrefab", "cue"]);
+const WORLD_RECEIVER_RE = /(?:^|_)world$|^w$/iu;
+
+function isWorldLikeReceiver(raw: AstNode | undefined): boolean {
+  const n = unwrapExpr(raw);
+  if (!n) return false;
+  if (n.type === "Identifier" && typeof n.name === "string") return WORLD_RECEIVER_RE.test(n.name);
+  if (n.type === "MemberExpression") {
+    const p = propName(n.property, n.computed);
+    return p !== undefined && (WORLD_RECEIVER_RE.test(p) || p === "commands" || p === "stats" || p === "tags" || p === "spatial");
+  }
+  return false;
+}
+
+/** Forbids direct World state mutation from client code (client reads World and sends Intents; sim/plugins own all mutations!). */
+export const noClientWorldWrite: LintRule = {
+  meta: { type: "problem", docs: { description: "Disallow mutating World state directly from client modules; send Intents instead." } },
+  create(context): RuleVisitor {
+    return {
+      CallExpression(node): void {
+        const callee = unwrapExpr(node.callee);
+        if (callee?.type !== "MemberExpression") return;
+        const method = propName(callee.property, callee.computed);
+        if (method === undefined) return;
+        const obj = unwrapExpr(callee.object);
+        // Any `*.commands.*(...)` call in client code is a direct World mutation!
+        if (obj?.type === "MemberExpression" && propName(obj.property, obj.computed) === "commands") {
+          context.report({ node, message: `Direct 'world.commands.${method}()' mutation is forbidden in client code. Send an Intent instead.` });
+          return;
+        }
+        if (WORLD_UNIQUE_WRITES.has(method)) {
+          context.report({ node, message: `Direct World mutation '.${method}()' is forbidden in client code. Send an Intent instead.` });
+          return;
+        }
+        if (WORLD_SHARED_WRITES.has(method) && isWorldLikeReceiver(obj)) {
+          context.report({ node, message: `Direct World mutation '.${method}()' is forbidden in client code. Send an Intent instead.` });
+        }
+      },
     };
   },
 };

@@ -1,5 +1,5 @@
-// kairos/client/hud — Zero-WebView Skia / Canvas2D HUD surface: dirty-tracked 2D canvas, declarative interactive regions,
-// pointer interception before 3D InputRouter, DPI scaling, and identical execution on ThreeRT native (Skia+HarfBuzz) & Browser WebGPU.
+// kairos/client/hud — Dirty-tracked Canvas2D HUD surface: declarative interactive regions,
+// pointer interception before 3D InputRouter, DPI scaling, and WebGPU RenderPipeline compositing.
 
 import { Predicate } from "effect";
 
@@ -72,7 +72,7 @@ function clampDpr(raw: number | undefined): number {
 
 function createDefaultCanvas(pw: number, ph: number): HudCanvasLike {
   if (typeof globalThis.document === "undefined") {
-    throw new RangeError("createHudSurface requires options.canvas when document is unavailable");
+    throw new RangeError("makeHudSurface requires options.canvas when document is unavailable");
   }
   const el = globalThis.document.createElement("canvas");
   el.width = pw;
@@ -91,7 +91,7 @@ function readPointerCoords(ev: Event, target: HudPointerTarget, fallbackW: numbe
   return { x: ev.clientX, y: ev.clientY };
 }
 
-export function createHudSurface(options: HudSurfaceOptions = {}): HudSurface {
+export function makeHudSurface(options: HudSurfaceOptions = {}): HudSurface {
   const initW = clampDim(options.width, globalThis.innerWidth || 1280);
   const initH = clampDim(options.height, globalThis.innerHeight || 720);
   const initDpr = clampDpr(options.dpr ?? (globalThis.devicePixelRatio || 1));

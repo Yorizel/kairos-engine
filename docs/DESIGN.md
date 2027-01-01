@@ -1,26 +1,23 @@
-# Kairos Engine — Design & Invariantes
+# Kairos Engine — Design & Invariantes (`v0.19.0`)
 
-Engine ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1`, Three.js WebGPU (`three` como `peerDependency` opcional) e PixiJS v8 (`pixi.js` como `peerDependency` opcional), 100% agnóstica de gênero. **Dependências:** `effect`, `vite` (CLI), `three` / `pixi.js` (`peerDependencies` opcionais com isolamento zero-leak). **Zero plugins padrão na engine** — todo domínio de jogo vive em plugins do jogo.
+Engine Full-ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1`, Three.js WebGPU (`three` como `peerDependency` opcional) e PixiJS v8 (`pixi.js` como `peerDependency` opcional), **100% agnóstica de gênero e de fornecedor**. **Zero plugins padrão na engine** — todo domínio de jogo vive em plugins declarativos do jogo.
 
-## Estrutura
-- `packages/kairos/src/protocol/*` — tipos e matemática determinística (`0` deps runtime).
-- `packages/kairos/src/sim/*` — 1 único `World` síncrono SoA (`columns`, `world`, `clock`, `spatial`, `tags`, `stats`, `actions`, `events`, `fsm`, `plugin`).
-- `packages/kairos/src/client/*` — primitivas WebGPU 3D & compartilhadas (`renderer`, `light`, `camera`, `input`, `scene`, `cues`, `model`, `anim`, `vfx`, `sound` Sound Engine v2 Híbrida + `makeSoundStage`, `ui`, `fx-clock`).
-- `packages/kairos/src/client-2d/*` — backend 2D oficial sobre PixiJS v8 (`renderer`, `stage`, `vfx`, `tilemap`) com 0 bytes de `three`.
-- `packages/kairos/src/sim/terrain.ts` — heightfields 16-bit determinísticos compatíveis com **Talus 4.1** (`loadTalusHeightfield`, drenagem Priority-Flood, consulta exata no triângulo `nwSe` `sampleTerrain`/`sampleHeight`/`sampleNormal`/`sampleSlope`/`sampleRiver`, 0 deps de Three/Pixi).
-- `packages/kairos/src/client/terrain.ts` — malhas chunked sem costura + água contínua nos rios/costa + shader PBR/TSL por altitude/declive/rio + `heightMap` `Float32` `DataTexture` (`makeTerrainChunks`).
-- `packages/kairos/src/net/*` — Co-op LAN & Online determinístico (`host`, `client` com `ping`/`pong` RTT, `lan`, `do` Cloudflare Durable Objects Hibernation + `lobby` transporte-agnóstico sobre `world.save()`/`world.restore()`, 0 bytes de `three`/`pixi.js`).
-- `packages/kairos/src/cli/*` — CLI nativo sem Chrome sobre Dawn (`dev`, `build`, `inspect`, `preview`, `shot`, `doctor`, `bench` com `_dedupe.ts` e zero Chrome/Playwright).
-- `packages/kairos/src/testing/*` — `scenario`, `shuffle`, `invariant`, `bot`, `motion`, `scene`, `scene-2d`.
-- `packages/oxlint/src/*` — regras ESTree `kairos/*` + preset compilado (`dist/*.js` + `.d.ts`) escopado via `overrides.files`.
+## Os 10 Entrypoints (`packages/kairos/package.json`, `"sideEffects": false`)
+1. `kairos/sim` — protocolo determinístico, `World` síncrono SoA (`defineComponent`, `defineEvent`, `defineStateMachine`, `defineRoutine`, `defineSystem`, `definePlugin`, `defineTable`/`bindTable`, `defineCatalog`/`bindCatalog`, `schedule` declarativo, `LayerMask`, `makeWorld`, `world.stateHash()`, `world.save()` compacto) e `Heightfield` puro (`makeHeightfield`, `sampleHeight`, `decodeHeights16`) — **0 Three, 0 Pixi**.
+2. `kairos/client` — `makeInput` (com `repeat`), `makeFixedLoop`, `makeResolutionScaler`, `makeFxClock`, `makeHudSurface`, `makePresenter` extensível (`defineEventCue`), `SendIntent`/`sendIntentLayer` (`effect/ui`) — **0 Three, 0 Pixi**.
+3. `kairos/sound` — `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `renderSound`, `mixSoundTrack`, `inspectSound`, `encodeWav` — **0 Three, 0 Pixi**.
+4. `kairos/three` — `makeRenderer` (WebGPU + gancho genérico `passes` + `autoResize`), `makeStage` (`.glb`, `VisualAsset.instances`, `.cues`), `makeInstances` (multidões animadas em GPU com pose texture `RGBA32F` + `livePoses` + `InstancedInterleavedBuffer` único), `makeCamera`/`syncCamera`, `makeLightRig`, `makeVfx` (`groundAt`, 64+ instâncias/draw), `makeHeightfieldMesh` (`updateRegion`), `makeVolumeOverlay`, `instanceStatic`, `makeTwoBoneIk`, `makeInertializer` — **Three, 0 Pixi**.
+5. `kairos/pixi` — `makeRenderer`, `makeStage` (`.cues`), `makeCamera` (`.cues`), `makeVfx` (`.cues`), `makeTilemap` (1-quad GPU), `makeRgbaTexture` — **Pixi, 0 Three**.
+6. `kairos/net` — `makeHost`, `makeClient`, `serveRoom`, `makeDurableRoom`, `makeRoomDirectory` — **0 Three, 0 Pixi**.
+7. `kairos/testing` — `runScenario`, `shuffleSchedule`, `proveScheduleInvariance`, `checkInvariants`, `assertFiniteWorld`, `assertSaveRoundTrip`, `profileSystems`, `makeTestWorld`, `runMatrix`, `makeBot`, `stepBots`, `measureCameraJerk`, `measurePoseJump` — **0 Three, 0 Pixi**.
+8. `kairos/testing/three` — `auditScene`, `measureClipJoints` — **Three, 0 Pixi**.
+9. `kairos/testing/pixi` — `auditScene` — **Pixi, 0 Three**.
+10. `kairos/app` — `defineApp` (`kairos.config.ts`) — **0 Three, 0 Pixi**.
 
 ## Invariantes (Nunca Negociáveis)
-1. **Determinismo bit-a-bit entre runtimes (`bun` === `node`):** mesma `seed` + mesmos `IntentEnvelope`s (incluindo `value`/`target`) = mesmo `StateHash` sobre todo estado do `World`.
-2. **Um só armazém ECS com acesso imposto:** presença por componente (`world.isRegistered`), `query({ all, none })`, campos tipados e `owns`/`reads` validados na montagem (recusa leitor + escritor na mesma fase).
-3. **Hot loop 100% puro (`sim/`):** zero `Effect`, `Fiber`, `Promise`, `Math` não-determinístico ou alocação por tick.
-4. **Regra do consumidor real:** nada entra na engine sem o jogo chamar no mesmo ciclo; o que ficou sem uso sai.
-5. **Simulação desacoplada da tela e do áudio:** `World` nunca conhece DOM, câmera, áudio, `three` ou `pixi.js`; `FxClock` roda separado de `SimClock`, e `makeSoundStage` / `makeCuePresenter` (`EventCueRule`) projetam o `World` puro para vozes vivas ou gravação offline (`kairos shot`) sem sujar o `World`.
-6. **Banimento absoluto de Chrome/Playwright/Puppeteer:** 100% dos testes, previews, vídeos `.mp4` (com overlay HUD SVG/PNG e áudio estéreo mixado) e benchmarks rodam em `bun test` + CLI Dawn nativo.
-
-## Plano Ativo
-Um único roadmap no repositório: [`docs/COEVOLUTION_ROADMAP.md`](./COEVOLUTION_ROADMAP.md).
+1. **Determinismo bit-a-bit entre runtimes (`bun` === `node`):** mesma `seed` + mesmos `IntentEnvelope`s = mesmo `StateHash` sobre todo estado do `World` (provado por `assertSaveRoundTrip` e `proveScheduleInvariance`).
+2. **Um só armazém ECS com acesso imposto em tipo e runtime:** `[Grants]` contravariante em `SystemView`, `defineRoutine` + `uses` + `ViewFor<T>`, e `schedule` declarativo (grupos paralelos `[A, B]` validados contra conflitos de leitura/escrita; zero números de fase à mão).
+3. **Hot loop 100% puro (`sim/`):** zero `Effect`, `Fiber`, `Promise`, `Math` não-determinístico ou alocação por tick. Fora do hot-loop (`cli/`, `net/`, `testing/`, `client/ui`), uso idiomático de `effect@4.2.1` (`Graph`, `Schema`, `Arbitrary`, `Random`, `effect/cli`, `effect/ui`).
+4. **Simulação desacoplada da tela e do áudio:** `World` nunca conhece DOM, câmera, áudio, `three` ou `pixi.js` (isolamento provado por teste mecânico no grafo de imports + `@kairos/oxlint` `no-client-world-write`).
+5. **Zero vocabulário de gênero ou fornecedor em `src/`:** integrações externas (Blender 5.3.1, Talus 4.1, Cloudflare Durable Objects / Alchemy / ThreeRT) vivem em `skills/`, nunca em `packages/kairos/src/`.
+6. **Banimento absoluto de Chrome/Playwright/Puppeteer:** 100% dos testes, previews, vídeos `.mp4` e benchmarks rodam em `bun test` + CLI Dawn nativo (`kairos preview`, `kairos doctor`, `kairos shot`, `kairos bench`).

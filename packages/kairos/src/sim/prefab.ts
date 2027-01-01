@@ -1,7 +1,7 @@
-// kairos/sim/prefab — Declarative PrefabDef, typed PrefabPart (`part()`), & deterministic inter-phase CommandQueue.
+// kairos/sim/prefab — Declarative PrefabDef (`layers`), typed PrefabPart (`part()`), & deterministic inter-step CommandQueue (including setStatBase & setModifiers).
 
 import { isEntityId, type EntityId } from "../protocol/ids.ts";
-import type { PhaseMask } from "../protocol/phase.ts";
+import type { LayerMask } from "../protocol/phase.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { CompiledProfile } from "./_action_patch.ts";
 import type { AnyComponentDef, ComponentDef, ComponentShape, FieldHandle } from "./columns.ts";
@@ -34,7 +34,7 @@ export interface PrefabDef {
   readonly tags?: ReadonlyArray<PrefabTagSpec>;
   readonly stats?: Readonly<Record<string, number>>;
   readonly modifiers?: ReadonlyArray<StatModifier>;
-  readonly phase?: PhaseMask;
+  readonly layers?: LayerMask;
   readonly profile?: CompiledProfile;
   readonly ownerField?: FieldHandle;
 }
@@ -55,7 +55,9 @@ export type WorldCommand =
   | { readonly kind: "detach"; readonly entity: EntityId; readonly component: AnyComponentDef }
   | { readonly kind: "addTag"; readonly entity: EntityId; readonly tag: string; readonly ticks?: number }
   | { readonly kind: "removeTag"; readonly entity: EntityId; readonly tag: string }
-  | { readonly kind: "setProfile"; readonly entity: EntityId; readonly profile: CompiledProfile | undefined };
+  | { readonly kind: "setProfile"; readonly entity: EntityId; readonly profile: CompiledProfile | undefined }
+  | { readonly kind: "setStatBase"; readonly entity: EntityId; readonly stat: string; readonly value: number }
+  | { readonly kind: "setModifiers"; readonly entity: EntityId; readonly owner: number; readonly modifiers: ReadonlyArray<StatModifier> };
 
 export interface CommandQueue {
   readonly count: number;
@@ -66,6 +68,8 @@ export interface CommandQueue {
   addTag(entity: EntityId, tag: string, opts?: { readonly ticks?: number }): void;
   removeTag(entity: EntityId, tag: string): void;
   setProfile(entity: EntityId, profile: CompiledProfile | undefined): void;
+  setStatBase(entity: EntityId, stat: string, value: number): void;
+  setModifiers(entity: EntityId, owner: number, modifiers: ReadonlyArray<StatModifier>): void;
   drain(visit: (cmd: WorldCommand) => void): number;
   hashState(h: number, scratch: DataView): number;
 }
@@ -80,6 +84,12 @@ const compareQueued = (a: QueuedCommand, b: QueuedCommand): number =>
 
 function cloneSpawnParts(parts: ReadonlyArray<PrefabPart>): ReadonlyArray<PrefabPart> {
   return parts.map((p) => (p.values === undefined ? { component: p.component } : { component: p.component, values: { ...p.values } }));
+}
+
+function cloneStatMod(m: StatModifier): StatModifier {
+  return m.kind === "convert" || m.kind === "gain"
+    ? { source: m.source, stat: m.stat, kind: m.kind, convertTo: m.convertTo, value: m.value }
+    : { source: m.source, stat: m.stat, kind: m.kind, value: m.value };
 }
 
 const compareStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -141,6 +151,12 @@ function hashSpawnOpts(h: number, opts: SpawnOptions | undefined, sc: DataView):
   return hashSpawnParts(withOwner, opts.parts, sc);
 }
 
+function hashStatMod(h: number, m: StatModifier, sc: DataView): number {
+  const base = fnvMixString(fnvMixString(fnvMixString(h, m.source), m.stat), m.kind);
+  const withTo = m.kind === "convert" || m.kind === "gain" ? fnvMixString(base, m.convertTo) : base;
+  return fnvMixF64(withTo, m.value, sc);
+}
+
 function hashCommand(h: number, cmd: WorldCommand, sc: DataView): number {
   const acc = fnvMixString(h, cmd.kind);
   switch (cmd.kind) {
@@ -157,6 +173,13 @@ function hashCommand(h: number, cmd: WorldCommand, sc: DataView): number {
       return fnvMixString(fnvMixU32(acc, cmd.entity), cmd.tag);
     case "setProfile":
       return fnvMixU32(fnvMixU32(acc, cmd.entity), cmd.profile?.contentHash ?? 0);
+    case "setStatBase":
+      return fnvMixF64(fnvMixString(fnvMixU32(acc, cmd.entity), cmd.stat), cmd.value, sc);
+    case "setModifiers":
+      return cmd.modifiers.reduce(
+        (inner, m) => hashStatMod(inner, m, sc),
+        fnvMixU32(fnvMixU32(fnvMixU32(acc, cmd.entity), cmd.owner), cmd.modifiers.length),
+      );
   }
 }
 
@@ -167,9 +190,15 @@ export function definePrefab(def: PrefabDef): PrefabDef {
   return def;
 }
 
+export interface CommandValidators {
+  readonly validateSpawn?: (prefabId: string, opts: SpawnOptions | undefined) => void;
+  readonly validateStatBase?: (stat: string, value: number) => void;
+  readonly validateModifiers?: (mods: ReadonlyArray<StatModifier>) => void;
+}
+
 export function makeCommandQueue(
   getSourceId?: () => string,
-  validateSpawn?: (prefabId: string, opts: SpawnOptions | undefined) => void,
+  validators?: CommandValidators,
 ): CommandQueue {
   const queue: QueuedCommand[] = [];
   const sourceOf = (): string => (getSourceId === undefined ? "" : getSourceId());
@@ -181,7 +210,7 @@ export function makeCommandQueue(
     spawn(prefabId, opts): void {
       if (prefabId.trim().length === 0) throw new RangeError(`Invalid prefabId: "${prefabId}"`);
       validateSpawnOptions(opts);
-      validateSpawn?.(prefabId, opts);
+      validators?.validateSpawn?.(prefabId, opts);
       const copied =
         opts === undefined
           ? undefined
@@ -214,6 +243,18 @@ export function makeCommandQueue(
     },
     setProfile(entity, profile): void {
       queue.push({ source: sourceOf(), cmd: { kind: "setProfile", entity, profile } });
+    },
+    setStatBase(entity, stat, value): void {
+      if (!Number.isFinite(value)) throw new RangeError(`Non-finite setStatBase "${stat}": ${String(value)}`);
+      validators?.validateStatBase?.(stat, value);
+      queue.push({ source: sourceOf(), cmd: { kind: "setStatBase", entity, stat, value } });
+    },
+    setModifiers(entity, owner, modifiers): void {
+      if (!Number.isInteger(owner) || owner < 0) {
+        throw new RangeError(`setModifiers owner must be an integer >= 0 (negative owners are reserved), got ${String(owner)}`);
+      }
+      validators?.validateModifiers?.(modifiers);
+      queue.push({ source: sourceOf(), cmd: { kind: "setModifiers", entity, owner, modifiers: modifiers.map(cloneStatMod) } });
     },
     // Commands queued by `visit` land in the live queue and wait for the next flush.
     drain(visit): number {

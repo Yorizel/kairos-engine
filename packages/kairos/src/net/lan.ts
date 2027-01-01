@@ -1,4 +1,4 @@
-// kairos/net/lan — Minimal Bun.serve WebSocket adapter for zero-config Co-op LAN sessions (same NetHost runs in memory or Cloudflare Durable Objects!).
+// kairos/net/lan — Minimal WebSocket LAN room adapter (`serveRoom`, browser/Workers type-safe via module-local `declare const Bun`).
 
 import { makeTickPump } from "./_pump.ts";
 import type { NetHost, NetPeer } from "./host.ts";
@@ -18,6 +18,37 @@ export interface LanRoomServer {
   stop(): void;
 }
 
+interface BunWsLike {
+  send(data: string): unknown;
+  close(code?: number, reason?: string): void;
+}
+
+interface BunServerLike {
+  readonly port?: number;
+  upgrade(req: unknown): boolean;
+  stop(closeActiveConnections?: boolean): unknown;
+}
+
+declare const Bun: {
+  serve(options: {
+    readonly hostname?: string;
+    readonly port?: number;
+    fetch(req: unknown, srv: BunServerLike): unknown;
+    readonly websocket: {
+      readonly maxPayloadLength?: number;
+      readonly closeOnBackpressureLimit?: boolean;
+      readonly sendPings?: boolean;
+      message(ws: BunWsLike, message: unknown): void;
+      close(ws: BunWsLike): void;
+    };
+  }): BunServerLike;
+};
+
+declare const Response: new (body: string, init: { readonly status: number }) => unknown;
+declare const performance: { now(): number };
+declare function setInterval(run: () => void, ms: number): unknown;
+declare function clearInterval(timer: unknown): void;
+
 const DEFAULT_MAX_LAN_PAYLOAD = 1_048_576;
 
 function resolveMaxPayload(raw: number | undefined): number {
@@ -26,13 +57,13 @@ function resolveMaxPayload(raw: number | undefined): number {
   return Math.floor(raw);
 }
 
-export function serveLanRoom(options: LanRoomOptions): LanRoomServer {
+export function serveRoom(options: LanRoomOptions): LanRoomServer {
   const fixedDtSec = options.fixedDtSec ?? options.host.fixedDt;
   const fixedDtMs = Math.max(1, fixedDtSec * 1000);
   const maxPayloadLength = resolveMaxPayload(options.maxPayloadLength);
   const peers = new WeakMap<object, NetPeer>();
 
-  const peerFor = (ws: { send(data: string): unknown; close(code?: number, reason?: string): void }): NetPeer => {
+  const peerFor = (ws: BunWsLike): NetPeer => {
     const existing = peers.get(ws);
     if (existing !== undefined) return existing;
     const wrapped: NetPeer = {

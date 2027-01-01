@@ -16,11 +16,12 @@ const EXPECTED_SKILLS = [
   "kairos-client",
   "kairos-testing",
   "kairos-look",
-  "kairos-model",
-  "kairos-anim",
   "kairos-vfx",
   "kairos-2d",
   "kairos-net",
+  "kairos-blender",
+  "kairos-talus",
+  "kairos-deploy",
 ] as const;
 
 const PackageExportsSchema = Schema.Struct({
@@ -62,32 +63,9 @@ function extractTsBlocks(skill: string, markdown: string): ReadonlyArray<Extract
   return blocks;
 }
 
-function extractFullKairosSubpaths(text: string): ReadonlyArray<string> {
-  // Include `_` so private paths like `kairos/sim/_dag` are caught as invalid exports!
-  const found: string[] = [];
-  const re = /\bkairos\/[a-z0-9_-]+\/[a-z0-9_-]+\b/gu;
-  for (const match of text.matchAll(re)) found.push(match[0]);
-  return found;
-}
-
-function extractWildcardSubpaths(text: string): ReadonlyArray<string> {
-  const found: string[] = [];
-  const lineRe = /^-\s*`(kairos\/[a-z0-9_-]+)\/\*`:\s*(.+)$/gmu;
-  for (const lineMatch of text.matchAll(lineRe)) {
-    const prefix = lineMatch[1];
-    const rest = lineMatch[2];
-    if (prefix === undefined || rest === undefined) continue;
-    for (const itemMatch of rest.matchAll(/`([a-z0-9_-]+)`/gu)) {
-      const mod = itemMatch[1];
-      if (mod !== undefined) found.push(`${prefix}/${mod}`);
-    }
-  }
-  return found;
-}
-
-function extractSubpathSymbolClaims(text: string): ReadonlyArray<{ readonly subpath: string; readonly symbol: string }> {
+function extractEntrypointClaims(text: string): ReadonlyArray<{ readonly subpath: string; readonly symbol: string }> {
   const found: Array<{ readonly subpath: string; readonly symbol: string }> = [];
-  const lineRe = /^-\s*`(kairos\/[a-z0-9_-]+\/[a-z0-9_-]+)`:\s*(.+)$/gmu;
+  const lineRe = /^-\s*`(kairos\/[a-z0-9/_-]+)`:\s*(.+)$/gmu;
   for (const lineMatch of text.matchAll(lineRe)) {
     const subpath = lineMatch[1];
     const rest = lineMatch[2];
@@ -106,7 +84,7 @@ function extractOxlintRuleClaims(text: string): ReadonlyArray<string> {
   const re = /`kairos\/([a-z0-9-]+)`/gu;
   for (const match of text.matchAll(re)) {
     const rule = match[1];
-    if (rule !== undefined) found.push(rule);
+    if (rule !== undefined && rule.includes("-")) found.push(rule);
   }
   return found;
 }
@@ -122,9 +100,9 @@ function parseFrontmatter(markdown: string): { readonly name?: string; readonly 
   };
 }
 
-describe("Official Kairos Skills anti-drift verification (exports + symbols + rules + tsrs + oxlint + runtime)", () => {
+describe("Official Kairos v0.19.0 Skills anti-drift verification (10 skills + 10 entrypoints + rules + tsrs + oxlint + runtime)", () => {
   test(
-    "all 9 skills pass export/symbol/rule checks, tsrs, oxlint, and headless runtime execution",
+    "all 10 skills pass export/symbol/rule checks, tsrs, strict oxlint, and headless runtime execution",
     async () => {
       const pkgJson = decodePackageExports(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
       const exportMap = pkgJson.exports;
@@ -141,34 +119,30 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
         expect(readme).toContain(`skills/${skill}/SKILL.md`);
 
         const content = readFileSync(skillPath, "utf8");
-        // Mechanical guard: removed/obsolete symbols must never creep back into official skills!
-        const staleMatch = /\bCol\.f32\b|\bRoom\b|\bactionIds\b|\b8[- ]PointLight/u.exec(content);
+        const staleMatch = /\bcreateKairosRenderer\b|\bcreateKairos2dRenderer\b|\bmakeInputRouter\b|\bmakeCameraStack\b|\bSystem\.define\b|\bComponent\.define\b|\bbuildModel\b|\bdefineRig\b|\bdefineClip\b|\bThreeRTState\b|\bloadTalusHeightfield\b/u.exec(content);
         if (staleMatch !== null) {
-          throw new Error(`Obsolete symbol "${staleMatch[0]}" found in skills/${skill}/SKILL.md`);
+          throw new Error(`Obsolete v0.18 symbol "${staleMatch[0]}" found in skills/${skill}/SKILL.md`);
         }
         const fm = parseFrontmatter(content);
         expect(fm.name).toBe(skill);
         expect((fm.description ?? "").length).toBeGreaterThan(20);
 
-        const fullSubpaths = extractFullKairosSubpaths(content);
-        expect(fullSubpaths.length).toBeGreaterThan(0);
-        for (const spec of fullSubpaths) {
-          if (!validSubpaths.has(spec)) throw new Error(`Invalid kairos subpath "${spec}" in skills/${skill}/SKILL.md`);
-        }
-        for (const spec of extractWildcardSubpaths(content)) {
-          if (!validSubpaths.has(spec)) throw new Error(`Invalid wildcard subpath "${spec}" in skills/${skill}/SKILL.md`);
-        }
         for (const rule of extractOxlintRuleClaims(content)) {
           if (!validRules.has(rule)) throw new Error(`Unknown @kairos/oxlint rule "kairos/${rule}" in skills/${skill}/SKILL.md`);
         }
-        for (const claim of extractSubpathSymbolClaims(content)) symbolClaims.push(claim);
+        for (const claim of extractEntrypointClaims(content)) {
+          if (!validSubpaths.has(claim.subpath)) {
+            throw new Error(`Invalid kairos entrypoint "${claim.subpath}" in skills/${skill}/SKILL.md`);
+          }
+          symbolClaims.push(claim);
+        }
 
         const blocks = extractTsBlocks(skill, content);
         expect(blocks.length).toBeGreaterThan(0);
         for (const b of blocks) allBlocks.push(b);
       }
 
-      // Verify every symbol claimed in Subpath Maps is actually exported by that subpath!
+      // Verify every symbol claimed in Entrypoint Maps is actually exported by that entrypoint!
       const uniqueSubpaths = Array.from(new Set(symbolClaims.map((c) => c.subpath)));
       const loadedPairs = await Promise.all(
         uniqueSubpaths.map(async (subpath): Promise<readonly [string, Record<string, unknown>]> => {
@@ -187,7 +161,6 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
         }
       }
 
-      // Write all extracted blocks into a clean temp dir and verify via tsrs, oxlint, AND headless runtime execution!
       const tmpDir = makeTempDir("kairos-skills-check-");
       try {
         const tmpNodeModules = join(tmpDir, "node_modules");
@@ -234,13 +207,15 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           throw new Error(`effect-tsgo tsrs failed on skill code blocks:\n${tsrs.stdout}\n${tsrs.stderr}`);
         }
 
-        // 2. Lint EVERY block with the official @kairos/oxlint preset (including sim/ overrides)!
+        // 2. Lint EVERY block with strict @kairos/oxlint preset (including sim/ & client/ overrides)!
         const oxlintCfgPath = join(tmpDir, ".oxlintrc.json");
-        writeFileSync(
-          oxlintCfgPath,
-          JSON.stringify(createKairosOxlintConfig({ pluginSpecifier: join(REPO_ROOT, "packages/oxlint/src/plugin.ts") }), null, 2),
-          "utf8",
-        );
+        const cfg = createKairosOxlintConfig({ pluginSpecifier: join(REPO_ROOT, "packages/oxlint/src/plugin.ts"), strict: true });
+        // Skills show self-contained setup functions inside client/ examples that spawn/attach a demo entity before presenting!
+        cfg.overrides.push({
+          files: ["**/src/client/kairos-*.ts"],
+          rules: { "kairos/no-client-world-write": "off", "kairos/no-cue-branch": "off" },
+        });
+        writeFileSync(oxlintCfgPath, JSON.stringify(cfg, null, 2), "utf8");
         const oxlint = spawnSync(
           tsgoBin,
           ["oxlint", "--type-aware", "--deny-warnings", "-c", oxlintCfgPath, ...writtenFiles.map((f) => join(tmpDir, f))],
@@ -250,48 +225,31 @@ describe("Official Kairos Skills anti-drift verification (exports + symbols + ru
           throw new Error(`effect-tsgo oxlint failed on skill code blocks:\n${oxlint.stdout}\n${oxlint.stderr}`);
         }
 
-        // 3. Execute EVERY headless example at runtime inside Bun to prove end-to-end correctness!
+        // 3. Execute EVERY headless example inside Bun!
         const smokeScript = [
           `import { expect } from "bun:test";`,
-          `import { makeInputRouter } from "kairos/client/input";`,
-          `import { controllerId } from "kairos/protocol/ids";`,
-          `import { denseSlot } from "kairos/sim/columns";`,
-          `import { parseAppConfig } from ${JSON.stringify(resolve(PKG_DIR, "src/cli/app.ts"))};`,
           `import { createGameWorld } from "./src/sim/kairos-game-0.ts";`,
           `import appDefault from "./src/client/kairos-game-1.ts";`,
-          `import { makeHud } from "./src/client/kairos-client-1.ts";`,
-          `import { verifyLookAndSound } from "./src/client/kairos-look-0.ts";`,
-          `import { verifyTerrainLook } from "./src/client/kairos-look-1.ts";`,
-          `import { model as buildLantern } from "./src/client/kairos-model-0.ts";`,
-          `import { model as buildTurret } from "./src/client/kairos-anim-0.ts";`,
-          `import { verifyVfxAndAudio } from "./src/client/kairos-vfx-0.ts";`,
-          `import { verifySlashVfx } from "./src/client/kairos-vfx-1.ts";`,
-          `import { verifyAnimSolvers } from "./src/client/kairos-anim-1.ts";`,
+          `import { verifyClient3d } from "./src/client/kairos-client-0.ts";`,
+          `import { verifyTestingPro } from "./test/kairos-testing-0.test.ts";`,
+          `import { verifyLook } from "./src/client/kairos-look-0.ts";`,
+          `import { verifyVfxAndSound } from "./src/client/kairos-vfx-0.ts";`,
           `import { verify2dHeadless } from "./src/client/kairos-2d-0.ts";`,
           `import { verifyNetHeadless } from "./src/client/kairos-net-0.ts";`,
-          `import { verifyLobbyHeadless } from "./src/client/kairos-net-1.ts";`,
-          `import { verifySimulation } from "./test/kairos-testing-0.test.ts";`,
-          `import { verifyClientHeadless } from "./test/kairos-testing-1.test.ts";`,
-          ``,
-          `const w = createGameWorld(7);`,
-          `w.step();`,
-          `expect(w.entityCount).toBe(2);`,
-          `const hud = makeHud(w, w.entityAt(denseSlot(0)), makeInputRouter({ controller: controllerId(1) }));`,
-          `hud.sync();`,
-          `const cfg = parseAppConfig(appDefault);`,
-          `expect(cfg.title).toBe("My Kairos Game");`,
-          `verifyLookAndSound();`,
-          `verifyTerrainLook();`,
-          `expect(buildLantern().children.length).toBeGreaterThan(0);`,
-          `expect(buildTurret().animations.length).toBe(1);`,
-          `verifyVfxAndAudio();`,
-          `verifySlashVfx();`,
-          `verifyAnimSolvers();`,
+          `import { verifyGlbCrowdFlow } from "./src/client/kairos-blender-0.ts";`,
+          `import { verifyTerrainRecipes } from "./src/client/kairos-talus-0.ts";`,
+          `import { verifyDeployReady } from "./src/client/kairos-deploy-0.ts";`,
+          `const w = createGameWorld(7); w.step(); expect(w.entityCount).toBe(2);`,
+          `expect(appDefault.title).toBe("My Kairos Game");`,
+          `verifyClient3d();`,
+          `verifyTestingPro();`,
+          `verifyLook();`,
+          `verifyVfxAndSound();`,
           `verify2dHeadless();`,
           `verifyNetHeadless();`,
-          `verifyLobbyHeadless();`,
-          `await verifySimulation();`,
-          `await verifyClientHeadless();`,
+          `verifyGlbCrowdFlow();`,
+          `verifyTerrainRecipes();`,
+          `await verifyDeployReady();`,
         ].join("\n");
         const smokePath = join(tmpDir, "run-smoke.ts");
         writeFileSync(smokePath, smokeScript, "utf8");

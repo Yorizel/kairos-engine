@@ -1,14 +1,14 @@
-// Internal SoA CueQueue with emitContactAt and zero-alloc SoA accessors (strictly <= 5 params per function).
+// Internal SoA CueQueue with emitContactAt and zero-alloc SoA accessors (supports world-level source = 0, no triggerAt bloat).
 
 import type { CueBinding, CueEmission, CueTrigger } from "../protocol/cue.ts";
-import { entityId, simTick, type EntityId } from "../protocol/ids.ts";
+import { entityId, simTick, type EntityId, type SimTick } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import { growF64, growU32 } from "./_storage.ts";
 import type { ContactView } from "./spatial.ts";
 
 export interface CueEmitSpec {
   readonly binding: CueBinding;
-  readonly source: EntityId;
+  readonly source?: EntityId | 0;
   readonly target?: EntityId;
   readonly point?: Vec3;
   readonly normal?: Vec3;
@@ -26,10 +26,10 @@ export interface CueQueue {
     key?: string,
   ): void;
   cueIdAt(index: number): string;
-  triggerAt(index: number): CueTrigger;
   keyAt(index: number): string;
-  sourceAt(index: number): EntityId;
+  sourceAt(index: number): EntityId | 0;
   targetAt(index: number): EntityId | 0;
+  tickAt(index: number): SimTick;
   pointXAt(index: number): number;
   pointYAt(index: number): number;
   pointZAt(index: number): number;
@@ -60,7 +60,7 @@ interface CueStorage {
 const normZero = (v: number): number => (Object.is(v, -0) ? 0 : v);
 
 function assertValidCueMeta(cueId: string, key: string): void {
-  if (cueId.trim().length === 0) throw new RangeError(`Invalid CueBinding cueId: "${cueId}"`);
+  if (cueId.trim().length === 0) throw new RangeError(`Invalid Cue cueId: "${cueId}"`);
   if (key.trim().length === 0) throw new RangeError(`Invalid Cue key: "${key}"`);
 }
 
@@ -117,9 +117,11 @@ function readVec3(xs: Float64Array, ys: Float64Array, zs: Float64Array, i: numbe
 
 function materializeCue(s: CueStorage, index: number): CueEmission {
   const i = checkCueIndex(s, index);
+  const rawSource = s.sources[i] ?? 0;
   const rawTarget = s.targets[i] ?? 0;
+  const source: EntityId | 0 = rawSource === 0 ? 0 : entityId(rawSource);
   const payload = {
-    source: entityId(s.sources[i] ?? 0),
+    source,
     ...(rawTarget === 0 ? {} : { target: entityId(rawTarget) }),
     point: readVec3(s.pxArr, s.pyArr, s.pzArr, i, 0),
     normal: readVec3(s.nxArr, s.nyArr, s.nzArr, i, 1),
@@ -168,7 +170,7 @@ export function makeCueQueue(getTick: () => number, initialCapacity = 64): CueQu
       assertFiniteVec3(nx, ny, nz, "Cue normal");
       const idx = allocCueSlot(s);
       writeCueMeta(s, idx, spec.binding, key, getTick());
-      s.sources[idx] = spec.source;
+      s.sources[idx] = spec.source ?? 0;
       s.targets[idx] = spec.target ?? 0;
       s.pxArr[idx] = normZero(px);
       s.pyArr[idx] = normZero(py);
@@ -200,13 +202,16 @@ export function makeCueQueue(getTick: () => number, initialCapacity = 64): CueQu
       s.nzArr[idx] = normZero(nz);
     },
     cueIdAt: (index) => s.cueIds[checkCueIndex(s, index)] ?? "",
-    triggerAt: (index) => s.triggers[checkCueIndex(s, index)] ?? "on_event",
     keyAt: (index) => s.keys[checkCueIndex(s, index)] ?? "",
-    sourceAt: (index) => entityId(s.sources[checkCueIndex(s, index)] ?? 0),
+    sourceAt(index): EntityId | 0 {
+      const raw = s.sources[checkCueIndex(s, index)] ?? 0;
+      return raw === 0 ? 0 : entityId(raw);
+    },
     targetAt(index): EntityId | 0 {
       const raw = s.targets[checkCueIndex(s, index)] ?? 0;
       return raw === 0 ? 0 : entityId(raw);
     },
+    tickAt: (index) => simTick(s.ticks[checkCueIndex(s, index)] ?? 0),
     pointXAt: (index) => s.pxArr[checkCueIndex(s, index)] ?? 0,
     pointYAt: (index) => s.pyArr[checkCueIndex(s, index)] ?? 0,
     pointZAt: (index) => s.pzArr[checkCueIndex(s, index)] ?? 0,

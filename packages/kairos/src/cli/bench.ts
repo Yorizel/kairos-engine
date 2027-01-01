@@ -1,10 +1,9 @@
 // kairos/cli/bench — Chrome-free native Dawn WebGPU benchmark (works for both 3D Three.js and 2D PixiJS v8, on AMD & ThinkPad T480 `--on notebook`).
 
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Predicate } from "effect";
 import { awaitNextFrame, openDawnHost } from "./_dawn.ts";
 import { installPeerDedupe } from "./_dedupe.ts";
+import { loadEntryModule } from "./_load_entry.ts";
 
 export interface BenchOptions {
   readonly entry: string;
@@ -46,8 +45,8 @@ async function syncQueue(device: GPUDevice): Promise<void> {
 export async function runDawnBench(opts: BenchOptions): Promise<BenchReport> {
   installPeerDedupe(opts.entry);
   const host = await openDawnHost(opts.entry, opts.width, opts.height);
-  const loaded: unknown = await import(pathToFileURL(resolve(opts.entry)).href);
-  if (!Predicate.isObject(loaded) || typeof loaded.default !== "function") {
+  const loaded = await loadEntryModule(opts.entry, `Bench entry "${opts.entry}" did not export an object`);
+  if (typeof loaded.default !== "function") {
     host.close();
     throw new RangeError(`Bench entry "${opts.entry}" must default-export async ({ canvas, adapter, device, width, height }) => { render(i), dispose?() }`);
   }

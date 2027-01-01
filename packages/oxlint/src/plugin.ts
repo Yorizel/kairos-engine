@@ -1,14 +1,15 @@
-// @kairos/oxlint — 16 hardened, path-agnostic ESTree rules for Kairos Engine & consumer games.
-// Scope every rule via `.oxlintrc.json` `overrides[].files` (zero hardcoded paths inside plugin!).
+// @kairos/oxlint — 15 hardened, path-agnostic ESTree rules for Kairos Engine & consumer games.
+// Scope every rule via `oxlint.config.ts` `overrides[].files`!
 
 import {
   GLOBAL_ROOTS,
   isAstNode,
+  isInlineRoutineCallback,
+  isInlineSystemRun,
   memberPath,
   noAllocInSystem,
   noContentIdInSystem,
   noDiscardedLease,
-  noLet,
   noStringColumn,
   noTrivialWrapper,
   propName,
@@ -23,7 +24,7 @@ import {
   type RuleContext,
   type RuleVisitor,
 } from "./_rules_extra.ts";
-import { dataIsDeclarative, noBoxedLet, noCueBranch, noWindowIndex } from "./_rules_opt.ts";
+import { dataIsDeclarative, noClientWorldWrite, noCueBranch, noWindowIndex } from "./_rules_opt.ts";
 
 // Strict IEEE-754 deterministic Math allowlist (everything else on Math is libm-dependent or nondeterministic!)
 const SAFE_MATH_PROPS = new Set([
@@ -130,7 +131,7 @@ function checkNondetMember(context: RuleContext, node: AstNode): void {
   if (obj === undefined) return;
   if (obj === "Math") {
     if (prop === undefined || !SAFE_MATH_PROPS.has(prop)) {
-      context.report({ node, message: `Non-deterministic or libm 'Math.${prop ?? "[...]"}' is forbidden in protocol/sim. Use kairos/protocol/math.` });
+      context.report({ node, message: `Non-deterministic or libm 'Math.${prop ?? "[...]"}' is forbidden in protocol/sim. Use kairos/sim det* math.` });
     }
   } else if (isBannedNondetProp(obj, prop)) {
     context.report({ node, message: `Nondeterministic API '${obj}.${prop ?? "[...]"}' is forbidden in protocol/sim.` });
@@ -317,12 +318,14 @@ function fnName(node: AstNode): string | undefined {
 }
 
 export const noEffectInHotLoop: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow Effect/Fiber/Schema.decode inside tick/step/onFrame/run/advance." } },
+  meta: { type: "problem", docs: { description: "Disallow Effect/Fiber/Schema.decode inside tick/step/onFrame/run/advance and defineSystem/defineRoutine callbacks." } },
   create(context): RuleVisitor {
     const hotFns: AstNode[] = [];
     const enter = (node: AstNode): void => {
       const name = fnName(node);
-      if (name !== undefined && HOT_LOOP_NAMES.has(name)) hotFns.push(node);
+      if ((name !== undefined && HOT_LOOP_NAMES.has(name)) || isInlineSystemRun(node) || isInlineRoutineCallback(node)) {
+        hotFns.push(node);
+      }
     };
     const exit = (node: AstNode): void => {
       if (hotFns.at(-1) === node) hotFns.pop();
@@ -347,7 +350,6 @@ const GENRE_TOKENS = new Set([
   "hit", "cooldown", "proxy", "loadout", "combo", "damage", "parry", "stagger", "power", "cost",
   "health", "attack", "enemy", "weapon",
 ]);
-// Web platform names that contain a genre word.
 const PLATFORM_NAMES = new Set(["powerPreference", "Proxy"]);
 const GENRE_EXACT = new Set(["on_hit", "on_cast", "onhit", "oncast"]);
 
@@ -413,10 +415,9 @@ export default {
     "no-domain-jargon": noDomainJargon,
     "no-string-column": noStringColumn,
     "no-discarded-lease": noDiscardedLease,
-    "no-let": noLet,
-    "no-boxed-let": noBoxedLet,
     "no-window-index": noWindowIndex,
     "no-cue-branch": noCueBranch,
+    "no-client-world-write": noClientWorldWrite,
     "data-is-declarative": dataIsDeclarative,
     "no-trivial-wrapper": noTrivialWrapper,
     "system-top-level": systemTopLevel,

@@ -234,7 +234,22 @@ export interface SoundTrackData {
   readonly seed?: number;
 }
 
+import type { CueContext } from "./cues.ts";
+
+export interface SoundCueSpec {
+  readonly id: string;
+  readonly gain?: number;
+  readonly rate?: number;
+  readonly variant?: string;
+  readonly positional?: boolean;
+}
+
+export interface SoundCues {
+  readonly sound: (spec: SoundCueSpec, ctx: CueContext) => void;
+}
+
 export interface SoundSink {
+  readonly cues: SoundCues;
   play(id: string, opts?: SoundPlayOptions): void;
   loop(id: string, opts?: SoundLoopOptions): SoundLoopHandle;
   setListener(pos: Vec3, forward: Vec3): void;

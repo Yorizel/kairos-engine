@@ -31,6 +31,7 @@ const DiscreteIntentSchema = Schema.Struct({
   point: Schema.optional(Vec3Schema),
   value: Schema.optional(BoundedNum),
   target: Schema.optional(PosU32),
+  repeat: Schema.optional(Schema.Boolean),
 });
 
 const AnalogIntentSchema = Schema.Struct({
@@ -91,7 +92,7 @@ const WorldStateSchema = Schema.Struct({
     })),
     conversions: Schema.Array(Schema.Struct({ source: Schema.String, fromIdx: U32, toIdx: U32, ratio: Schema.Finite })),
   }),
-  spatialPhases: Schema.Array(Schema.Tuple([PosU32, U32])),
+  spatialLayers: Schema.Array(Schema.Tuple([PosU32, U32])),
   actions: Schema.Struct({
     nextGen: PosU32,
     lastAdvancedTick: Schema.Finite,
@@ -110,7 +111,7 @@ const WorldStateSchema = Schema.Struct({
   }),
   events: Schema.Array(Schema.Struct({
     name: Schema.String,
-    phases: Schema.Array(I32),
+    steps: Schema.Array(I32),
     columns: Schema.Record(Schema.String, Schema.Array(Schema.Finite)),
   })),
 });
@@ -130,8 +131,8 @@ const PongMsgSchema = Schema.Struct({ t: Schema.Literal("pong"), ts: NonNegFinit
 
 const HostMsgSchema = Schema.Union([WelcomeMsgSchema, BundleMsgSchema, PongMsgSchema]);
 
-const decodeClientRaw = Schema.decodeUnknownSync(ClientMsgSchema);
-const decodeHostRaw = Schema.decodeUnknownSync(HostMsgSchema);
+const decodeClientJson = Schema.decodeUnknownSync(Schema.fromJsonString(ClientMsgSchema));
+const decodeHostJson = Schema.decodeUnknownSync(Schema.fromJsonString(HostMsgSchema));
 const decodeWorldStateRaw = Schema.decodeUnknownSync(WorldStateSchema);
 
 // Normalize -0 -> +0 on ingest so JSON round-trips never create silent -0 vs +0 divergence!
@@ -151,6 +152,7 @@ function normalizeIntent(raw: Schema.Schema.Type<typeof IntentSchema>): Intent {
       ...(pt === undefined ? {} : { point: pt }),
       ...(raw.value === undefined ? {} : { value: norm0(raw.value) }),
       ...(raw.target === undefined ? {} : { target: entityId(raw.target) }),
+      ...(raw.repeat === undefined ? {} : { repeat: raw.repeat }),
     };
     return out;
   }
@@ -188,7 +190,7 @@ function brandWorldState(raw: Schema.Schema.Type<typeof WorldStateSchema>): Worl
     timedTags: raw.timedTags,
     holds: raw.holds.map((h) => ({ controller: controllerId(h.controller), key: h.key, entity: entityId(h.entity), bit: h.bit, gen: h.gen })),
     stats: raw.stats,
-    spatialPhases: raw.spatialPhases,
+    spatialLayers: raw.spatialLayers,
     actions: raw.actions,
     intents: {
       queued: raw.intents.queued.map(normalizeEnvelope),
@@ -200,13 +202,8 @@ function brandWorldState(raw: Schema.Schema.Type<typeof WorldStateSchema>): Worl
   };
 }
 
-function parseBoundedJson(raw: string, maxBytes: number): unknown {
+function assertWireSize(raw: string, maxBytes: number): void {
   if (raw.length > maxBytes) throw new RangeError(`Net message exceeds size cap (${String(raw.length)} > ${String(maxBytes)})`);
-  try {
-    return JSON.parse(raw);
-  } catch {
-    throw new RangeError("Malformed JSON in net message");
-  }
 }
 
 export function encodeNetMessage(msg: NetMessage): string {
@@ -218,8 +215,8 @@ export function decodeWorldState(raw: unknown): WorldState {
 }
 
 export function decodeClientMessage(raw: string): ClientNetMessage {
-  const parsed = parseBoundedJson(raw, MAX_CLIENT_MSG_BYTES);
-  const dec = decodeClientRaw(parsed);
+  assertWireSize(raw, MAX_CLIENT_MSG_BYTES);
+  const dec = decodeClientJson(raw);
   if (dec.t === "hello" || dec.t === "resync") return dec;
   if (dec.t === "ping") return { t: "ping", ts: norm0(dec.ts) };
   return {
@@ -230,8 +227,8 @@ export function decodeClientMessage(raw: string): ClientNetMessage {
 }
 
 export function decodeHostMessage(raw: string): HostNetMessage {
-  const parsed = parseBoundedJson(raw, MAX_HOST_MSG_BYTES);
-  const dec = decodeHostRaw(parsed);
+  assertWireSize(raw, MAX_HOST_MSG_BYTES);
+  const dec = decodeHostJson(raw);
   if (dec.t === "welcome") {
     return { t: "welcome", controller: controllerId(dec.controller), state: brandWorldState(dec.state) };
   }

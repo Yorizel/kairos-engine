@@ -38,13 +38,6 @@ function parseDiagnostics(raw: string): ParsedDiagnostic[] {
   return out;
 }
 
-const noLetCase = (name: string, body: string): CaseSpec => ({
-  name,
-  path: "games/demo/src/l.ts",
-  code: `export function f(xs: number[]): unknown { ${body} }\n`,
-  expectRule: "no-let",
-});
-
 function runBatch(cases: ReadonlyArray<CaseSpec>): void {
   const base = process.env.TMPDIR ?? join(homedir(), ".cache/ci-tmp/kairos-engine");
   mkdirSync(base, { recursive: true });
@@ -62,7 +55,7 @@ function runBatch(cases: ReadonlyArray<CaseSpec>): void {
       files.push(abs);
       fileMap.set(abs, c);
     }
-    const baseCfg = createKairosOxlintConfig({ pluginSpecifier: PLUGIN_ABS });
+    const baseCfg = createKairosOxlintConfig({ pluginSpecifier: PLUGIN_ABS, strict: true });
     const cfgPath = join(dir, ".oxlintrc.json");
     writeFileSync(
       cfgPath,
@@ -103,7 +96,7 @@ function runBatch(cases: ReadonlyArray<CaseSpec>): void {
   }
 }
 
-const SYS_DECL = `declare const System: { define(spec: { id: string; run: (view: {
+const SYS_DECL = `declare function defineSystem(spec: { id: string; run: (view: {
   id: string;
   intent: { kind: string };
   phaseAt(i: number): string;
@@ -116,7 +109,8 @@ const SYS_DECL = `declare const System: { define(spec: { id: string; run: (view:
   tags: { add(e: number, t: string): unknown };
   column(a: unknown, b?: unknown): unknown;
   read(f: unknown): unknown;
-}) => void }): unknown };\n`;
+}) => void }): unknown;
+declare function defineRoutine(spec: object, fn: (view: { id: string; read(f: unknown): unknown }) => void): unknown;\n`;
 
 describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", () => {
   test("no-nondeterministic-sim blocks Math, **, Date, Reflect, aliases, destructuring, Temporal.Now, Intl, locale methods in protocol/ & sim/", () => {
@@ -220,7 +214,7 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
     runBatch([
       // no-module-state-in-sim
       { name: "module var", path: "packages/kairos/src/sim/s.ts", code: "export var x = 1;\n", expectRule: "no-var" },
-      { name: "module let", path: "packages/kairos/src/sim/s.ts", code: "export let counter = 0;\n", expectRule: "no-let" },
+      { name: "prefer-const on unmutated let", path: "packages/kairos/src/sim/s.ts", code: "export function f(): number { let x = 1; return x; }\n", expectRule: "prefer-const" },
       { name: "satisfies Map", path: "packages/kairos/src/sim/s.ts", code: "export const m = new Map<string, number>() satisfies Map<string, number>;\n", expectRule: "no-module-state-in-sim" },
       { name: "new Array", path: "packages/kairos/src/sim/s.ts", code: "export const a = new Array<number>(4);\n", expectRule: "no-module-state-in-sim" },
       { name: "Int16Array", path: "packages/kairos/src/sim/s.ts", code: "export const b = new Int16Array(4);\n", expectRule: "no-module-state-in-sim" },
@@ -331,18 +325,30 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
     runBatch(cases);
   });
 
-  test("no-let: only a classic for header may declare let", () => {
+  test("prefer-const replaces no-let and permits real mutated local let while flagging unmutated let", () => {
     runBatch([
-      noLetCase("local let", "let n = 0; n += xs.length; return n;"),
-      noLetCase("uninitialised let", "let n: number; n = xs.length; return n;"),
-      noLetCase("for-of let", "for (let x of xs) { x += 1; if (x > 3) return x; } return 0;"),
-      noLetCase("let inside a for body", "for (let i = 0; i < 3; i += 1) { let j = i; j += 1; if (j > xs.length) return j; } return 0;"),
-      { name: "test files too", path: "games/demo/test/l.test.ts", code: "let n = 0;\nn += 1;\nexport const m = n;\n", expectRule: "no-let" },
-      {
-        name: "for headers pass",
-        path: "games/demo/src/ok_l.ts",
-        code: "export function f(next: Int32Array, head: number): number {\n  for (let cur = head, steps = 0; ; steps += 1) {\n    if (cur === -1) return steps;\n    cur = next[cur] ?? -1;\n  }\n}\n",
-      },
+      { name: "unmutated let triggers prefer-const", path: "games/demo/src/l.ts", code: "export function f(): number { let n = 1; return n; }\n", expectRule: "prefer-const" },
+      { name: "mutated local let passes", path: "games/demo/src/ok_l.ts", code: "export function f(xs: ReadonlyArray<number>): number { let sum = 0; for (const x of xs) sum += x; return sum; }\n" },
+    ]);
+  });
+
+  test("no-client-world-write blocks direct World mutations in src/client/** while allowing reads, step, possess, intents", () => {
+    runBatch([
+      { name: "world.write blocked in client", path: "games/demo/src/client/hud.ts", code: "export function f(world: { write(f: unknown): void }): void { world.write(1); }\n", expectRule: "no-client-world-write" },
+      { name: "world.commands.spawn blocked in client", path: "games/demo/src/client/hud.ts", code: 'export function f(world: { commands: { spawn(id: string): void } }): void { world.commands.spawn("a"); }\n', expectRule: "no-client-world-write" },
+      { name: "world.addTag blocked in client", path: "games/demo/src/client/hud.ts", code: 'export function f(world: { addTag(e: number, t: string): unknown }): void { void world.addTag(1, "x"); }\n', expectRule: "no-client-world-write" },
+      { name: "world.despawn blocked in client", path: "games/demo/src/client/hud.ts", code: "export function f(world: { despawn(e: number): void }): void { world.despawn(1); }\n", expectRule: "no-client-world-write" },
+      { name: "client reads + tilemap.attach + intents pass", path: "games/demo/src/client/ok_hud.ts", code: "export function f(world: { read(k: number): number; step(): void; stats: { get(e: number, s: string): number }; intents: { push(x: number): void } }, tilemap: { attach(r: number): void }): number { tilemap.attach(1); world.intents.push(1); world.step(); return world.read(1) + world.stats.get(1, 'hp'); }\n" },
+    ]);
+  });
+
+  test("sim/plugins isolation blocks all non-sim 10-entrypoint imports", () => {
+    runBatch([
+      { name: "sim -> kairos/three blocked", path: "games/demo/src/plugins/bad1.ts", code: 'import { makeStage } from "kairos/three";\nexport const x = makeStage;\n', expectRule: "no-restricted-imports" },
+      { name: "sim -> kairos/pixi blocked", path: "games/demo/src/plugins/bad2.ts", code: 'import { makeStage } from "kairos/pixi";\nexport const x = makeStage;\n', expectRule: "no-restricted-imports" },
+      { name: "sim -> kairos/client blocked", path: "games/demo/src/plugins/bad3.ts", code: 'import { makeInput } from "kairos/client";\nexport const x = makeInput;\n', expectRule: "no-restricted-imports" },
+      { name: "sim -> kairos/sound blocked", path: "games/demo/src/plugins/bad4.ts", code: 'import { makeSoundBank } from "kairos/sound";\nexport const x = makeSoundBank;\n', expectRule: "no-restricted-imports" },
+      { name: "sim -> kairos/net blocked", path: "games/demo/src/plugins/bad5.ts", code: 'import { makeHost } from "kairos/net";\nexport const x = makeHost;\n', expectRule: "no-restricted-imports" },
     ]);
   });
 
@@ -388,17 +394,16 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
       },
 
       // system-top-level
-      { name: "System.define inside fn", path: "games/demo/src/d.ts", code: `${SYS_DECL}export function factory(): unknown { return System.define({ id: "x", run() {} }); }\n`, expectRule: "system-top-level" },
-      { name: "computed System['define'] inside fn", path: "games/demo/src/d.ts", code: `${SYS_DECL}export function factory(): unknown { return System["define"]({ id: "x", run() {} }); }\n`, expectRule: "system-top-level" },
-      { name: "top-level System.define passes", path: "games/demo/src/ok_d.ts", code: `${SYS_DECL}export const s = System.define({ id: "x", run() {} });\n` },
+      { name: "defineSystem inside fn", path: "games/demo/src/d.ts", code: `${SYS_DECL}export function factory(): unknown { return defineSystem({ id: "x", run() {} }); }\n`, expectRule: "system-top-level" },
+      { name: "defineRoutine inside fn", path: "games/demo/src/d.ts", code: `${SYS_DECL}export function factory(): unknown { return defineRoutine({}, () => {}); }\n`, expectRule: "system-top-level" },
+      { name: "top-level defineSystem & defineRoutine pass", path: "games/demo/src/ok_d.ts", code: `${SYS_DECL}export const r = defineRoutine({}, () => {});\nexport const s = defineSystem({ id: "x", run() {} });\n` },
     ]);
   });
 
   test("no-alloc-in-system allows direct/nested view.* object literals and blocks all other allocations & closures", () => {
-    const wrapRun = (body: string): string => `${SYS_DECL}export const s = System.define({ id: "s", run(view): void {\n${body}\n} });\n`;
+    const wrapRun = (body: string): string => `${SYS_DECL}export const s = defineSystem({ id: "s", run(view): void {\n${body}\n} });\n`;
 
     runBatch([
-      // Allowed: direct & nested object literals on view.* member chains (method shorthand, inline arrow, inline fn, referenced fn, referenced const, arbitrary param names)
       {
         name: "view.* direct & nested object literals pass (method shorthand)",
         path: "games/demo/src/ok_alloc1.ts",
@@ -414,17 +419,17 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
       {
         name: "inline arrow & custom param name pass",
         path: "games/demo/src/ok_alloc2.ts",
-        code: `${SYS_DECL}export const s = System.define({ id: "s", run: (ctx) => { ctx.cues.emit({ point: { x: 0 } }); } });\n`,
+        code: `${SYS_DECL}export const s = defineSystem({ id: "s", run: (ctx) => { ctx.cues.emit({ point: { x: 0 } }); } });\n`,
       },
       {
         name: "referenced function declaration with custom param name passes",
         path: "games/demo/src/ok_alloc3.ts",
         code: [
           SYS_DECL,
-          'function stepSys(w: Parameters<Parameters<typeof System.define>[0]["run"]>[0]): void {',
+          'function stepSys(w: Parameters<Parameters<typeof defineSystem>[0]["run"]>[0]): void {',
           '  w.commands.spawn("drone", { x: 1, y: 2 });',
           "}",
-          'export const s = System.define({ id: "s", run: stepSys });',
+          'export const s = defineSystem({ id: "s", run: stepSys });',
         ].join("\n"),
       },
       {
@@ -432,10 +437,10 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
         path: "games/demo/src/ok_alloc4.ts",
         code: [
           SYS_DECL,
-          'const stepSys = (v: Parameters<Parameters<typeof System.define>[0]["run"]>[0]): void => {',
+          'const stepSys = (v: Parameters<Parameters<typeof defineSystem>[0]["run"]>[0]): void => {',
           '  void v.addTag(1, "fresh", { ticks: 3 });',
           "};",
-          'export const s = System.define({ id: "s", run: stepSys });',
+          'export const s = defineSystem({ id: "s", run: stepSys });',
         ].join("\n"),
       },
       {
@@ -444,11 +449,11 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
         code: "export function outside(): number[] { const o = { a: 1 }; return [o.a].map((x) => x + 1); }\n",
       },
 
-      // Forbidden allocations inside run()
+      // Forbidden allocations inside defineSystem / defineRoutine
       { name: "toSorted inside run", path: "games/demo/src/bad_alloc.ts", code: `declare const xs: number[];\n${wrapRun("void xs.toSorted();")}`, expectRule: "no-alloc-in-system" },
       { name: "Array() inside run", path: "games/demo/src/bad_alloc.ts", code: wrapRun("void Array(4);"), expectRule: "no-alloc-in-system" },
       { name: "new inside run", path: "games/demo/src/bad_alloc.ts", code: wrapRun("const m = new Map<number, number>(); void m;"), expectRule: "no-alloc-in-system" },
-      { name: "array literal inside run", path: "games/demo/src/bad_alloc.ts", code: wrapRun("const a = [1, 2]; void a;"), expectRule: "no-alloc-in-system" },
+      { name: "array literal inside defineRoutine", path: "games/demo/src/bad_alloc.ts", code: `${SYS_DECL}export const r = defineRoutine({}, () => { const a = [1, 2]; void a; });\n`, expectRule: "no-alloc-in-system" },
       { name: "array literal inside view.query arg", path: "games/demo/src/bad_alloc.ts", code: wrapRun("view.query({ all: [1] });"), expectRule: "no-alloc-in-system" },
       { name: "assigned object literal", path: "games/demo/src/bad_alloc.ts", code: wrapRun("const opts = { ticks: 5 }; void view.addTag(1, 'a', opts);"), expectRule: "no-alloc-in-system" },
       { name: "object literal to other function", path: "games/demo/src/bad_alloc.ts", code: `declare function helper(x: unknown): void;\n${wrapRun("helper({ a: 1 });")}`, expectRule: "no-alloc-in-system" },
@@ -467,25 +472,21 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
         path: "games/demo/src/bad_alloc.ts",
         code: [
           SYS_DECL,
-          'function stepFn(w: Parameters<Parameters<typeof System.define>[0]["run"]>[0]): void { const arr = [1, 2]; void w; void arr; }',
-          'export const s = System.define({ id: "s", run: stepFn });',
+          'function stepFn(w: Parameters<Parameters<typeof defineSystem>[0]["run"]>[0]): void { const arr = [1, 2]; void w; void arr; }',
+          'export const s = defineSystem({ id: "s", run: stepFn });',
         ].join("\n"),
-        expectRule: "no-alloc-in-system",
-      },
-      {
-        name: "computed System['define'] and ['run'] caught",
-        path: "games/demo/src/bad_alloc.ts",
-        code: `${SYS_DECL}export const s = System["define"]({ id: "s", [\`run\`](w): void { const o = { a: 1 }; void w; void o; } });\n`,
         expectRule: "no-alloc-in-system",
       },
     ]);
   });
 
-  test("no-content-id-in-system catches comparisons/switches/templates/satisfies while allowing protocol discriminants", () => {
-    const wrapRun = (body: string): string => `${SYS_DECL}export const s = System.define({ id: "s", run(w): void {\n${body}\n} });\n`;
+  test("no-content-id-in-system catches comparisons/switches in defineSystem, defineRoutine, AND helper functions inside src/plugins/**", () => {
+    const wrapRun = (body: string): string => `${SYS_DECL}export const s = defineSystem({ id: "s", run(w): void {\n${body}\n} });\n`;
 
     runBatch([
       { name: "string === inside run", path: "games/demo/src/sim/cid.ts", code: wrapRun('if (w.id === "slash") return;'), expectRule: "no-content-id-in-system" },
+      { name: "string === inside defineRoutine", path: "games/demo/src/sim/cid.ts", code: `${SYS_DECL}export const r = defineRoutine({}, (w) => { if (w.id === "slash") return; });\n`, expectRule: "no-content-id-in-system" },
+      { name: "string === inside helper in src/plugins/**", path: "games/demo/src/plugins/cid_helper.ts", code: 'export function pickDamage(id: string): number { return id === "fireball" ? 10 : 1; }\n', expectRule: "no-content-id-in-system" },
       { name: "template === inside run", path: "games/demo/src/sim/cid.ts", code: wrapRun("if (w.id === `slash`) return;"), expectRule: "no-content-id-in-system" },
       { name: "satisfies string === inside run", path: "games/demo/src/sim/cid.ts", code: wrapRun('if (w.id === ("slash" satisfies string)) return;'), expectRule: "no-content-id-in-system" },
       { name: "switch case string inside run", path: "games/demo/src/sim/cid.ts", code: wrapRun('switch (w.id) { case "slash": break; default: break; }'), expectRule: "no-content-id-in-system" },
@@ -495,8 +496,8 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
         path: "games/demo/src/sim/cid.ts",
         code: [
           SYS_DECL,
-          'function stepFn(w: Parameters<Parameters<typeof System.define>[0]["run"]>[0]): void { switch (w.id) { case "slash": break; default: break; } }',
-          'export const s = System.define({ id: "s", run: stepFn });',
+          'function stepFn(w: Parameters<Parameters<typeof defineSystem>[0]["run"]>[0]): void { switch (w.id) { case "slash": break; default: break; } }',
+          'export const s = defineSystem({ id: "s", run: stepFn });',
         ].join("\n"),
         expectRule: "no-content-id-in-system",
       },
@@ -525,19 +526,25 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
     ]);
   });
 
-  test("SystemView-typed helpers are inspected by no-alloc-in-system & no-content-id-in-system, and optional anti-bloat rules work via overrides", () => {
+  test("ViewFor-typed helpers and strict/data rules work cleanly", () => {
     runBatch([
       {
-        name: "SystemView helper allocation caught",
+        name: "ViewFor helper allocation caught",
         path: "games/demo/src/sim/helper_alloc.ts",
-        code: 'interface SystemView { readonly id: string }\nexport function helper(v: SystemView): void { const xs = [1, 2]; void v; void xs; }\n',
+        code: 'type ViewFor<T> = { readonly id: string; readonly ref?: T };\nexport function helper(v: ViewFor<unknown>): void { const xs = [1, 2]; void v; void xs; }\n',
         expectRule: "no-alloc-in-system",
       },
       {
-        name: "SystemView helper content-id comparison caught",
+        name: "ViewFor helper content-id comparison caught",
         path: "games/demo/src/sim/helper_cid.ts",
-        code: 'interface SystemView { readonly id: string }\nexport function helper(v: SystemView): void { if (v.id === "slash") return; }\n',
+        code: 'type ViewFor<T> = { readonly id: string; readonly ref?: T };\nexport function helper(v: ViewFor<unknown>): void { if (v.id === "slash") return; }\n',
         expectRule: "no-content-id-in-system",
+      },
+      {
+        name: "Effect inside defineRoutine caught",
+        path: "games/demo/src/sim/ef_routine.ts",
+        code: `${SYS_DECL}declare const Effect: { runSync(x: unknown): void };\nexport const r = defineRoutine({}, () => { Effect.runSync(1); });\n`,
+        expectRule: "no-effect-in-hot-loop",
       },
     ]);
 
@@ -551,7 +558,6 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
         JSON.stringify({
           jsPlugins: [{ name: "kairos", specifier: join(REPO_ROOT, "packages/oxlint/src/plugin.ts") }],
           rules: {
-            "kairos/no-boxed-let": "error",
             "kairos/no-window-index": "error",
             "kairos/no-cue-branch": "error",
             "kairos/data-is-declarative": "error",
@@ -564,12 +570,10 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
         badFile,
         [
           "export function fn(windows: ReadonlyArray<{ key: string }>, cue: string): number {",
-          "  const box = { n: 0 };",
-          "  box.n += 1;",
           '  const p = "windows.0.toTick";',
-          '  if (cue === "vfx.slash") return box.n + p.length;',
+          '  if (cue === "vfx.slash") return p.length;',
           "  for (let i = 0; i < windows.length; i += 1) { if (windows[0]?.key) return i; }",
-          "  return box.n;",
+          "  return 0;",
           "}",
         ].join("\n"),
         "utf8",
@@ -581,7 +585,6 @@ describe("@kairos/oxlint (all 12 rules + bypasses + false-positive coverage)", (
       });
       const diags = parseDiagnostics(new TextDecoder().decode(proc.stdout));
       const codes = new Set(diags.map((d) => d.code));
-      expect(codes.has("kairos(no-boxed-let)")).toBe(true);
       expect(codes.has("kairos(no-window-index)")).toBe(true);
       expect(codes.has("kairos(no-cue-branch)")).toBe(true);
       expect(codes.has("kairos(data-is-declarative)")).toBe(true);

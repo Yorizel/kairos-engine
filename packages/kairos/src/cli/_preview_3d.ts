@@ -1,15 +1,16 @@
-// Internal 3D Dawn contact-sheet renderer (`model` 4-view + height ruler + 64px silhouette, `anim` strip with per-bone & loop-seam metrics, `vfx` dark/light strip with custom textures).
+// Internal 3D Dawn contact-sheet renderer (`model` 4-view + height ruler + 64px silhouette, `anim` strip reusing `measureClipJoints`, `vfx` dark/light strip).
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Predicate } from "effect";
 import {
-  AnimationMixer, Bone, Box3, BufferGeometry, Color, Float32BufferAttribute, LineBasicMaterial,
-  LineSegments, MeshBasicMaterial, PerspectiveCamera, Quaternion, Scene, Vector3, type Object3D, type Texture,
+  AnimationMixer, Box3, BufferGeometry, Color, Float32BufferAttribute, LineBasicMaterial,
+  LineSegments, MeshBasicMaterial, PerspectiveCamera, Scene, Vector3, type Object3D, type Texture,
 } from "three/webgpu";
 import { makeLightRig } from "../client/light.ts";
-import { createKairosRenderer } from "../client/renderer.ts";
+import { makeRenderer } from "../client/renderer.ts";
 import { makeVfx, type VfxOp } from "../client/vfx.ts";
+import { measureClipJoints } from "../testing/scene.ts";
 import { awaitNextFrame, encodePng, openDawnHost } from "./_dawn.ts";
 import { loadGlbHeadless } from "./_glb.ts";
 
@@ -67,7 +68,7 @@ function frameSubject(obj: Object3D): { readonly center: Vector3; readonly radiu
 }
 
 function renderVfxStrip(
-  ctx: { readonly r: Awaited<ReturnType<typeof createKairosRenderer>>["renderer"]; readonly scene: Scene; readonly cam: PerspectiveCamera },
+  ctx: { readonly r: Awaited<ReturnType<typeof makeRenderer>>["renderer"]; readonly scene: Scene; readonly cam: PerspectiveCamera },
   ops: ReadonlyArray<VfxOp>,
   frames: number,
   textures: Readonly<Record<string, Texture>> | undefined,
@@ -96,39 +97,8 @@ function renderVfxStrip(
   return `[kairos preview vfx] frames=${String(frames)} maxLife=${maxLife.toFixed(2)}s liveEnd=${String(liveEnd)}`;
 }
 
-interface BonePoseSample { readonly pos: Vector3; readonly quat: Quaternion }
-
-function sampleBoneWorldPoses(bones: ReadonlyArray<Object3D>): ReadonlyArray<BonePoseSample> {
-  return bones.map((b) => ({ pos: b.getWorldPosition(new Vector3()), quat: b.getWorldQuaternion(new Quaternion()) }));
-}
-
-function maxBoneDelta(prev: ReadonlyArray<BonePoseSample>, cur: ReadonlyArray<BonePoseSample>): { readonly dist: number; readonly angle: number } {
-  const m = { dist: 0, angle: 0 };
-  for (let b = 0; b < cur.length; b += 1) {
-    const a = prev[b]; const c = cur[b];
-    if (a === undefined || c === undefined) continue;
-    m.dist = Math.max(m.dist, c.pos.distanceTo(a.pos));
-    m.angle = Math.max(m.angle, c.quat.angleTo(a.quat));
-  }
-  return m;
-}
-
-function computeAnimMetrics(samples: ReadonlyArray<ReadonlyArray<BonePoseSample>>) {
-  const m = { maxStep: 0, maxAngle: 0 };
-  for (let f = 1; f < samples.length; f += 1) {
-    const prev = samples[f - 1]; const cur = samples[f];
-    if (prev === undefined || cur === undefined) continue;
-    const d = maxBoneDelta(prev, cur);
-    m.maxStep = Math.max(m.maxStep, d.dist);
-    m.maxAngle = Math.max(m.maxAngle, d.angle);
-  }
-  const first = samples[0]; const last = samples[samples.length - 1];
-  const seam = first !== undefined && last !== undefined ? maxBoneDelta(first, last) : { dist: 0, angle: 0 };
-  return { maxStep: m.maxStep, maxAngle: m.maxAngle, seam: seam.dist, seamAngle: seam.angle };
-}
-
 async function renderAnimStrip(
-  ctx: { readonly r: Awaited<ReturnType<typeof createKairosRenderer>>["renderer"]; readonly scene: Scene; readonly cam: PerspectiveCamera },
+  ctx: { readonly r: Awaited<ReturnType<typeof makeRenderer>>["renderer"]; readonly scene: Scene; readonly cam: PerspectiveCamera },
   obj: Object3D,
   clipName: string,
   frames: number,
@@ -138,9 +108,8 @@ async function renderAnimStrip(
   const dist = radius * 2.8;
   const clip = obj.animations.find((a) => a.name === clipName);
   if (clip === undefined) throw new RangeError(`Unknown clip "${clipName}". Available: [${obj.animations.map((a) => a.name).join(", ")}]`);
-  const tracked: Object3D[] = [];
-  obj.traverse((n) => { if (n instanceof Bone) tracked.push(n); });
-  if (tracked.length === 0) tracked.push(obj);
+  // Reuse the single canonical animation measurer from testing/scene.ts!
+  const metrics = measureClipJoints(obj, clip, { frames });
 
   const mixer = new AnimationMixer(obj);
   const action = mixer.clipAction(clip);
@@ -149,22 +118,20 @@ async function renderAnimStrip(
   cam.position.set(center.x + dist * 0.65, center.y + radius * 0.35, center.z + dist * 0.75);
   cam.lookAt(center);
   const dt = clip.duration / Math.max(1, frames - 1);
-  const samples: Array<ReadonlyArray<BonePoseSample>> = [];
   const renderCell = async (i: number): Promise<void> => {
     action.time = Math.min(clip.duration, i * dt);
     mixer.update(0);
     obj.updateMatrixWorld(true);
-    samples.push(sampleBoneWorldPoses(tracked));
     await awaitNextFrame();
     r.setViewport(i * 256, 0, 256, 256); r.setScissor(i * 256, 0, 256, 256); r.setScissorTest(true);
     r.clear(); r.render(scene, cam);
   };
   await Array.from({ length: frames }, (_, i) => i).reduce<Promise<void>>((chain, i) => chain.then(() => renderCell(i)), Promise.resolve());
-  const { maxStep, maxAngle, seam, seamAngle } = computeAnimMetrics(samples);
-  return `[kairos preview anim] clip="${clipName}" dur=${clip.duration.toFixed(2)}s bones=${String(tracked.length)} maxBoneStep=${maxStep.toFixed(3)}m maxBoneRot=${maxAngle.toFixed(3)}rad loopSeam=${seam.toFixed(3)}m/${seamAngle.toFixed(3)}rad`;
+  const boneCount = Object.keys(metrics.joints).length;
+  return `[kairos preview anim] clip="${clipName}" dur=${clip.duration.toFixed(2)}s bones=${String(boneCount)} maxBoneStep=${metrics.maxStepDist.toFixed(3)}m maxBoneRot=${metrics.maxAngleDeltaRad.toFixed(3)}rad loopSeam=${metrics.seamDist.toFixed(3)}m/${metrics.seamAngleRad.toFixed(3)}rad`;
 }
 
-function renderModelSheet(r: Awaited<ReturnType<typeof createKairosRenderer>>["renderer"], scene: Scene, cam: PerspectiveCamera, obj: Object3D, outPath: string): string {
+function renderModelSheet(r: Awaited<ReturnType<typeof makeRenderer>>["renderer"], scene: Scene, cam: PerspectiveCamera, obj: Object3D, outPath: string): string {
   const { center, radius, maxY } = frameSubject(obj);
   const dist = radius * 2.8;
   const ruler = makeHeightRuler(maxY, center.x - radius * 0.85);
@@ -210,7 +177,7 @@ export async function runPreview3d(req: Preview3dRequest): Promise<string> {
   const width = req.clip !== undefined || req.cue !== undefined ? req.frames * 256 : 1024;
   const height = req.clip !== undefined || req.cue !== undefined ? 256 : 1024;
   const host = await openDawnHost(req.file, width, height);
-  const kr = await createKairosRenderer({ canvas: host.canvas, device: host.device, width, height, drs: false, fxaa: false });
+  const kr = await makeRenderer({ canvas: host.canvas, device: host.device, width, height, drs: false, fxaa: false });
   const r = kr.renderer;
   try {
     const scene = new Scene();

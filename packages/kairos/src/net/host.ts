@@ -82,7 +82,7 @@ function drainPeerInboxFifo(seat: PeerSeat, tick: SimTick, limit: number, nextSe
   seat.inbox.splice(0, takeCount);
 }
 
-export function makeNetHost(options: NetHostOptions): NetHost {
+export function makeHost(options: NetHostOptions): NetHost {
   const maxPeers = Math.max(1, Math.min(64, Math.floor(options.maxPeers ?? 8)));
   const hashEvery = Math.max(0, Math.floor(options.hashEvery ?? 60));
   const peerTimeoutTicks = Math.max(0, Math.floor(options.peerTimeoutTicks ?? 0));

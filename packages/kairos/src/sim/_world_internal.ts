@@ -1,50 +1,80 @@
-// Internal World helpers (not publicly exported in package.json): private Symbol setSystems bridge for testing/shuffle,
+// Internal World helpers (not publicly exported): private Symbol bridges for shuffleSchedule & profileSystems,
 // declarative PluginInputBindings (holds/axes), and scoped SystemView facade builders.
 
 import { entityId, type ControllerId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixString, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
 import type { SavedHoldEntry } from "../protocol/state.ts";
-import type { ActionDef, ActionRuntime } from "./actions.ts";
-import type { SimClock } from "./clock.ts";
 import type { CueQueue } from "./_cues.ts";
 import type { WindowEventBuffer } from "./_window_leases.ts";
-import type { EcsStore } from "./_world_ecs.ts";
-import { findEcsSingleton, hasEcsComponent, requireColumnEntry, runEcsQuery } from "./_world_ecs.ts";
-import { denseSlot, type ComponentShape, type DenseSlot, type FieldHandle, type ReadonlyNumericColumn, type TableKey, type WriteNumericColumn } from "./columns.ts";
+import { findEcsSingleton, hasEcsComponent, requireColumnEntry, runEcsQuery, type EcsStore } from "./_world_ecs.ts";
+import type { ActionDef, ActionRuntime } from "./actions.ts";
+import type { SimClock } from "./clock.ts";
+import {
+  denseSlot,
+  type CatalogKey,
+  type ComponentShape,
+  type DenseSlot,
+  type FieldHandle,
+  type ReadonlyNumericColumn,
+  type TableKey,
+  type WriteNumericColumn,
+} from "./columns.ts";
 import type { EffectOp } from "./effects.ts";
 import type { EventDef, EventStore, EventView } from "./events.ts";
 import type { IntentScheduler } from "./intents.ts";
-import type { AxisInputRule, HoldInputRule } from "./plugin.ts";
+import type { AxisInputRule, HoldInputRule, RestoreWorldView } from "./plugin.ts";
 import type { CommandQueue } from "./prefab.ts";
 import type { ContactFilter, ContactView, SpatialIndex } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
 import type {
-  SystemActionsView, SystemClockView, SystemCommandsView, SystemCuesView, SystemDef,
-  SystemIntentsView, SystemSpatialView, SystemStatsView, SystemTagsView, SystemView, TickIntentView,
+  CueAtOptions,
+  SystemActionsView,
+  SystemClockView,
+  SystemCommandsView,
+  SystemDef,
+  SystemIntentsView,
+  SystemSpatialView,
+  SystemStatsView,
+  SystemTagsView,
+  SystemView,
+  TickIntentView,
 } from "./system.ts";
 import type { RefTagSet, TagGraph } from "./tags.ts";
 
-const SET_SYSTEMS_SYM: unique symbol = Symbol("kairos.internal.setSystems");
+const SET_GROUPS_SYM: unique symbol = Symbol("kairos.internal.setScheduleGroups");
+const PROFILE_HOOK_SYM: unique symbol = Symbol("kairos.internal.profileHook");
 
-export interface InternalSystemsHost {
-  readonly [SET_SYSTEMS_SYM]: (ordered: ReadonlyArray<SystemDef>) => void;
+export type SystemTimingHook = (sysId: string, run: () => void) => void;
+
+export interface InternalWorldHooks {
+  readonly [SET_GROUPS_SYM]: (groups: ReadonlyArray<ReadonlyArray<SystemDef>>) => void;
+  readonly [PROFILE_HOOK_SYM]: (hook: SystemTimingHook | undefined) => void;
 }
 
-export function attachInternalSystemSetter<T extends object>(
+export function attachInternalWorldHooks<T extends object>(
   target: T,
-  setter: (ordered: ReadonlyArray<SystemDef>) => void,
+  hooks: {
+    readonly setGroups: (groups: ReadonlyArray<ReadonlyArray<SystemDef>>) => void;
+    readonly setProfiler: (hook: SystemTimingHook | undefined) => void;
+  },
 ): T {
-  Object.defineProperty(target, SET_SYSTEMS_SYM, { value: setter, enumerable: false, configurable: false, writable: false });
+  Object.defineProperty(target, SET_GROUPS_SYM, { value: hooks.setGroups, enumerable: false, configurable: false, writable: false });
+  Object.defineProperty(target, PROFILE_HOOK_SYM, { value: hooks.setProfiler, enumerable: false, configurable: false, writable: false });
   return target;
 }
 
-function hasSystemSetter(obj: object): obj is InternalSystemsHost {
-  return SET_SYSTEMS_SYM in obj;
+function hasInternalHooks(obj: object): obj is InternalWorldHooks {
+  return SET_GROUPS_SYM in obj && PROFILE_HOOK_SYM in obj;
 }
 
-export function internalSetWorldSystems(world: object, ordered: ReadonlyArray<SystemDef>): void {
-  if (!hasSystemSetter(world)) throw new RangeError("Unknown World instance in internalSetWorldSystems");
-  world[SET_SYSTEMS_SYM](ordered);
+export function internalSetWorldGroups(world: object, groups: ReadonlyArray<ReadonlyArray<SystemDef>>): void {
+  if (!hasInternalHooks(world)) throw new RangeError("Unknown World instance in internalSetWorldGroups");
+  world[SET_GROUPS_SYM](groups);
+}
+
+export function internalSetWorldProfiler(world: object, hook: SystemTimingHook | undefined): void {
+  if (!hasInternalHooks(world)) throw new RangeError("Unknown World instance in internalSetWorldProfiler");
+  world[PROFILE_HOOK_SYM](hook);
 }
 
 export interface CompiledInputs {
@@ -152,27 +182,28 @@ export function makeHoldTracker(): HoldTracker {
       for (const item of entries) active.set(holdKey(item.controller, item.key, item.bit), { ...item });
     },
     hashState(h, tags): number {
-      const acc = { sum: 0, count: 0 };
+      let sum = 0;
+      let count = 0;
       for (const item of active.values()) {
         if (!tags.isGenerationCurrent(item.entity, item.bit, item.gen)) continue;
-        acc.count += 1;
+        count += 1;
         const itemH = fnvMixU32(
           fnvMixU32(fnvMixString(fnvMixU32(FNV_OFFSET_BASIS, item.controller), item.key), item.entity),
           item.bit,
         );
-        acc.sum = mixUnordered(acc.sum, itemH);
+        sum = mixUnordered(sum, itemH);
       }
-      return fnvMixU32(fnvMixU32(h, acc.count), acc.sum);
+      return fnvMixU32(fnvMixU32(h, count), sum);
     },
   };
 }
 
 export interface AccessScope {
   readonly sysId: string;
-  readonly phase: number;
-  readonly ownsSet: ReadonlySet<string>;
+  readonly stepIndex: number;
+  readonly writesSet: ReadonlySet<string>;
   readonly readsSet: ReadonlySet<string>;
-  readonly ownsEventsSet: ReadonlySet<string>;
+  readonly writesEventsSet: ReadonlySet<string>;
   readonly readsEventsSet: ReadonlySet<string>;
 }
 
@@ -182,7 +213,7 @@ export interface SharedSystemFacades {
   readonly stats: SystemStatsView;
   readonly intents: SystemIntentsView;
   readonly commands: SystemCommandsView;
-  readonly cues: SystemCuesView;
+  readonly spatial: SystemSpatialView;
 }
 
 export interface ScopedViewHost {
@@ -206,8 +237,10 @@ export interface ScopedViewHost {
   readonly checkEffects: (effects: ReadonlyArray<EffectOp>, scope: AccessScope) => void;
   readonly applyEffects: (source: EntityId, target: EntityId, effects: ReadonlyArray<EffectOp>, extraTags: ReadonlyArray<string> | undefined, scope: AccessScope) => void;
   readonly emitWindowContacts: (entity: EntityId, windowIndex: number, mask: number, filter: ContactFilter | undefined, scope: AccessScope) => ContactView;
+  readonly emitCue: (id: string, at: CueAtOptions | undefined, scope: AccessScope) => void;
   readonly readLiveRef: (field: FieldHandle<string, "entity">, slot: DenseSlot) => EntityId | 0;
   readonly lookupTable: <T>(key: TableKey<T>) => Readonly<T>;
+  readonly lookupCatalog: <T>(key: CatalogKey<T>) => Readonly<Record<string, Readonly<T>>>;
   readonly requireTransformRead: (sysId: string, readsSet: ReadonlySet<string>) => void;
 }
 
@@ -225,7 +258,10 @@ export function makeSharedSystemFacades(w: ScopedViewHost): SharedSystemFacades 
       matches: (entity, query) => w.tags.matches(entity, query),
       count: (entity, tag) => w.tags.count(entity, tag),
     },
-    stats: { get: (entity, stat) => w.stats.get(entity, stat) },
+    stats: {
+      get: (entity, stat) => w.stats.get(entity, stat),
+      base: (entity, stat) => w.stats.base(entity, stat),
+    },
     intents: {
       possession: {
         entityOf: (controller) => w.intents.possession.entityOf(controller),
@@ -241,21 +277,12 @@ export function makeSharedSystemFacades(w: ScopedViewHost): SharedSystemFacades 
       addTag: (entity, tag, opts) => { w.commands.addTag(entity, tag, opts); },
       removeTag: (entity, tag) => { w.commands.removeTag(entity, tag); },
       setProfile: (entity, profile) => { w.commands.setProfile(entity, profile); },
+      setStatBase: (entity, stat, value) => { w.commands.setStatBase(entity, stat, value); },
+      setModifiers: (entity, owner, mods) => { w.commands.setModifiers(entity, owner, mods); },
     },
-    cues: {
-      get count(): number { return w.cues.count; },
-      emit: (spec) => { w.cues.emit(spec); },
-      emitContactAt: (binding, source, contacts, contactIndex, key) => { w.cues.emitContactAt(binding, source, contacts, contactIndex, key); },
-      cueIdAt: (index) => w.cues.cueIdAt(index),
-      sourceAt: (index) => w.cues.sourceAt(index),
-      targetAt: (index) => w.cues.targetAt(index),
+    spatial: {
+      layersOf: (entity) => w.spatial.layersOf(entity),
     },
-  };
-}
-
-function makeScopedSpatial(w: ScopedViewHost): SystemSpatialView {
-  return {
-    phaseOf: (entity) => w.spatial.phaseOf(entity),
   };
 }
 
@@ -285,29 +312,54 @@ export function lookupTable<T>(token: object, key: TableKey<T>): Readonly<T> {
   return found;
 }
 
+const EMPTY_CATALOG: Readonly<Record<string, never>> = Object.freeze({});
+
+export function lookupCatalog<T>(token: object, key: CatalogKey<T>): Readonly<Record<string, Readonly<T>>> {
+  return key.readFrom(token) ?? EMPTY_CATALOG;
+}
+
 export function requireTransformRead(sysId: string, readsSet: ReadonlySet<string>, transformFields: ReadonlyArray<FieldHandle>): void {
   for (const field of transformFields) {
     if (!readsSet.has(field.key)) {
-      throw new RangeError(`System "${sysId}" must declare "${field.key}" in reads/owns to perform spatial reads`);
+      throw new RangeError(`System "${sysId}" must declare "${field.key}" in reads/writes to perform spatial reads`);
     }
   }
 }
 
+export function makeRestoreWorldView(w: RestoreWorldView): RestoreWorldView {
+  return {
+    clock: { tick: w.clock.tick, fixedDt: w.clock.fixedDt, seed: w.clock.seed },
+    tags: w.tags,
+    stats: w.stats,
+    get entityCount(): number { return w.entityCount; },
+    query: (spec) => w.query(spec),
+    read: (field) => w.read(field),
+    get: (entity, field) => w.get(entity, field),
+    ref: (field, slot) => w.ref(field, slot),
+    single: (comp) => w.single(comp),
+    table: (key) => w.table(key),
+    catalog: (key) => w.catalog(key),
+    slotOf: (entity) => w.slotOf(entity),
+    entityAt: (slot) => w.entityAt(slot),
+    isAlive: (entity) => w.isAlive(entity),
+    has: (entity, comp) => w.has(entity, comp),
+  };
+}
+
 export function makeScopedSystemView(w: ScopedViewHost, sys: SystemDef, scope: AccessScope, shared: SharedSystemFacades): SystemView {
-  const { ownsSet, readsSet, ownsEventsSet, readsEventsSet } = scope;
-  const scopedSpatial = makeScopedSpatial(w);
+  const { writesSet, readsSet, writesEventsSet, readsEventsSet } = scope;
   const scopedActions = makeScopedActions(w, scope);
   return {
-    clock: shared.clock, spatial: scopedSpatial, tags: shared.tags, tagGraph: w.tagGraph,
+    clock: shared.clock, spatial: shared.spatial, tags: shared.tags, tagGraph: w.tagGraph,
     stats: shared.stats, actions: scopedActions, intents: shared.intents, commands: shared.commands,
-    windowEvents: w.winBuf.view, tickIntents: w.intentBuf.view, cues: shared.cues,
+    windowEvents: w.winBuf.view, tickIntents: w.intentBuf.view,
     get entityCount(): number { return w.store.count; },
     read(field): ReadonlyNumericColumn {
       if (!readsSet.has(field.key)) throw new RangeError(`System "${sys.id}" cannot read undeclared field "${field.key}"`);
       return requireColumnEntry(w.store, field).readView;
     },
     write(field): WriteNumericColumn {
-      if (!ownsSet.has(field.key)) throw new RangeError(`System "${sys.id}" cannot write undeclared field "${field.key}"`);
+      if (!writesSet.has(field.key)) throw new RangeError(`System "${sys.id}" cannot write undeclared field "${field.key}"`);
       return requireColumnEntry(w.store, field).writeView;
     },
     ref(field, slot): EntityId | 0 {
@@ -316,14 +368,16 @@ export function makeScopedSystemView(w: ScopedViewHost, sys: SystemDef, scope: A
     },
     single: (comp) => findEcsSingleton(w.store, comp),
     emit(event, payload): void {
-      if (!ownsEventsSet.has(event.name)) throw new RangeError(`System "${sys.id}" cannot emit undeclared event "${event.name}"`);
-      w.events.emit(event, payload, scope.phase);
+      if (!writesEventsSet.has(event.name)) throw new RangeError(`System "${sys.id}" cannot emit undeclared event "${event.name}"`);
+      w.events.emit(event, payload, scope.stepIndex);
     },
     events<Name extends string, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape> {
       if (!readsEventsSet.has(event.name)) throw new RangeError(`System "${sys.id}" cannot read undeclared event "${event.name}"`);
       return w.events.read(event);
     },
     table: (key) => w.lookupTable(key),
+    catalog: (key) => w.lookupCatalog(key),
+    cue(id, at): void { w.emitCue(id, at, scope); },
     query: (spec) => runEcsQuery(w.store, spec),
     slotOf(entity): DenseSlot | undefined {
       const slot = w.store.slotByEntity.get(entity);

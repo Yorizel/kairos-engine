@@ -29,6 +29,7 @@ import type { EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import { Transform, type AnyComponentDef } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
+import type { CueContext } from "./cues.ts";
 import { makeClientRng } from "./_rng.ts";
 import { makeRibbon, type VfxRibbon, type VfxRibbonSpec } from "./_vfx_ribbon.ts";
 import { getBuiltinVfxTextures } from "./_vfx_textures.ts";
@@ -120,8 +121,19 @@ export interface VfxTrailRule {
   readonly component?: AnyComponentDef;
   readonly everySec: number;
   readonly yOffset?: number;
+  /** Optional ground height probe `(worldX, worldZ) => worldY` pinning emitted trail particles to terrain + `yOffset`. */
+  readonly groundAt?: (x: number, z: number) => number;
   readonly ops: ReadonlyArray<VfxOp>;
   readonly tint?: number | ((world: World, entity: EntityId) => number);
+}
+
+export interface VfxCueSpec {
+  readonly ops: ReadonlyArray<VfxOp>;
+  readonly tint?: number;
+}
+
+export interface VfxCues {
+  readonly vfx: (spec: VfxCueSpec, ctx: CueContext) => void;
 }
 
 export interface VfxOptions {
@@ -129,7 +141,7 @@ export interface VfxOptions {
   readonly textures?: Readonly<Record<string, Texture>>;
   readonly shapes?: Readonly<Record<string, BufferGeometry>>;
   readonly capacityPerBatch?: number;
-  /** Fixed PointLight pool size (default 2 for Intel UHD 620 / low-end GPU efficiency). */
+  /** Fixed PointLight pool size (default 2 for low-end GPU efficiency). */
   readonly maxLights?: number;
   /** Optional floating origin subtracted from ECS Transform positions inside `stepTrails`. */
   readonly origin?: Vec3;
@@ -137,15 +149,14 @@ export interface VfxOptions {
 }
 
 export interface VfxSystem {
+  readonly cues: VfxCues;
   play(ops: ReadonlyArray<VfxOp>, at: VfxAt): void;
   step(dtSec: number, camera: Camera): void;
   stepTrails(world: World, dtSec: number, rules: ReadonlyArray<VfxTrailRule>): void;
-  /** Shifts all live particles, attractors, ribbons, and VFX PointLights by `(dx, dy, dz)` when a floating origin rebases. */
-  shiftOrigin(dx: number, dy: number, dz: number): void;
   ribbon(spec: VfxRibbonSpec): VfxRibbon;
   warm(renderer: Partial<Pick<WebGPURenderer, "compileAsync">>, scene: Scene, camera: Camera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
   readonly live: number;
-  /** Deterministically resets the internal VFX RNG to `seed ?? initialSeed` (for Studio Time-Travel scrubbing). */
+  /** Deterministically resets the internal VFX RNG to `seed ?? initialSeed`. */
   resetRng(seed?: number): void;
   /** Full deterministic reset: clears particles/ribbons/lights/trailTimers, resets RNG & canonical batch iteration order. */
   reset(seed?: number): void;
@@ -591,6 +602,21 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     return { ox: options.origin?.x ?? 0, oy: options.origin?.y ?? 0, oz: options.origin?.z ?? 0 };
   }
 
+  function fireTrailAt(
+    world: World,
+    rule: VfxTrailRule,
+    target: { readonly ent: EntityId; readonly slot: ReturnType<ReturnType<World["query"]>["slotAt"]>; readonly fires: number },
+    cols: { readonly x: ReturnType<World["read"]>; readonly y: ReturnType<World["read"]>; readonly z: ReturnType<World["read"]>; readonly yaw: ReturnType<World["read"]> },
+  ): void {
+    const { ox, oy, oz } = trailOrigin();
+    const wx = cols.x.get(target.slot);
+    const wz = cols.z.get(target.slot);
+    const wy = rule.groundAt !== undefined ? rule.groundAt(wx, wz) : cols.y.get(target.slot);
+    const tint = typeof rule.tint === "function" ? rule.tint(world, target.ent) : (rule.tint ?? 0xffffff);
+    const at = { x: wx - ox, y: wy - oy + (rule.yOffset ?? 0), z: wz - oz, yaw: cols.yaw.get(target.slot), tint };
+    for (let f = 0; f < target.fires; f += 1) playOps(rule.ops, at);
+  }
+
   function stepOneTrailRule(
     world: World,
     dt: number,
@@ -603,8 +629,6 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     const perEntity = existingMap ?? new Map<EntityId, number>();
     if (existingMap === undefined) trailTimers.map.set(rule, perEntity);
     const activeEntities = new Set<EntityId>();
-    const { ox, oy, oz } = trailOrigin();
-    const yOff = rule.yOffset ?? 0;
     const q = world.query({ all: rule.component === undefined ? [Transform] : [Transform, rule.component] });
     for (let i = 0; i < q.count; i += 1) {
       const ent = q.entityAt(i);
@@ -614,10 +638,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       const fires = Math.min(8, Math.floor(next / rule.everySec));
       if (fires === 0) { perEntity.set(ent, next); continue; }
       perEntity.set(ent, next - Math.floor(next / rule.everySec) * rule.everySec);
-      const s = q.slotAt(i);
-      const tint = typeof rule.tint === "function" ? rule.tint(world, ent) : (rule.tint ?? 0xffffff);
-      const at = { x: cols.x.get(s) - ox, y: cols.y.get(s) - oy + yOff, z: cols.z.get(s) - oz, yaw: cols.yaw.get(s), tint };
-      for (let f = 0; f < fires; f += 1) playOps(rule.ops, at);
+      fireTrailAt(world, rule, { ent, slot: q.slotAt(i), fires }, cols);
     }
     for (const ent of Array.from(perEntity.keys())) {
       if (!activeEntities.has(ent)) perEntity.delete(ent);
@@ -625,6 +646,18 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   }
 
   return {
+    cues: {
+      vfx(spec, ctx): void {
+        playOps(spec.ops, {
+          x: ctx.point.x,
+          y: ctx.point.y,
+          z: ctx.point.z,
+          normal: ctx.normal,
+          ...(ctx.sourceYaw === undefined ? {} : { yaw: ctx.sourceYaw }),
+          ...(spec.tint === undefined ? {} : { tint: spec.tint }),
+        });
+      },
+    },
     play: playOps,
     step(dtSec, camera): void {
       const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
@@ -646,28 +679,6 @@ export function makeVfx(options: VfxOptions): VfxSystem {
       if (dt <= 0 || rules.length === 0) return;
       const cols = { x: world.read(Transform.fields.x), y: world.read(Transform.fields.y), z: world.read(Transform.fields.z), yaw: world.read(Transform.fields.yaw) };
       for (const rule of rules) stepOneTrailRule(world, dt, rule, cols);
-    },
-    shiftOrigin(dx, dy, dz): void {
-      if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) return;
-      const shiftedForces = new Set<ResolvedForce>();
-      const shiftForces = (forces: ReadonlyArray<ResolvedForce> | undefined): void => {
-        for (const f of forces ?? []) {
-          if (shiftedForces.has(f)) continue;
-          shiftedForces.add(f);
-          f.x += dx; f.y += dy; f.z += dz;
-        }
-      };
-      for (const batch of batches.values()) {
-        for (const p of batch.live) {
-          p.x += dx; p.y += dy; p.z += dz;
-          if (p.floor !== undefined) p.floor += dy;
-          shiftForces(p.forces);
-        }
-      }
-      for (const r of ribbons) r.shiftOrigin(dx, dy, dz);
-      for (const slot of lights) {
-        slot.light.position.x += dx; slot.light.position.y += dy; slot.light.position.z += dz;
-      }
     },
     ribbon(spec): VfxRibbon {
       const r = makeRibbon(options.scene, spec, (dropped) => { ribbons.delete(dropped); });

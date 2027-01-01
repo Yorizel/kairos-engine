@@ -1,4 +1,4 @@
-// kairos/sim/stats — StatGraph DAG (_dag + reachability), discriminated StatModifier, O(V+E+|mods|) store + explain + full hashState.
+// kairos/sim/stats — StatGraph DAG (_dag + reachability), discriminated StatModifier, O(V+E+|mods|) store + base + owner-sorted setModifiers + explain + full hashState.
 
 import type { EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
@@ -40,9 +40,11 @@ export interface StatStore {
   ensure(entity: EntityId): void;
   remove(entity: EntityId): void;
   setBase(entity: EntityId, stat: string, value: number): void;
+  base(entity: EntityId, stat: string): number;
   validateModifier(modifier: StatModifier): void;
-  /** `owner` groups modifiers for `removeModifiers`; negative owners belong to the World. */
+  /** `owner` groups modifiers for `removeModifiers` / `setModifiers`; negative owners belong to the World. */
   addModifier(entity: EntityId, modifier: StatModifier, owner?: number): void;
+  setModifiers(entity: EntityId, owner: number, modifiers: ReadonlyArray<StatModifier>): void;
   removeModifiers(entity: EntityId, owner: number): void;
   addConversion(conversion: Conversion): void;
   get(entity: EntityId, stat: string): number;
@@ -105,16 +107,55 @@ function resolveValidatedModifier(
   return { statIdx, toIdx };
 }
 
+/** Inserts a compiled modifier keeping `list` sorted by `owner` ascending (FIFO within the same owner) so setModifiers never alters hash/float order! */
+function insertModifierOrdered(list: CompiledModifier[], mod: CompiledModifier): void {
+  let pos = list.length;
+  while (pos > 0 && (list[pos - 1]?.owner ?? Number.MIN_SAFE_INTEGER) > mod.owner) pos -= 1;
+  list.splice(pos, 0, mod);
+}
+
 function removeModsOf(state: EntityStats, owner: number): boolean {
-  const removed = { any: false };
+  let removed = false;
   for (const list of state.modsByStat) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       if (list[i]?.owner !== owner) continue;
       list.splice(i, 1);
-      removed.any = true;
+      removed = true;
     }
   }
-  return removed.any;
+  return removed;
+}
+
+function modsEqualForStat(list: ReadonlyArray<CompiledModifier>, owner: number, want: ReadonlyArray<CompiledModifier>): boolean {
+  let k = 0;
+  for (const m of list) {
+    if (m.owner !== owner) continue;
+    const w = want[k];
+    if (w === undefined || m.source !== w.source || m.kind !== w.kind || m.toIdx !== w.toIdx || m.value !== w.value) return false;
+    k += 1;
+  }
+  return k === want.length;
+}
+
+function sameOwnerMods(state: EntityStats, owner: number, next: ReadonlyArray<CompiledModifier>): boolean {
+  let existingCount = 0;
+  for (const list of state.modsByStat) {
+    for (const m of list) {
+      if (m.owner === owner) existingCount += 1;
+    }
+  }
+  if (existingCount !== next.length) return false;
+  if (next.length === 0) return true;
+  const byStat = new Map<number, CompiledModifier[]>();
+  for (const m of next) {
+    const arr = byStat.get(m.statIdx);
+    if (arr === undefined) byStat.set(m.statIdx, [m]);
+    else arr.push(m);
+  }
+  for (let s = 0; s < state.modsByStat.length; s += 1) {
+    if (!modsEqualForStat(state.modsByStat[s] ?? [], owner, byStat.get(s) ?? [])) return false;
+  }
+  return true;
 }
 
 function addValidatedConversion(
@@ -180,7 +221,7 @@ export function makeStatStore(
   };
 
   function stateOf(entity: EntityId): EntityStats {
-    if (isAlive !== undefined && !isAlive(entity)) throw new RangeError(`Cannot mutate stats on dead entity ${String(entity)}`);
+    if (isAlive !== undefined && !isAlive(entity)) throw new RangeError(`Cannot access stats on dead entity ${String(entity)}`);
     const existing = entities.get(entity);
     if (existing !== undefined) return existing;
     const created = createEntityStats(graph, defaults);
@@ -203,8 +244,14 @@ export function makeStatStore(
     setBase(entity, stat, value): void {
       if (!Number.isFinite(value)) throw new RangeError(`Non-finite base stat "${stat}"`);
       const state = stateOf(entity);
-      state.base[graph.indexOf(stat)] = value;
+      const idx = graph.indexOf(stat);
+      if (state.base[idx] === value) return;
+      state.base[idx] = value;
       state.dirty = true;
+    },
+    base(entity, stat): number {
+      const state = stateOf(entity);
+      return state.base[graph.indexOf(stat)] ?? 0;
     },
     validateModifier(modifier): void {
       resolveValidatedModifier(graph, modifier);
@@ -213,7 +260,25 @@ export function makeStatStore(
       if (!Number.isInteger(owner)) throw new RangeError(`Invalid StatModifier owner: ${String(owner)}`);
       const { statIdx, toIdx } = resolveValidatedModifier(graph, modifier);
       const state = stateOf(entity);
-      state.modsByStat[statIdx]?.push({ owner, source: modifier.source, statIdx, toIdx, kind: modifier.kind, value: modifier.value });
+      const list = state.modsByStat[statIdx];
+      if (list !== undefined) {
+        insertModifierOrdered(list, { owner, source: modifier.source, statIdx, toIdx, kind: modifier.kind, value: modifier.value });
+      }
+      state.dirty = true;
+    },
+    setModifiers(entity, owner, modifiers): void {
+      if (!Number.isInteger(owner)) throw new RangeError(`Invalid StatModifier owner: ${String(owner)}`);
+      const compiled: CompiledModifier[] = modifiers.map((m) => {
+        const { statIdx, toIdx } = resolveValidatedModifier(graph, m);
+        return { owner, source: m.source, statIdx, toIdx, kind: m.kind, value: m.value };
+      });
+      const state = stateOf(entity);
+      if (sameOwnerMods(state, owner, compiled)) return;
+      removeModsOf(state, owner);
+      for (const m of compiled) {
+        const list = state.modsByStat[m.statIdx];
+        if (list !== undefined) insertModifierOrdered(list, m);
+      }
       state.dirty = true;
     },
     removeModifiers(entity, owner): void {
@@ -281,10 +346,11 @@ export function makeStatStore(
       }
     },
     hashState(h, entityIds, count, scratch): number {
-      for (let i = 0, acc = hashConversions(h, convsByStat, scratch); ; i += 1) {
-        if (i === count) return acc;
+      let acc = hashConversions(h, convsByStat, scratch);
+      for (let i = 0; i < count; i += 1) {
         acc = hashEntityStats(acc, entities.get(entityIds[i] ?? 0), scratch);
       }
+      return acc;
     },
   };
 }
