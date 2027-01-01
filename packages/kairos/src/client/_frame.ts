@@ -4,6 +4,8 @@
 export interface DrsOptions {
   readonly steps?: ReadonlyArray<number>;
   readonly windowFrames?: number;
+  /** Number of initial frames ignored before DRS evaluates resolution drops (default 45 — skips shader/load spikes on ThinkPad T480!). */
+  readonly warmupFrames?: number;
   readonly minStepIntervalSec?: number;
   readonly cpuGuardMinGain?: number;
 }
@@ -36,6 +38,7 @@ function isSameVsyncPlateau(med: number, baseline: number): boolean {
 
 interface DrsState {
   idx: number;
+  warmed: number;
   lastChangeSec: number;
   stableSinceSec: number;
   upWaitSec: number;
@@ -48,6 +51,7 @@ interface DrsState {
 interface DrsCfg {
   readonly steps: ReadonlyArray<number>;
   readonly windowFrames: number;
+  readonly warmupFrames: number;
   readonly downMs: number;
   readonly upMs: number;
   readonly minInterval: number;
@@ -120,6 +124,7 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
   const cfg: DrsCfg = {
     steps,
     windowFrames: Math.max(5, Math.floor(options.windowFrames ?? 45)),
+    warmupFrames: Math.max(0, Math.floor(options.warmupFrames ?? 45)),
     downMs: 18.5,
     upMs: 17.2,
     minInterval: options.minStepIntervalSec ?? 1.0,
@@ -130,6 +135,7 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
   const samples: number[] = [];
   const st: DrsState = {
     idx: 0,
+    warmed: 0,
     lastChangeSec: -1e9,
     stableSinceSec: 0,
     upWaitSec: cfg.baseUpWait,
@@ -148,6 +154,11 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
       if (!Number.isFinite(frameMs) || frameMs < 0 || !Number.isFinite(nowSec)) return undefined;
       if (clockRef.lastNow === -1e9) st.stableSinceSec = nowSec;
       clockRef.lastNow = nowSec;
+      if (st.warmed < cfg.warmupFrames) {
+        st.warmed += 1;
+        st.stableSinceSec = nowSec;
+        return undefined;
+      }
       if (frameMs > 250) {
         samples.length = 0;
         st.probeBaselineMs = undefined;
@@ -163,6 +174,7 @@ export function createDrsController(options: DrsOptions = {}): DrsController {
     reset(): void {
       samples.length = 0;
       st.idx = 0;
+      st.warmed = 0;
       st.lastChangeSec = -1e9;
       st.stableSinceSec = 0;
       st.upWaitSec = cfg.baseUpWait;

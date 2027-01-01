@@ -364,7 +364,7 @@ describe("v0.11.0 Headless Agent Eye (inspect, auditScene, encodePng), strict ma
 
   test("v0.11.1 T480 performance defaults: DRS steps + CPU guard + backoff, instanceStatic, VFX 2 default PointLights & addUpdateRange", () => {
     // 1. DRS controller: drop >18.5ms, GPU-bound improvement keeps drop, stable <14.5ms steps back up after 10s, backoff doubles on re-drop!
-    const drs = createDrsController({ windowFrames: 5 });
+    const drs = createDrsController({ windowFrames: 5, warmupFrames: 0 });
     expect(drs.scale).toBe(1);
     const feedWindow = (ms: number, tSec: number): number | undefined => {
       const res: { scale: number | undefined } = { scale: undefined };

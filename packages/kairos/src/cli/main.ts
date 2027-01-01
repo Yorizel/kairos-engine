@@ -176,7 +176,46 @@ const bench = Command.make("bench", { entry: benchEntry, width: shotW, height: s
   yield* Console.log(report.summary);
 })).pipe(Command.withDescription("Measure native Dawn WebGPU ms/frame (p50/p95/max), draws & triangles for 3D or 2D (0 Chrome)"));
 
-const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, preview, shot, doctor, bench]));
+const terrainInput = Flag.String("input").pipe(Flag.withDescription("Path to Talus 4.1 16-bit .png or .r16/.raw heightmap (omit with --demo)"), Flag.optional);
+const terrainMeta = Flag.String("meta").pipe(Flag.withDescription("Optional Talus JSON sidecar (heightmap_rivers.json, stitch.json, or generic meta)"), Flag.optional);
+const terrainOut = Flag.String("out").pipe(Flag.withDescription("Output directory for browser-ready terrain.r16 + terrain.json"), Flag.withDefault("terrain-out"));
+const terrainCrop = Flag.String("crop").pipe(Flag.withDescription("Optional crop region as x,z,cols,rows"), Flag.optional);
+const terrainCell = Flag.String("cell-size").pipe(Flag.withDescription("Optional cell spacing override in metres (positive number)"), Flag.optional);
+const terrainDemo = Flag.Boolean("demo").pipe(Flag.withDescription("Generate a deterministic 65x65 continuous river-valley demo terrain"), Flag.withDefault(false));
+
+const terrain = Command.make(
+  "terrain",
+  { input: terrainInput, meta: terrainMeta, out: terrainOut, crop: terrainCrop, cellSize: terrainCell, demo: terrainDemo },
+  Effect.fnUntraced(function*(flags) {
+    const input = Option.getOrUndefined(flags.input);
+    const meta = Option.getOrUndefined(flags.meta);
+    const cropRaw = Option.getOrUndefined(flags.crop);
+    const cellRaw = Option.getOrUndefined(flags.cellSize);
+    const result = yield* Effect.tryPromise({
+      try: async () => {
+        const cellSize = cellRaw === undefined ? undefined : (() => {
+          const parsed = Number(cellRaw);
+          if (!Number.isFinite(parsed) || parsed <= 0) throw new RangeError(`Invalid --cell-size "${cellRaw}" (expected positive number)`);
+          return parsed;
+        })();
+        const { generateDemoTerrain, importTalusTerrain, parseCropSpec } = await import("./terrain.ts");
+        if (flags.demo) return generateDemoTerrain(flags.out, 65, cellSize ?? 4);
+        if (input === undefined) throw new RangeError("Pass --input <file> or --demo to kairos terrain");
+        return importTalusTerrain({
+          input,
+          outDir: flags.out,
+          ...(meta === undefined ? {} : { meta }),
+          ...(cropRaw === undefined ? {} : { crop: parseCropSpec(cropRaw) }),
+          ...(cellSize === undefined ? {} : { cellSize }),
+        });
+      },
+      catch: userError("kairos terrain failed: "),
+    });
+    yield* Console.log(result.summary);
+  }),
+).pipe(Command.withDescription("Import Talus 4.1 16-bit PNG/R16 terrain (+ optional --crop) or generate a river-valley demo (0 Three.js)"));
+
+const kairos = Command.make("kairos").pipe(Command.withSubcommands([dev, build, inspect, preview, shot, doctor, bench, terrain]));
 
 if (import.meta.main) {
   Command.run(kairos, { version: pkg.version }).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);

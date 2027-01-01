@@ -104,7 +104,7 @@ describe("v0.13.0: PixiJS v8 2D Backend, Zero-Leak Isolation, T480 VSync DRS Fix
 
   test("T480 60Hz VSync DRS quantization fix + injectable clock createDrsDriver", () => {
     // Case A (T480 GPU-bound under 60Hz VSync): 1.0=33.3ms (real 24ms) -> 0.85=33.3ms (real 19ms, still quantized!) -> 0.75=16.7ms (real 15ms, crosses VSync!)
-    const gpuDrs = createDrsController({ windowFrames: 5 });
+    const gpuDrs = createDrsController({ windowFrames: 5, warmupFrames: 0 });
     expect(feedDrsWindow(gpuDrs, 33.33, 1.0)).toBe(0.85);
     expect(feedDrsWindow(gpuDrs, 33.33, 2.5)).toBe(0.75); // probes deeper instead of bouncing back to 1.0!
     expect(gpuDrs.cpuLocked).toBe(false);
@@ -113,7 +113,7 @@ describe("v0.13.0: PixiJS v8 2D Backend, Zero-Leak Isolation, T480 VSync DRS Fix
     expect(gpuDrs.cpuLocked).toBe(false);
 
     // Case B (Genuine CPU-bound under 60Hz VSync): all tiers stuck at 33.33ms -> reverts to 1.0 and locks 30s!
-    const cpuDrs = createDrsController({ windowFrames: 5 });
+    const cpuDrs = createDrsController({ windowFrames: 5, warmupFrames: 0 });
     expect(feedDrsWindow(cpuDrs, 33.33, 1.0)).toBe(0.85);
     expect(feedDrsWindow(cpuDrs, 33.33, 2.5)).toBe(0.75);
     expect(feedDrsWindow(cpuDrs, 33.33, 4.0)).toBe(0.6);
@@ -124,7 +124,7 @@ describe("v0.13.0: PixiJS v8 2D Backend, Zero-Leak Isolation, T480 VSync DRS Fix
     // Injectable-clock createDrsDriver drives scale deterministically with fake clock (0 real timers!)
     const clock = { ms: 1000 };
     const applied: number[] = [];
-    const driver = createDrsDriver(createDrsController({ windowFrames: 5 }), () => clock.ms, (s) => { applied.push(s); });
+    const driver = createDrsDriver(createDrsController({ windowFrames: 5, warmupFrames: 0 }), () => clock.ms, (s) => { applied.push(s); });
     for (let i = 0; i < 6; i += 1) {
       clock.ms += 25;
       driver.tick();

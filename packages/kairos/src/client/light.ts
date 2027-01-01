@@ -18,6 +18,7 @@ import {
   type Scene,
   type Texture,
 } from "three/webgpu";
+import { add, reference, renderGroup, texture, vec2 } from "three/tsl";
 import type { Vec3 } from "../protocol/volume.ts";
 
 export interface SunSpec {
@@ -47,6 +48,8 @@ export interface LightRigSpec {
   readonly hemiIntensity?: number;
   readonly fog?: FogSpec | null;
   readonly shadowReach?: number;
+  /** Uses a 4-tap fixed-offset hardware PCF shadow filter (0 sin/cos/IGN per pixel, default `true`; set `false` for Three.js 5-tap Vogel PCF). */
+  readonly fastShadow?: boolean;
   /** External Texture, `true` / `StudioEnvSpec` for lightweight procedural studio IBL (0 KB HDRI), or `null` to clear. */
   readonly env?: Texture | StudioEnvSpec | boolean | null;
 }
@@ -120,6 +123,18 @@ export function buildStudioEnvTexture(spec: StudioEnvSpec = {}): DataTexture {
 
 const isTextureLike = (v: unknown): v is Texture => Predicate.isObject(v) && "isTexture" in v && v.isTexture === true;
 
+// Built once per light so all scene materials share the same renderGroup shadow uniforms (4 hardware-PCF compares, 0 sin/cos/IGN per pixel!).
+function makeFastShadowFilter(shadow: DirectionalLight["shadow"]): NonNullable<DirectionalLight["shadow"]["filterNode"]> {
+  const radius = reference("radius", "float", shadow).setGroup(renderGroup);
+  const mapSize = reference("mapSize", "vec2", shadow).setGroup(renderGroup);
+  return ({ depthTexture, shadowCoord }) => {
+    const step = radius.div(mapSize);
+    const tap = (ox: number, oy: number) =>
+      texture(depthTexture, shadowCoord.xy.add(vec2(ox, oy).mul(step))).compare(shadowCoord.z);
+    return add(tap(-0.5, -0.5), tap(0.5, -0.5), tap(-0.5, 0.5), tap(0.5, 0.5)).mul(0.25);
+  };
+}
+
 export function makeLightRig(scene: Scene, initial?: Partial<LightRigSpec>): LightRig {
   const state: {
     sun: SunSpec;
@@ -149,6 +164,8 @@ export function makeLightRig(scene: Scene, initial?: Partial<LightRigSpec>): Lig
   sun.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
   sun.shadow.bias = -0.0005;
   sun.shadow.normalBias = 0.02;
+  const fastFilter = makeFastShadowFilter(sun.shadow);
+  if (initial?.fastShadow !== false) sun.shadow.filterNode = fastFilter;
 
   const hemi = new HemisphereLight(initial?.sky ?? DEFAULT_SPEC.sky, initial?.ground ?? DEFAULT_SPEC.ground, initial?.hemiIntensity ?? 0.75);
   scene.add(sun);
@@ -287,6 +304,7 @@ export function makeLightRig(scene: Scene, initial?: Partial<LightRigSpec>): Lig
       hemi.intensity = spec.hemiIntensity;
     }
     if (spec.shadowReach !== undefined) applyShadowReach(spec.shadowReach);
+    if (spec.fastShadow !== undefined) sun.shadow.filterNode = spec.fastShadow ? fastFilter : null;
     if (spec.fog !== undefined) applyFog(spec.fog);
     applyEnv(spec.env);
     updateSunTransform();
