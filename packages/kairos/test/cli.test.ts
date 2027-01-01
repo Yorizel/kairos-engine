@@ -350,7 +350,7 @@ describe("kairos/cli/main", () => {
 
   test("emits clean errors on stderr with exit code 1 and no raw stack for usage/config errors", async () => {
     assertCleanError(runMain(["unknown"]), 'Unknown subcommand "unknown"');
-    assertCleanError(runMain(["build", "--target", "native"]), "Invalid value for flag --target");
+    assertCleanError(runMain(["build", "--target", "ios"]), "Invalid value for flag --target");
     assertCleanError(runMain(["dev", "--port", "99999"]), "between 1 and 65535");
 
     await withTempDir("kairos-cli-errors-", async (dir) => {

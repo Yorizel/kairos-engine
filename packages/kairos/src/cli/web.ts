@@ -46,17 +46,18 @@ export function renderAppHtml(config: ResolvedAppConfig): string {
   ].join("\n");
 }
 
-function makeVirtualHtmlPlugin(rootDir: string, config: ResolvedAppConfig): VitePlugin {
+function makeVirtualHtmlPlugin(rootDir: string, config: ResolvedAppConfig, forceVirtual = false): VitePlugin {
   const diskHtmlPath = join(rootDir, "index.html");
   const html = renderAppHtml(config);
+  const useVirtual = (): boolean => forceVirtual || !existsSync(diskHtmlPath);
   return {
     name: "kairos-virtual-html",
     resolveId(id: string): string | undefined {
-      if (id === diskHtmlPath && !existsSync(diskHtmlPath)) return diskHtmlPath;
+      if (id === diskHtmlPath && useVirtual()) return diskHtmlPath;
       return undefined;
     },
     load(id: string): string | undefined {
-      if (id === diskHtmlPath && !existsSync(diskHtmlPath)) return html;
+      if (id === diskHtmlPath && useVirtual()) return html;
       return undefined;
     },
     configureServer(server): void {
@@ -64,7 +65,7 @@ function makeVirtualHtmlPlugin(rootDir: string, config: ResolvedAppConfig): Vite
         const rawUrl = req.url ?? "/";
         const pathname = rawUrl.split("?")[0] ?? "/";
         const isRoot = pathname === "/" || pathname === "/index.html";
-        if (!isRoot || existsSync(diskHtmlPath)) {
+        if (!isRoot || !useVirtual()) {
           next();
           return;
         }
@@ -79,6 +80,28 @@ function makeVirtualHtmlPlugin(rootDir: string, config: ResolvedAppConfig): Vite
           }
         })();
       });
+    },
+  };
+}
+
+const VIRTUAL_ENTRY_ID = "/@kairos-entry";
+const RESOLVED_VIRTUAL_ENTRY = "\0kairos-entry";
+
+function makeIsolatedEntryPlugin(absEntry: string): VitePlugin {
+  const harnessPath = resolve(dirname(import.meta.filename), "_entry_harness.ts");
+  const entryCode = [
+    `import * as mod from ${JSON.stringify(absEntry)};`,
+    `import { mountPreviewEntry } from ${JSON.stringify(harnessPath)};`,
+    "void mountPreviewEntry(mod);",
+    "",
+  ].join("\n");
+  return {
+    name: "kairos-isolated-entry",
+    resolveId(id: string): string | undefined {
+      return id === VIRTUAL_ENTRY_ID ? RESOLVED_VIRTUAL_ENTRY : undefined;
+    },
+    load(id: string): string | undefined {
+      return id === RESOLVED_VIRTUAL_ENTRY ? entryCode : undefined;
     },
   };
 }
@@ -154,20 +177,30 @@ function buildOptimizeDeps(absRoot: string): { include: string[] } | undefined {
 export async function startWebDev(
   rootDir: string,
   config: ResolvedAppConfig,
+  opts?: { readonly isolatedEntry?: string },
 ): Promise<{ readonly url: string; close(): Promise<void> }> {
   const absRoot = resolve(rootDir);
+  const absEntry = opts?.isolatedEntry === undefined ? undefined : resolve(absRoot, opts.isolatedEntry);
+  if (absEntry !== undefined && !existsSync(absEntry)) {
+    throw new RangeError(`Isolated dev entry file not found: "${absEntry}"`);
+  }
+  const effectiveCfg: ResolvedAppConfig = absEntry === undefined ? config : { ...config, entry: "@kairos-entry" };
   const optDeps = buildOptimizeDeps(absRoot);
+  const allowDirs = [searchForWorkspaceRoot(absRoot), resolve(dirname(import.meta.filename), "..")];
+  if (absEntry !== undefined) allowDirs.push(dirname(absEntry));
+  const plugins: VitePlugin[] = [makeVirtualHtmlPlugin(absRoot, effectiveCfg, absEntry !== undefined)];
+  if (absEntry !== undefined) plugins.push(makeIsolatedEntryPlugin(absEntry));
   const server = await createServer({
     root: absRoot,
     configFile: false,
     resolve: SHARED_VITE_RESOLVE,
     ...(optDeps === undefined ? {} : { optimizeDeps: optDeps }),
     server: {
-      port: config.port,
+      port: effectiveCfg.port,
       strictPort: false,
-      fs: { allow: [searchForWorkspaceRoot(absRoot)] },
+      fs: { allow: allowDirs },
     },
-    plugins: [makeVirtualHtmlPlugin(absRoot, config)],
+    plugins,
   });
   try {
     await server.listen();

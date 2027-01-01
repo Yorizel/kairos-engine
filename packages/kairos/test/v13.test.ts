@@ -75,6 +75,7 @@ describe("v0.13.0: PixiJS v8 2D Backend, Zero-Leak Isolation, T480 VSync DRS Fix
       "client-2d/vfx.ts",
       "client-2d/tilemap.ts",
       "client/input.ts",
+      "client/hud.ts",
       "client/sound.ts",
       "client/ui.ts",
       "client/fx-clock.ts",

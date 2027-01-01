@@ -3,8 +3,6 @@
 
 import {
   AdditiveBlending,
-  BufferAttribute,
-  BufferGeometry,
   CircleGeometry,
   Color,
   CylinderGeometry,
@@ -12,7 +10,6 @@ import {
   InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
-  Mesh,
   MeshBasicNodeMaterial,
   NormalBlending,
   PlaneGeometry,
@@ -21,19 +18,22 @@ import {
   RingGeometry,
   StaticDrawUsage,
   Vector3,
+  type BufferGeometry,
   type Camera,
-  type Material,
   type Scene,
   type Texture,
   type WebGPURenderer,
 } from "three/webgpu";
-import { attribute, float, instancedBufferAttribute, uv } from "three/tsl";
+import { instancedBufferAttribute } from "three/tsl";
 import type { EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
 import { Transform, type AnyComponentDef } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
 import { makeClientRng } from "./_rng.ts";
+import { makeRibbon, type VfxRibbon, type VfxRibbonSpec } from "./_vfx_ribbon.ts";
 import { getBuiltinVfxTextures } from "./_vfx_textures.ts";
+
+export type { VfxRibbon, VfxRibbonSpec };
 
 export type VfxCurve = readonly [from: number, to: number];
 export type VfxBuiltInGeo = "disc" | "ring" | "arc" | "tube";
@@ -124,26 +124,6 @@ export interface VfxTrailRule {
   readonly tint?: number | ((world: World, entity: EntityId) => number);
 }
 
-export interface VfxRibbonSpec {
-  readonly life: number;
-  readonly minStep?: number;
-  readonly maxPoints?: number;
-  readonly color: number;
-  readonly intensity?: number;
-  readonly blend?: VfxBlend;
-  readonly material?: Material;
-}
-
-export interface VfxRibbon {
-  step(a: Vec3, b: Vec3, strength: number, dtSec: number): void;
-  /** Starts a clean break so the next stroke does not bridge from the previous stroke while older samples keep fading. */
-  cut(): void;
-  shiftOrigin(dx: number, dy: number, dz: number): void;
-  clear(): void;
-  dispose(): void;
-  readonly pointCount: number;
-}
-
 export interface VfxOptions {
   readonly scene: Scene;
   readonly textures?: Readonly<Record<string, Texture>>;
@@ -165,6 +145,10 @@ export interface VfxSystem {
   ribbon(spec: VfxRibbonSpec): VfxRibbon;
   warm(renderer: Partial<Pick<WebGPURenderer, "compileAsync">>, scene: Scene, camera: Camera, tables: ReadonlyArray<ReadonlyArray<VfxOp>>): Promise<void>;
   readonly live: number;
+  /** Deterministically resets the internal VFX RNG to `seed ?? initialSeed` (for Studio Time-Travel scrubbing). */
+  resetRng(seed?: number): void;
+  /** Full deterministic reset: clears particles/ribbons/lights/trailTimers, resets RNG & canonical batch iteration order. */
+  reset(seed?: number): void;
   clear(): void;
   dispose(): void;
 }
@@ -443,125 +427,6 @@ function stepBatch(batch: VfxBatch, dt: number, camera: Camera, sc: VfxScratch, 
   }
 }
 
-interface RibbonSample {
-  ax: number; ay: number; az: number;
-  bx: number; by: number; bz: number;
-  strength: number;
-  age: number;
-  broken: boolean;
-}
-
-function makeRibbon(scene: Scene, spec: VfxRibbonSpec, onDispose: (r: VfxRibbon) => void): VfxRibbon {
-  assertPositiveFinite(spec.life, "ribbon.life");
-  const maxPts = Math.max(4, Math.floor(spec.maxPoints ?? 48));
-  const minStepSq = (spec.minStep ?? 0.08) ** 2;
-  const positions = new Float32Array(maxPts * 2 * 3);
-  const uvs = new Float32Array(maxPts * 2 * 2);
-  const strengths = new Float32Array(maxPts * 2);
-  const indices = new Uint16Array((maxPts - 1) * 6);
-  const geo = new BufferGeometry();
-  // Keep StaticDrawUsage (default) so WebGPURenderer uploads ONLY when `needsUpdate = true` (never full-buffer every idle frame on T480!).
-  const posAttr = new BufferAttribute(positions, 3);
-  const uvAttr = new BufferAttribute(uvs, 2);
-  const strAttr = new BufferAttribute(strengths, 1);
-  const idxAttr = new BufferAttribute(indices, 1);
-  geo.setAttribute("position", posAttr);
-  geo.setAttribute("uv", uvAttr);
-  geo.setAttribute("aStrength", strAttr);
-  geo.setIndex(idxAttr);
-  geo.setDrawRange(0, 0);
-
-  const ownedMat = spec.material === undefined;
-  const col = new Color(spec.color).multiplyScalar(spec.intensity ?? 1);
-  const mat: Material = spec.material ?? (() => {
-    const m = new MeshBasicNodeMaterial({
-      color: col,
-      transparent: true,
-      depthWrite: false,
-      side: DoubleSide,
-      forceSinglePass: true,
-      blending: spec.blend === "normal" ? NormalBlending : AdditiveBlending,
-    });
-    m.opacityNode = float(1).sub(uv().x).mul(attribute("aStrength")).clamp(0, 1);
-    return m;
-  })();
-  const mesh = new Mesh(geo, mat);
-  mesh.frustumCulled = false;
-  mesh.visible = false; // never issue a WebGPU draw call with index count 0!
-  scene.add(mesh);
-
-  const samples: RibbonSample[] = [];
-  const cutState = { pending: false };
-  function syncGeo(): void {
-    const n = samples.length;
-    if (n < 2) { geo.setDrawRange(0, 0); mesh.visible = false; return; }
-    for (let i = 0; i < n; i += 1) {
-      const s = samples[i];
-      if (s === undefined) continue;
-      const pOff = i * 6;
-      positions[pOff] = s.ax; positions[pOff + 1] = s.ay; positions[pOff + 2] = s.az;
-      positions[pOff + 3] = s.bx; positions[pOff + 4] = s.by; positions[pOff + 5] = s.bz;
-      const u = Math.min(1, s.age / spec.life);
-      const uvOff = i * 4;
-      uvs[uvOff] = u; uvs[uvOff + 1] = 0; uvs[uvOff + 2] = u; uvs[uvOff + 3] = 1;
-      strengths[i * 2] = s.strength;
-      strengths[i * 2 + 1] = s.strength;
-    }
-    const idxCursor = { count: 0 };
-    for (let i = 0; i < n - 1; i += 1) {
-      if (samples[i + 1]?.broken === true) continue; // skip bridge across cut()!
-      const v = i * 2; const o = idxCursor.count;
-      indices[o] = v; indices[o + 1] = v + 1; indices[o + 2] = v + 2;
-      indices[o + 3] = v + 1; indices[o + 4] = v + 3; indices[o + 5] = v + 2;
-      idxCursor.count += 6;
-    }
-    posAttr.needsUpdate = true;
-    uvAttr.needsUpdate = true;
-    strAttr.needsUpdate = true;
-    idxAttr.needsUpdate = true;
-    geo.setDrawRange(0, idxCursor.count);
-    mesh.visible = idxCursor.count > 0;
-  }
-
-  const handle: VfxRibbon = {
-    get pointCount(): number { return samples.length; },
-    step(a, b, strength, dtSec): void {
-      const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
-      const cursor = { write: 0 };
-      for (const s of samples) {
-        s.age += dt;
-        if (s.age < spec.life) { samples[cursor.write] = s; cursor.write += 1; }
-      }
-      samples.length = cursor.write;
-      const clampedStr = Number.isFinite(strength) ? Math.max(0, Math.min(1, strength)) : 0;
-      if (clampedStr > 0.01) {
-        const last = samples[samples.length - 1];
-        const mx = (a.x + b.x) * 0.5; const my = (a.y + b.y) * 0.5; const mz = (a.z + b.z) * 0.5;
-        const movedSq = last === undefined || cutState.pending ? Infinity : ((last.ax + last.bx) * 0.5 - mx) ** 2 + ((last.ay + last.by) * 0.5 - my) ** 2 + ((last.az + last.bz) * 0.5 - mz) ** 2;
-        if (movedSq >= minStepSq) {
-          if (samples.length >= maxPts) samples.shift();
-          samples.push({ ax: a.x, ay: a.y, az: a.z, bx: b.x, by: b.y, bz: b.z, strength: clampedStr, age: 0, broken: cutState.pending });
-          cutState.pending = false;
-        }
-      }
-      syncGeo();
-    },
-    cut(): void { cutState.pending = true; },
-    shiftOrigin(dx, dy, dz): void {
-      for (const s of samples) { s.ax += dx; s.ay += dy; s.az += dz; s.bx += dx; s.by += dy; s.bz += dz; }
-      syncGeo();
-    },
-    clear(): void { samples.length = 0; cutState.pending = false; geo.setDrawRange(0, 0); mesh.visible = false; },
-    dispose(): void {
-      onDispose(handle);
-      scene.remove(mesh);
-      geo.dispose();
-      if (ownedMat) mat.dispose();
-    },
-  };
-  return handle;
-}
-
 function resolveForces(forces: ReadonlyArray<VfxForce> | undefined, atX: number, py: number, atZ: number): ReadonlyArray<ResolvedForce> | undefined {
   if (forces === undefined || forces.length === 0) return undefined;
   return forces.map((f) => ({ kind: f.kind, x: atX + f.at.x, y: py + f.at.y, z: atZ + f.at.z, strength: f.strength, radiusSq: f.radius * f.radius }));
@@ -579,7 +444,7 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   const shapes = options.shapes ?? {};
   const batches = new Map<string, VfxBatch>();
   const ribbons = new Set<VfxRibbon>();
-  const trailTimers = new WeakMap<VfxTrailRule, Map<EntityId, number>>();
+  const trailTimers = { map: new WeakMap<VfxTrailRule, Map<EntityId, number>>() };
   const lightCount = options.maxLights ?? DEFAULT_LIGHT_COUNT;
   if (!Number.isInteger(lightCount) || lightCount < 0) throw new RangeError(`Invalid VFX maxLights: ${String(lightCount)}`);
   const lights: LightSlot[] = Array.from({ length: lightCount }, () => {
@@ -587,9 +452,9 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     options.scene.add(light);
     return { light, age: 1, life: 1, peak: 0 };
   });
-  const state = { lightCursor: 0 };
-  const rng = makeClientRng(options.seed ?? 1);
-  const rnd = (): number => rng.next();
+  const initialSeed = options.seed ?? 1;
+  const state = { lightCursor: 0, rng: makeClientRng(initialSeed) };
+  const rnd = (): number => state.rng.next();
   const sc: VfxScratch = {
     m: new Matrix4(), q: new Quaternion(), q2: new Quaternion(),
     pos: new Vector3(), scl: new Vector3(), v1: new Vector3(), v2: new Vector3(), col: new Color(),
@@ -734,9 +599,9 @@ export function makeVfx(options: VfxOptions): VfxSystem {
   ): void {
     assertPositiveFinite(rule.everySec, "trail everySec");
     assertFinite(rule.yOffset, "trail yOffset");
-    const existingMap = trailTimers.get(rule);
+    const existingMap = trailTimers.map.get(rule);
     const perEntity = existingMap ?? new Map<EntityId, number>();
-    if (existingMap === undefined) trailTimers.set(rule, perEntity);
+    if (existingMap === undefined) trailTimers.map.set(rule, perEntity);
     const activeEntities = new Set<EntityId>();
     const { ox, oy, oz } = trailOrigin();
     const yOff = rule.yOffset ?? 0;
@@ -764,7 +629,9 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     step(dtSec, camera): void {
       const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(0.1, dtSec)) : 0;
       const subQueue: PendingSubEmit[] = [];
-      for (const batch of batches.values()) stepBatch(batch, dt, camera, sc, subQueue);
+      // Iterate batches in deterministic sorted key order so `warm()` creation order never alters `onEnd` RNG consumption!
+      const ordered = Array.from(batches.entries()).toSorted((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      for (const [, batch] of ordered) stepBatch(batch, dt, camera, sc, subQueue);
       // Flush queued onEnd sub-emitters AFTER all batches finish stepping (never during stepBatch!).
       for (const item of subQueue) {
         for (const op of item.ops) emitOneOp(op, { x: item.x, y: item.y, z: item.z, tint: item.tint });
@@ -826,6 +693,15 @@ export function makeVfx(options: VfxOptions): VfxSystem {
     },
     get live(): number {
       return Array.from(batches.values()).reduce((sum, b) => sum + b.live.length, 0);
+    },
+    resetRng(seed): void {
+      state.rng = makeClientRng(seed ?? initialSeed);
+    },
+    reset(seed): void {
+      this.clear();
+      state.lightCursor = 0;
+      state.rng = makeClientRng(seed ?? initialSeed);
+      trailTimers.map = new WeakMap<VfxTrailRule, Map<EntityId, number>>();
     },
     clear(): void {
       for (const batch of batches.values()) {

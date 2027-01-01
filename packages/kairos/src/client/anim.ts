@@ -33,6 +33,28 @@ export {
   type Blend1dPoint,
   type Blend2dPoint,
 } from "./_anim_graph.ts";
+export {
+  retargetClip,
+  sampleClipRootPath,
+  type RetargetClipOptions,
+  type RootMotionPath,
+  type RootPathPoint,
+} from "./_anim_retarget.ts";
+export {
+  bladeSmear,
+  makeInertializer,
+  makeSpringChain,
+  makeTwoBoneIk,
+  solveTwoBoneIk,
+  type BladeSmearOptions,
+  type SpringCapsule,
+  type SpringChain,
+  type SpringChainSpec,
+  type TwoBoneGoal,
+  type TwoBoneIkRig,
+  type TwoBoneSolution,
+  type VectorInertializer,
+} from "./_anim_solvers.ts";
 
 export interface JointSpec {
   readonly name: string;

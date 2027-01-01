@@ -8,22 +8,22 @@ description: Build genre-agnostic 3D skeletal rigs and keyframe pose animations 
 Author expressive, non-robotic 3D animations declaratively with **1 `SkinnedMesh` per surface** (T480 draw-call friendly) and degree-based keyframe poses compiled into real `THREE.AnimationClip`s that run straight inside `makeStage`.
 
 ## Subpath Map
-- `kairos/client/anim`: `defineRig`, `defineClip`, `defineAnimGraph`
+- `kairos/client/anim`: `defineRig`, `defineClip`, `defineAnimGraph`, `solveTwoBoneIk`, `makeTwoBoneIk`, `makeSpringChain`, `makeInertializer`, `bladeSmear`, `retargetClip`, `sampleClipRootPath`
+- `kairos/testing/scene`: `measureClipJoints`, `auditScene`
 
 ## Core Principles (Zero Stiff Statues / Zero Robotic `sin(t)`)
+- **Contact Pose First (Lab Pipeline):** lock the contact pose `T` (feet, pelvis, wrists, weapon tip, tangent) BEFORE tuning VFX or bloom. Evaluate in strict order: `stage.project()` -> FK/mocap clip -> world-anchored `makeTwoBoneIk` / `solveTwoBoneIk` (`< 2e-8 m` precision, zero `acos`, works on any rest bone axis & parent scale) -> `makeInertializer` for smooth velocity-continuous target switches -> `makeSpringChain` (Verlet cloth/hair/tassels with capsule collision, `center` hip delta, `shiftOrigin`, and `dt = fxClock.entityDt(id)` so chains freeze cleanly during impact pauses!) -> `bladeSmear` / `makeSlashMesh`.
+- **CC0 Mocap Sharing (`retargetClip` + `sampleClipRootPath`):** reuse external `.glb` mocap clips (e.g. `UAL1_Standard.glb`) across rigs via `retargetClip(clip, { targetBones, boneMap, rootBone, stripRootXZ: true, hipScale })` and drive ECS/client locomotion from `sampleClipRootPath(clip)` (`extras.path` or `rootBone.position`) with zero foot skating!
 - **Rig (`defineRig`):** tree of named joints (`[A-Za-z0-9_]+`) with `parts` (same shapes/surfaces as `buildModel`) and `sockets` parented directly to joints. Compiles into **one `SkinnedMesh` per surface**.
 - **Pose clips (`defineClip`):** declare poses in **degrees** (`rot: [rx, ry, rz]`, `pos: [px, py, pz]` as offsets from rest pose) with `ease: "linear" | "in" | "out" | "inOut"`:
-  1. `anticipation` (wind-up opposite the main direction, `ease: "out"`)
-  2. `strike` (snappy peak extension, `ease: "in"` / `"out"`)
-  3. `hold` (brief beat so the silhouette reads!)
-  4. `followThrough` (overshoot past rest)
-  5. `settle` (return cleanly to rest pose)
-- **Weight = COM + Timing/Ease (never mesh):** hips/COM transfer weight *before* the foot steps; heavy actors use slow-in/slow-out and longer holds, light actors snap fast.
-- **Overlapping Action & Drag:** limbs, props, and cloth never start and stop on the exact same frame — stagger follow-through by 2–4 frames.
-- **3-Layer First-Person Animation:** separate (1) local mechanism motion, (2) inertia/drag sway on turns & steps, and (3) subtle camera impulse that never loses the center target.
-- **State Graph (`defineAnimGraph`):** declare `states` (`clip`, `blend1d`, `blend2d`), crossfade `transitions`, and timestamped `events` (dominant-clip SFX/VFX triggers). Attach via `VisualAsset.graph` + `StageOptions.paramsOf` + `onAnimEvent` (mutually exclusive with `clipOf`).
-- **Sim-driven playback in `makeStage`:** attach clips via `rig.instantiate([idle, swing])`, then drive `clipOf` (`play`, `atSec`, `fade`, `upperBone` + `lower` split-body blends) OR `graph` + `paramsOf` + boneless `recoil`.
-- **Verify (ABSOLUTE CHROME BAN):** never open Chrome/Playwright — run `kairos preview <file.ts> --clip pulse --frames 6 --out anim.png` + `measurePoseJump` (`kairos/testing/motion`).
+  1. `anticipation` (3–4 frames opposite main direction, `ease: "out"`)
+  2. `strike` (snappy 3-frame extension into contact `T`, `ease: "in"` / `"out"`)
+  3. `hold` (freeze `T` and `T+1` so silhouette & weapon read!)
+  4. `followThrough` (overshoot at `T+4`)
+  5. `settle` (return cleanly at `T+7`)
+- **Weight = COM + Timing/Ease (never mesh):** hips/COM transfer weight *before* the foot steps; keep stance feet world-anchored via IK and declare airborne spans before lifting the base.
+- **State Graph (`defineAnimGraph`):** declare `states` (`clip`, `blend1d`, `blend2d`), crossfade `transitions`, and timestamped `events`.
+- **Verify & Compare (ABSOLUTE CHROME BAN):** run `kairos preview <file.ts> --clip pulse --frames 6 --out anim.png [--compare before.png] [--json]` + `measureClipJoints(root, clip, { frames: 24 })` (`kairos/testing/scene`) + `measurePoseJump` (`kairos/testing/motion`).
 
 ```ts
 import { defineClip, defineRig } from "kairos/client/anim";
@@ -75,5 +75,37 @@ export const PULSE_CLIP = defineClip(SIGNAL_ARM_RIG, "pulse", {
 
 export function model() {
   return SIGNAL_ARM_RIG.instantiate([PULSE_CLIP]);
+}
+```
+
+```ts
+import { Vector3 } from "three/webgpu";
+import { bladeSmear, makeInertializer, makeSpringChain, retargetClip, sampleClipRootPath, solveTwoBoneIk } from "kairos/client/anim";
+import { measureClipJoints } from "kairos/testing/scene";
+import { PULSE_CLIP, SIGNAL_ARM_RIG } from "./kairos-anim-0.ts";
+
+export function verifyAnimSolvers(): void {
+  const sol = solveTwoBoneIk({
+    root: new Vector3(0, 1, 0),
+    target: new Vector3(0.4, 0.5, 0.3),
+    pole: new Vector3(0, 0.7, 1),
+    upper: 0.45,
+    lower: 0.45,
+  });
+  if (Math.abs(sol.joint.distanceTo(new Vector3(0, 1, 0)) - 0.45) > 1e-6) {
+    throw new RangeError("Expected exact 2-bone upper length");
+  }
+  const chain = makeSpringChain({ count: 3, length: 0.15, frequencyHz: 6, damping: 0.7, gravity: 9.8 });
+  chain.step(new Vector3(0, 1, 0), new Vector3(0, -1, 0), 1 / 60);
+  const iner = makeInertializer(20);
+  iner.step(new Vector3(1, 0, 0), 1, 1 / 60);
+  const smear = bladeSmear();
+  const retargeted = retargetClip(PULSE_CLIP, { targetBones: SIGNAL_ARM_RIG.jointNames });
+  const rootPath = sampleClipRootPath(retargeted);
+  const inst = SIGNAL_ARM_RIG.instantiate([retargeted]);
+  const report = measureClipJoints(inst, retargeted, { frames: 12 });
+  if (report.frames !== 12 || rootPath.duration <= 0) throw new RangeError("Invalid clip metrics");
+  smear.geometry.dispose();
+  smear.material.dispose();
 }
 ```

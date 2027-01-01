@@ -2,9 +2,14 @@
 
 import { Predicate } from "effect";
 import {
+  AnimationMixer,
+  Bone,
+  LoopOnce,
   Matrix4,
+  Quaternion,
   Raycaster,
   Vector3,
+  type AnimationClip,
   type BufferGeometry,
   type Camera,
   type InstancedMesh,
@@ -289,4 +294,227 @@ export function auditScene(scene: Scene, camera: Camera, opts: SceneAuditOptions
   }
 
   return { ok: issues.length === 0, issues, metrics: { drawCalls: stats.draws, pointLights: lightState.pointLights, maxTextureDim: stats.maxTex } };
+}
+
+export interface JointAngleStats {
+  readonly minRad: number;
+  readonly maxRad: number;
+  readonly spanRad: number;
+  readonly maxStepRad: number;
+}
+
+export interface MeasureClipJointsOptions {
+  readonly frames?: number;
+  readonly spine?: string;
+  readonly pelvis?: string;
+  readonly tip?: string;
+  readonly foot?: string;
+}
+
+export interface ClipJointReport {
+  readonly clip: string;
+  readonly durationSec: number;
+  readonly frames: number;
+  readonly joints: Readonly<Record<string, JointAngleStats>>;
+  readonly maxStepDist: number;
+  readonly maxAngleDeltaRad: number;
+  readonly seamDist: number;
+  readonly seamAngleRad: number;
+  readonly maxSpinePelvisTwistRad: number;
+  readonly tipArcLength: number;
+  readonly minFootY: number;
+  readonly maxFootY: number;
+}
+
+interface JointFrameSnap {
+  readonly pos: ReadonlyArray<Vector3>;
+  readonly quat: ReadonlyArray<Quaternion>;
+}
+
+function yawOfWorldQuat(q: Quaternion): number {
+  const fwd = new Vector3(0, 0, 1).applyQuaternion(q);
+  return Math.atan2(fwd.x, fwd.z);
+}
+
+const wrapAngleDiff = (a: number, b: number): number => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+
+function collectTrackedJoints(root: Object3D): ReadonlyArray<Object3D> {
+  const bones: Object3D[] = [];
+  root.traverse((obj) => {
+    if (obj instanceof Bone || (obj !== root && obj.name.length > 0)) bones.push(obj);
+  });
+  return bones;
+}
+
+function findNamedJoint(joints: ReadonlyArray<Object3D>, explicit: string | undefined, pattern: RegExp): Object3D | undefined {
+  if (explicit !== undefined) return joints.find((j) => j.name === explicit);
+  return joints.find((j) => pattern.test(j.name));
+}
+
+function captureJointSnap(joints: ReadonlyArray<Object3D>): JointFrameSnap {
+  const pos: Vector3[] = [];
+  const quat: Quaternion[] = [];
+  for (const j of joints) {
+    pos.push(j.getWorldPosition(new Vector3()));
+    quat.push(j.getWorldQuaternion(new Quaternion()));
+  }
+  return { pos, quat };
+}
+
+function compareJointSnaps(a: JointFrameSnap, b: JointFrameSnap): { readonly dist: number; readonly angle: number } {
+  const res = { dist: 0, angle: 0 };
+  for (let i = 0; i < a.pos.length; i += 1) {
+    const pa = a.pos[i]; const pb = b.pos[i];
+    const qa = a.quat[i]; const qb = b.quat[i];
+    if (pa !== undefined && pb !== undefined) res.dist = Math.max(res.dist, pa.distanceTo(pb));
+    if (qa !== undefined && qb !== undefined) res.angle = Math.max(res.angle, qa.angleTo(qb));
+  }
+  return res;
+}
+
+interface JointAcc {
+  min: number;
+  max: number;
+  maxStep: number;
+  prevQ: Quaternion | undefined;
+}
+
+interface AuxClipAcc {
+  twist: number;
+  tipArc: number;
+  prevTip: Vector3 | undefined;
+  minFoot: number;
+  maxFoot: number;
+}
+
+function updatePerJointAcc(joints: ReadonlyArray<Object3D>, restLocal: ReadonlyArray<Quaternion>, perJoint: ReadonlyArray<JointAcc>): void {
+  for (let j = 0; j < joints.length; j += 1) {
+    const obj = joints[j];
+    const rec = perJoint[j];
+    const restQ = restLocal[j];
+    if (obj === undefined || rec === undefined || restQ === undefined) continue;
+    const flex = obj.quaternion.angleTo(restQ);
+    if (flex < rec.min) rec.min = flex;
+    if (flex > rec.max) rec.max = flex;
+    if (rec.prevQ !== undefined) rec.maxStep = Math.max(rec.maxStep, obj.quaternion.angleTo(rec.prevQ));
+    rec.prevQ = obj.quaternion.clone();
+  }
+}
+
+function updateAuxClipAcc(
+  targets: { readonly spine?: Object3D; readonly pelvis?: Object3D; readonly tip?: Object3D; readonly foot?: Object3D },
+  aux: AuxClipAcc,
+  scratch: { readonly q1: Quaternion; readonly q2: Quaternion },
+): void {
+  if (targets.spine !== undefined && targets.pelvis !== undefined) {
+    const twist = wrapAngleDiff(
+      yawOfWorldQuat(targets.spine.getWorldQuaternion(scratch.q1)),
+      yawOfWorldQuat(targets.pelvis.getWorldQuaternion(scratch.q2)),
+    );
+    if (twist > aux.twist) aux.twist = twist;
+  }
+  if (targets.tip !== undefined) {
+    const pt = targets.tip.getWorldPosition(new Vector3());
+    if (aux.prevTip !== undefined) aux.tipArc += pt.distanceTo(aux.prevTip);
+    aux.prevTip = pt;
+  }
+  if (targets.foot !== undefined) {
+    const fy = targets.foot.getWorldPosition(new Vector3()).y;
+    if (fy < aux.minFoot) aux.minFoot = fy;
+    if (fy > aux.maxFoot) aux.maxFoot = fy;
+  }
+}
+
+function summarizeJointSnaps(snaps: ReadonlyArray<JointFrameSnap>): { readonly maxDist: number; readonly maxAngle: number; readonly seamDist: number; readonly seamAngle: number } {
+  const stepMax = { dist: 0, angle: 0 };
+  for (let i = 1; i < snaps.length; i += 1) {
+    const a = snaps[i - 1]; const b = snaps[i];
+    if (a === undefined || b === undefined) continue;
+    const d = compareJointSnaps(a, b);
+    if (d.dist > stepMax.dist) stepMax.dist = d.dist;
+    if (d.angle > stepMax.angle) stepMax.angle = d.angle;
+  }
+  const first = snaps[0];
+  const last = snaps[snaps.length - 1];
+  const seam = first !== undefined && last !== undefined ? compareJointSnaps(first, last) : { dist: 0, angle: 0 };
+  return { maxDist: stepMax.dist, maxAngle: stepMax.angle, seamDist: seam.dist, seamAngle: seam.angle };
+}
+
+function buildJointStatsMap(joints: ReadonlyArray<Object3D>, perJoint: ReadonlyArray<JointAcc>): Record<string, JointAngleStats> {
+  const out: Record<string, JointAngleStats> = {};
+  for (let j = 0; j < joints.length; j += 1) {
+    const name = joints[j]?.name;
+    const rec = perJoint[j];
+    if (name !== undefined && rec !== undefined) {
+      const minRad = Number.isFinite(rec.min) ? rec.min : 0;
+      out[name] = { minRad, maxRad: rec.max, spanRad: Math.max(0, rec.max - minRad), maxStepRad: rec.maxStep };
+    }
+  }
+  return out;
+}
+
+/**
+ * Headless skeletal clip measurement (0 GPU, 0 Chrome): evaluates a Three.js `AnimationClip` across `frames`
+ * on any `Rig.instantiate()` or `.glb` `Object3D`, reporting per-joint angle ranges, spine-vs-pelvis twist,
+ * tip arc length, foot height bounds, max per-frame step/angle jump, and loop-closure seam error!
+ */
+export function measureClipJoints(root: Object3D, clip: AnimationClip, opts: MeasureClipJointsOptions = {}): ClipJointReport {
+  const frames = Math.max(2, Math.floor(opts.frames ?? 24));
+  const joints = collectTrackedJoints(root);
+  const restLocal = joints.map((j) => j.quaternion.clone());
+  const restPos = joints.map((j) => j.position.clone());
+  const spine = findNamedJoint(joints, opts.spine, /spine|chest|torso/iu);
+  const pelvis = findNamedJoint(joints, opts.pelvis, /pelvis|hips|root/iu);
+  const tip = findNamedJoint(joints, opts.tip, /tip|blade|hand|wrist/iu);
+  const foot = findNamedJoint(joints, opts.foot, /foot|ankle|toe/iu);
+  const targets = {
+    ...(spine === undefined ? {} : { spine }),
+    ...(pelvis === undefined ? {} : { pelvis }),
+    ...(tip === undefined ? {} : { tip }),
+    ...(foot === undefined ? {} : { foot }),
+  };
+
+  const mixer = new AnimationMixer(root);
+  const action = mixer.clipAction(clip);
+  // Clamp at t = clip.duration (LoopOnce) so the final frame truly evaluates the end pose and open clips report real seam error!
+  action.setLoop(LoopOnce, 1);
+  action.clampWhenFinished = true;
+  action.play();
+  const perJoint: JointAcc[] = joints.map(() => ({ min: Infinity, max: 0, maxStep: 0, prevQ: undefined }));
+  const snaps: JointFrameSnap[] = [];
+  const aux: AuxClipAcc = { twist: 0, tipArc: 0, prevTip: undefined, minFoot: Infinity, maxFoot: -Infinity };
+  const scratch = { q1: new Quaternion(), q2: new Quaternion() };
+
+  for (let i = 0; i < frames; i += 1) {
+    mixer.setTime((i / (frames - 1)) * clip.duration);
+    root.updateMatrixWorld(true);
+    snaps.push(captureJointSnap(joints));
+    updatePerJointAcc(joints, restLocal, perJoint);
+    updateAuxClipAcc(targets, aux, scratch);
+  }
+  mixer.stopAllAction();
+  mixer.uncacheRoot(root);
+  for (let j = 0; j < joints.length; j += 1) {
+    const restQ = restLocal[j];
+    const restP = restPos[j];
+    if (restQ !== undefined) joints[j]?.quaternion.copy(restQ);
+    if (restP !== undefined) joints[j]?.position.copy(restP);
+  }
+  root.updateMatrixWorld(true);
+
+  const summary = summarizeJointSnaps(snaps);
+  return {
+    clip: clip.name,
+    durationSec: clip.duration,
+    frames,
+    joints: buildJointStatsMap(joints, perJoint),
+    maxStepDist: summary.maxDist,
+    maxAngleDeltaRad: summary.maxAngle,
+    seamDist: summary.seamDist,
+    seamAngleRad: summary.seamAngle,
+    maxSpinePelvisTwistRad: aux.twist,
+    tipArcLength: aux.tipArc,
+    minFootY: Number.isFinite(aux.minFoot) ? aux.minFoot : 0,
+    maxFootY: Number.isFinite(aux.maxFoot) ? aux.maxFoot : 0,
+  };
 }

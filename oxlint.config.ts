@@ -27,6 +27,18 @@ export default defineConfig({
       },
     },
     {
+      files: ["**/packages/kairos/src/testing/motion.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: ["three", "pixi.js"],
+            patterns: ["three/*", "pixi.js/*", "../client/*", "../client-2d/*", "kairos/client/*", "kairos/client-2d/*"],
+          },
+        ],
+      },
+    },
+    {
       files: ["**/packages/kairos/src/**/*.ts"],
       rules: {
         "kairos/no-domain-jargon": "error",

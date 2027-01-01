@@ -1,21 +1,25 @@
-// kairos/client/renderer — WebGPU-first Three.js r188 renderer: economic T480 defaults (antialias:false + FXAA, maxPixelRatio:1.5,
-// Bloom 0.25x, single composable pipeline scene -> bloom -> compose(Node<"vec4">) -> fxaa, configurable toneMapping, generic Camera + ArrayCamera sub-viewports,
-// kr.warm(scene, camera) on real post target, DRS with VSync plateau probing & injectable clock, off by default on external Dawn device) & FixedLoop.
+// kairos/client/renderer — WebGPU-first Three.js r188 & ThreeRT native renderer: economic T480 defaults (antialias:false + FXAA, maxPixelRatio:1.5,
+// Bloom 0.25x, single composable pipeline scene -> bloom -> compose -> renderOutput -> fxaa -> Zero-WebView Skia/Canvas2D HUD overlay),
+// ThreeRT runtime detection + optional passes (batching / hybrid HWRT / adaptive tessellation), generic Camera + ArrayCamera sub-viewports,
+// kr.warm(scene, camera) on real post target, DRS with VSync plateau probing (auto-yields to ThreeRT temporal scaler) & FixedLoop.
 
 import { Predicate } from "effect";
 import {
   ACESFilmicToneMapping,
   ArrayCamera,
+  CanvasTexture,
   Node,
   PerspectiveCamera,
   RenderPipeline,
+  SRGBColorSpace,
   Vector4,
   WebGPURenderer,
   type Camera,
   type Scene,
+  type Texture,
   type ToneMapping,
 } from "three/webgpu";
-import { pass, renderOutput, rtt } from "three/tsl";
+import { mix, pass, renderOutput, rtt, screenUV, texture, vec4 } from "three/tsl";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
 import { fxaa } from "three/addons/tsl/display/FXAANode.js";
 import {
@@ -29,6 +33,7 @@ import {
   type FrameScheduler,
   type RenderLoop,
 } from "./_frame.ts";
+import type { HudCanvasLike, HudSurface } from "./hud.ts";
 
 export {
   createDrsController,
@@ -52,6 +57,35 @@ export interface BloomOptions {
   readonly bloomPasses?: number;
 }
 
+export interface ThreeRTPassHandle {
+  prepare?(scene: Scene, camera: Camera): Promise<void> | void;
+  dispose?(): void;
+}
+
+export interface ThreeRTHybridStats {
+  readonly active?: boolean;
+  readonly bounce?: boolean;
+  readonly rasterReason?: string | null;
+  readonly renderWidth?: number;
+  readonly renderHeight?: number;
+  readonly outputWidth?: number;
+  readonly outputHeight?: number;
+  readonly triangles?: number;
+  readonly instances?: number;
+  readonly upscaler?: string;
+  readonly denoiser?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface ThreeRTState {
+  /** True when running inside the native ThreeRT runtime (`globalThis.ThreeRT` present). */
+  readonly isNativeRuntime: boolean;
+  /** True when ThreeRT's Hardware Ray Tracing pass is currently switched on. */
+  readonly rayTracingEnabled: boolean;
+  /** Returns the latest Hybrid RT pass statistics when active, or `null` on pure raster / browser WebGPU. */
+  hybridStats(): ThreeRTHybridStats | null;
+}
+
 export interface KairosRendererOptions {
   readonly container?: HTMLElement;
   readonly canvas?: HTMLCanvasElement;
@@ -66,6 +100,10 @@ export interface KairosRendererOptions {
   readonly exposure?: number;
   readonly bloom?: boolean | BloomOptions;
   readonly compose?: (frame: Node<"vec4">) => Node;
+  /** Optional Zero-WebView Skia/Canvas2D HUD surface composited post-tonemap directly inside the WebGPU RenderPipeline! */
+  readonly hud?: HudSurface;
+  /** Optional ThreeRT acceleration pass installers (e.g. `enableBatching`, `enableHybridRayTracing`, `enableAdaptiveTessellation`). */
+  readonly passes?: ReadonlyArray<(renderer: WebGPURenderer) => ThreeRTPassHandle | void>;
   readonly drs?: boolean | DrsOptions;
   /** Optional monotonic clock in ms for deterministic DRS sampling (defaults to `performance.now`). */
   readonly now?: () => number;
@@ -77,8 +115,9 @@ export interface KairosRenderer {
   readonly backend: RendererBackend;
   readonly canvas: HTMLCanvasElement;
   readonly drsScale: number;
+  readonly threeRT: ThreeRTState;
   render(scene: Scene, camera: Camera): void;
-  /** Pre-compiles scene shaders against the real active post-process pass target (prevents first-frame hitches!). */
+  /** Pre-compiles scene shaders against the real active post-process pass target and prepares attached ThreeRT passes. */
   warm(scene: Scene, camera: Camera): Promise<void>;
   resize(width: number, height: number, camera?: Camera): void;
   dispose(): Promise<void>;
@@ -88,6 +127,35 @@ function detectBackend(renderer: WebGPURenderer): RendererBackend {
   const backend: unknown = renderer.backend;
   if (Predicate.isObject(backend) && backend.isWebGPUBackend === true) return "webgpu";
   return "webgl2";
+}
+
+function isHybridStatsObject(value: unknown): value is ThreeRTHybridStats {
+  return Predicate.isObject(value);
+}
+
+/** Detects whether the current host is the native ThreeRT runtime (`globalThis.ThreeRT`). */
+export function isThreeRTRuntime(): boolean {
+  const root: unknown = globalThis;
+  return Predicate.isObject(root) && Predicate.isObject(root.ThreeRT);
+}
+
+export function readThreeRTState(renderer: WebGPURenderer): ThreeRTState {
+  const host: unknown = renderer;
+  const readRtEnabled = (): boolean =>
+    Predicate.isObject(host) && host.rayTracingEnabled === true;
+  const readStats = (): ThreeRTHybridStats | null => {
+    if (!Predicate.isObject(host)) return null;
+    if (typeof host.getHybridStats === "function") {
+      const stats: unknown = host.getHybridStats();
+      return isHybridStatsObject(stats) ? stats : null;
+    }
+    return isHybridStatsObject(host.hybridStats) ? host.hybridStats : null;
+  };
+  return {
+    isNativeRuntime: isThreeRTRuntime(),
+    get rayTracingEnabled(): boolean { return readRtEnabled(); },
+    hybridStats: readStats,
+  };
 }
 
 interface ResolvedBloom {
@@ -143,7 +211,26 @@ interface PipelineHandle {
 interface PostPipelineSpec {
   readonly bloomCfg: ResolvedBloom | undefined;
   readonly compose: ((frame: Node<"vec4">) => Node) | undefined;
+  readonly hudTex: Texture | undefined;
   readonly useFxaa: boolean;
+}
+
+function createHudTexture(canvas: HudCanvasLike): Texture | undefined {
+  if (typeof HTMLCanvasElement !== "undefined" && canvas instanceof HTMLCanvasElement) {
+    const tex = new CanvasTexture(canvas);
+    tex.colorSpace = SRGBColorSpace;
+    tex.flipY = false;
+    tex.needsUpdate = true;
+    return tex;
+  }
+  if (typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas) {
+    const tex = new CanvasTexture(canvas);
+    tex.colorSpace = SRGBColorSpace;
+    tex.flipY = false;
+    tex.needsUpdate = true;
+    return tex;
+  }
+  return undefined;
 }
 
 function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: Camera, spec: PostPipelineSpec): PipelineHandle {
@@ -156,11 +243,18 @@ function buildPostPipeline(renderer: WebGPURenderer, scene: Scene, camera: Camer
   }
   const withBloom = bloomPass === undefined ? sceneColor : bloomPass.add(sceneColor);
   const withCompose = spec.compose === undefined ? withBloom : spec.compose(withBloom);
-  const rendered: unknown = spec.useFxaa ? renderOutput(withCompose) : undefined;
-  const fxaaRtt = rendered instanceof Node ? rtt(rendered) : undefined;
-  const finalOut = fxaaRtt instanceof Node ? fxaa(fxaaRtt) : withCompose;
+  const needsManualOutput = spec.useFxaa || spec.hudTex !== undefined;
+  const rendered = needsManualOutput ? renderOutput(withCompose) : undefined;
+  const withHud: unknown = rendered !== undefined && spec.hudTex !== undefined
+    ? (() => {
+        const hudSample = texture(spec.hudTex, screenUV);
+        return vec4(mix(rendered.rgb, hudSample.rgb, hudSample.a), 1);
+      })()
+    : rendered;
+  const fxaaRtt = spec.useFxaa && withHud instanceof Node ? rtt(withHud) : undefined;
+  const finalOut = fxaaRtt instanceof Node ? fxaa(fxaaRtt) : (withHud instanceof Node ? withHud : withCompose);
   const pipeline = new RenderPipeline(renderer, finalOut);
-  pipeline.outputColorTransform = !spec.useFxaa;
+  pipeline.outputColorTransform = !needsManualOutput;
   return {
     pipeline,
     async compileAsync(): Promise<void> {
@@ -228,12 +322,25 @@ export function syncArrayCameraViewports(camera: Camera, width: number, height: 
   }
 }
 
-function resolve3dDrs(drsOpt: boolean | DrsOptions | undefined, externalDevice: boolean): DrsController | undefined {
-  const enabled = drsOpt === undefined ? !externalDevice : drsOpt !== false;
+export function resolve3dDrs(drsOpt: boolean | DrsOptions | undefined, externalDevice: boolean, nativeRtActive = false): DrsController | undefined {
+  const enabled = drsOpt === undefined ? (!externalDevice && !nativeRtActive) : drsOpt !== false;
   return enabled ? createDrsController(Predicate.isObject(drsOpt) ? drsOpt : {}) : undefined;
 }
 
-export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
+function installThreeRTPasses(
+  renderer: WebGPURenderer,
+  installers: ReadonlyArray<(renderer: WebGPURenderer) => ThreeRTPassHandle | void> | undefined,
+): ReadonlyArray<ThreeRTPassHandle> {
+  if (installers === undefined || installers.length === 0) return [];
+  const installed: ThreeRTPassHandle[] = [];
+  for (const install of installers) {
+    const handle = install(renderer);
+    if (handle !== undefined) installed.push(handle);
+  }
+  return installed;
+}
+
+function validateRendererOptions(options: KairosRendererOptions): { readonly useMsaa: boolean; readonly useFxaa: boolean; readonly baseDpr: number } {
   if (options.container === undefined && options.canvas === undefined) {
     throw new RangeError("createKairosRenderer requires options.container or options.canvas");
   }
@@ -243,6 +350,10 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   const useMsaa = options.antialias === true;
   const useFxaa = options.fxaa ?? !useMsaa;
   const baseDpr = Math.min(globalThis.devicePixelRatio || 1, options.maxPixelRatio ?? 1.5);
+  return { useMsaa, useFxaa, baseDpr };
+}
+
+function buildWebGpuRenderer(options: KairosRendererOptions, useMsaa: boolean, baseDpr: number): WebGPURenderer {
   const renderer = new WebGPURenderer({
     antialias: useMsaa,
     ...(options.canvas === undefined ? {} : { canvas: options.canvas }),
@@ -252,6 +363,12 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   renderer.shadowMap.enabled = options.shadows !== false;
   renderer.toneMapping = options.toneMapping ?? ACESFilmicToneMapping;
   renderer.toneMappingExposure = options.exposure ?? 1.0;
+  return renderer;
+}
+
+export async function createKairosRenderer(options: KairosRendererOptions): Promise<KairosRenderer> {
+  const { useMsaa, useFxaa, baseDpr } = validateRendererOptions(options);
+  const renderer = buildWebGpuRenderer(options, useMsaa, baseDpr);
 
   const { w: initW, h: initH } = resolveInitialSize(options);
   const sizeRef = { w: initW, h: initH };
@@ -262,10 +379,22 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
   mountCanvas3d(options.container, canvas);
   attachDeviceLost(renderer, options.onDeviceLost);
 
+  const threeRT = readThreeRTState(renderer);
+  const installedPasses = installThreeRTPasses(renderer, options.passes);
+
+  const hud = options.hud;
+  hud?.resize(initW, initH, baseDpr);
+  const hudTex = hud === undefined ? undefined : createHudTexture(hud.canvas);
+  const hudSync = { version: hud?.version ?? -1 };
+
   const bloomCfg = resolveBloomConfig(options.bloom);
-  const postSpec: PostPipelineSpec = { bloomCfg, compose: options.compose, useFxaa };
-  const needsPipeline = bloomCfg !== undefined || options.compose !== undefined || useFxaa;
-  const drsDriver = createDrsDriver(resolve3dDrs(options.drs, options.device !== undefined), options.now, (scale) => { renderer.setPixelRatio(baseDpr * scale); });
+  const postSpec: PostPipelineSpec = { bloomCfg, compose: options.compose, hudTex, useFxaa };
+  const needsPipeline = bloomCfg !== undefined || options.compose !== undefined || hudTex !== undefined || useFxaa;
+  const drsDriver = createDrsDriver(
+    resolve3dDrs(options.drs, options.device !== undefined, threeRT.rayTracingEnabled),
+    options.now,
+    (scale) => { renderer.setPixelRatio(baseDpr * scale); },
+  );
 
   const pipelineState: { handle: PipelineHandle | undefined; scene: Scene | undefined; camera: Camera | undefined } = {
     handle: undefined,
@@ -292,13 +421,21 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     return handle;
   }
 
+  function syncHudTexture(): void {
+    if (hud === undefined || hudTex === undefined || hud.version === hudSync.version) return;
+    hudSync.version = hud.version;
+    hudTex.needsUpdate = true;
+  }
+
   return {
     renderer,
     backend: detectBackend(renderer),
     canvas,
     get drsScale(): number { return drsDriver.scale; },
+    threeRT,
     render(scene: Scene, camera: Camera): void {
       drsDriver.tick();
+      syncHudTexture();
       // Sync ArrayCamera sub-viewports AFTER drsDriver.tick() so DRS pixelRatio changes take effect immediately!
       syncArrayCameraViewports(camera, sizeRef.w, sizeRef.h, baseDpr * drsDriver.scale, needsPipeline);
       if (needsPipeline) {
@@ -308,7 +445,9 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
       renderer.render(scene, camera);
     },
     async warm(scene: Scene, camera: Camera): Promise<void> {
+      syncHudTexture();
       syncArrayCameraViewports(camera, sizeRef.w, sizeRef.h, baseDpr * drsDriver.scale, needsPipeline);
+      await Promise.all(installedPasses.map((passHandle) => Promise.resolve(passHandle.prepare?.(scene, camera))));
       if (needsPipeline) {
         await getOrBuildPipeline(scene, camera).compileAsync();
         return;
@@ -320,6 +459,7 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
       sizeRef.w = Math.max(1, Math.floor(width));
       sizeRef.h = Math.max(1, Math.floor(height));
       renderer.setSize(sizeRef.w, sizeRef.h, false);
+      hud?.resize(sizeRef.w, sizeRef.h, baseDpr);
       if (camera !== undefined) {
         syncArrayCameraViewports(camera, sizeRef.w, sizeRef.h, baseDpr * drsDriver.scale, needsPipeline);
         if (camera instanceof PerspectiveCamera) {
@@ -330,6 +470,10 @@ export async function createKairosRenderer(options: KairosRendererOptions): Prom
     },
     async dispose(): Promise<void> {
       disposePipeline();
+      hudTex?.dispose();
+      for (let i = installedPasses.length - 1; i >= 0; i -= 1) {
+        installedPasses[i]?.dispose?.();
+      }
       if (options.container !== undefined) canvas.remove();
       await renderer.dispose();
     },

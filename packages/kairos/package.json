@@ -1,6 +1,6 @@
 {
   "name": "kairos",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "private": false,
   "description": "Data-oriented, Effect v4-native, genre-agnostic 3D & 2D simulation engine (SoA ECS + WebGPU Three.js/PixiJS v8 clients + Vite 8 CLI).",
   "license": "MIT",
@@ -51,6 +51,7 @@
     "./client/fx-clock": "./src/client/fx-clock.ts",
     "./client/camera": "./src/client/camera.ts",
     "./client/input": "./src/client/input.ts",
+    "./client/hud": "./src/client/hud.ts",
     "./client/renderer": "./src/client/renderer.ts",
     "./client/light": "./src/client/light.ts",
     "./client/sound": "./src/client/sound.ts",
@@ -60,6 +61,7 @@
     "./client/terrain": "./src/client/terrain.ts",
     "./client/anim": "./src/client/anim.ts",
     "./client/vfx": "./src/client/vfx.ts",
+    "./client/slash": "./src/client/slash.ts",
     "./client/ui": "./src/client/ui.ts",
     "./client-2d/renderer": "./src/client-2d/renderer.ts",
     "./client-2d/stage": "./src/client-2d/stage.ts",
