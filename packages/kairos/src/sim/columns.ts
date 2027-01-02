@@ -123,7 +123,7 @@ export function defineComponent<const Name extends string, const Shape extends C
 }
 
 // Built-in Transform component — single source of truth for spatial position and heading across the entire World!
-export const Transform = defineComponent("transform", {
+export const Transform = /* @__PURE__ */ defineComponent("transform", {
   x: Col.f64,
   y: Col.f64,
   z: Col.f64,
@@ -131,11 +131,11 @@ export const Transform = defineComponent("transform", {
 });
 
 // Pure ECS visual identity & socket attachment components (zero `three`, 100% deterministic in StateHash & Prefab!).
-export const Visual = defineComponent("visual", {
+export const Visual = /* @__PURE__ */ defineComponent("visual", {
   asset: Col.u16,
 });
 
-export const Attached = defineComponent("attached", {
+export const Attached = /* @__PURE__ */ defineComponent("attached", {
   parent: Col.entity,
   socket: Col.u8,
 });

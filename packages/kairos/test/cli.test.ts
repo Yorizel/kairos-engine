@@ -57,6 +57,21 @@ describe("kairos CLI: defineApp, build --target web, doctor, preview, bench stat
       const doc = await runDoctor(scenePath);
       expect(doc.ok).toBe(true);
       expect(doc.metrics?.drawCalls).toBe(1);
+
+      // v0.20.3 regression: large 1000m-radius island/map model frames within dynamic near/far planes (0 focus_offscreen!)
+      const giantPath = join(scratch, "src/giant.ts");
+      writeFileSync(
+        giantPath,
+        [
+          'import { BoxGeometry, Mesh, MeshStandardMaterial } from "three/webgpu";',
+          "export function model() {",
+          "  return new Mesh(new BoxGeometry(1600, 400, 1200), new MeshStandardMaterial({ color: 0x557766 }));",
+          "}",
+        ].join("\n"),
+      );
+      const giantDoc = await runDoctor(giantPath);
+      expect(giantDoc.ok).toBe(true);
+      expect(giantDoc.issues).toEqual([]);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

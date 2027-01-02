@@ -36,9 +36,12 @@ function doctorModel(obj: Object3D, budget: Doctor3dBudget): Doctor3dReport {
   const box = new Box3().setFromObject(obj);
   const center = box.getCenter(new Vector3());
   const radius = Math.max(0.5, box.getSize(new Vector3()).length() * 0.5);
-  const camera = new PerspectiveCamera(45, 16 / 9, 0.05, 200);
+  const near = Math.max(0.05, radius * 0.005);
+  const far = Math.max(200, radius * 12);
+  const camera = new PerspectiveCamera(45, 16 / 9, near, far);
   camera.position.set(center.x + radius * 2, center.y + radius, center.z + radius * 2);
   camera.lookAt(center);
+  camera.updateProjectionMatrix();
   const report = auditScene(scene, camera, { focus: { x: center.x, y: center.y, z: center.z }, ignoreOccluders: [obj], budget });
   rig.dispose();
   return { ok: report.ok, summary: formatSummary3d(report.metrics, budget, report.issues.length), issues: report.issues, metrics: report.metrics };

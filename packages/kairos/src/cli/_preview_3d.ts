@@ -106,6 +106,9 @@ async function renderAnimStrip(
   const { r, scene, cam } = ctx;
   const { center, radius } = frameSubject(obj);
   const dist = radius * 2.8;
+  cam.near = Math.max(0.05, radius * 0.005);
+  cam.far = Math.max(200, radius * 12);
+  cam.updateProjectionMatrix();
   const clip = obj.animations.find((a) => a.name === clipName);
   if (clip === undefined) throw new RangeError(`Unknown clip "${clipName}". Available: [${obj.animations.map((a) => a.name).join(", ")}]`);
   // Reuse the single canonical animation measurer from testing/scene.ts!
@@ -134,6 +137,9 @@ async function renderAnimStrip(
 function renderModelSheet(r: Awaited<ReturnType<typeof makeRenderer>>["renderer"], scene: Scene, cam: PerspectiveCamera, obj: Object3D, outPath: string): string {
   const { center, radius, maxY } = frameSubject(obj);
   const dist = radius * 2.8;
+  cam.near = Math.max(0.05, radius * 0.005);
+  cam.far = Math.max(200, radius * 12);
+  cam.updateProjectionMatrix();
   const ruler = makeHeightRuler(maxY, center.x - radius * 0.85);
   scene.add(ruler);
   scene.background = new Color(0x1c212b);

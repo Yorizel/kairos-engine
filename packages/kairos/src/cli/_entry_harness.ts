@@ -45,7 +45,11 @@ async function mount3dPreview(build: () => unknown): Promise<void> {
       scene.add(built);
       const box = new Box3().setFromObject(built);
       const center = box.getCenter(new Vector3());
-      const dist = Math.max(2.5, box.getSize(new Vector3()).length() * 1.4);
+      const radius = Math.max(0.5, box.getSize(new Vector3()).length() * 0.5);
+      const dist = Math.max(2.5, radius * 2.8);
+      camera.near = Math.max(0.05, radius * 0.005);
+      camera.far = Math.max(200, radius * 12);
+      camera.updateProjectionMatrix();
       camera.position.set(center.x + dist * 0.7, center.y + dist * 0.45, center.z + dist * 0.85);
       camera.lookAt(center);
     }
