@@ -13,13 +13,14 @@ description: Build high-FPS 2D games in Kairos Engine over PixiJS v8 (`kairos/pi
 ## Performance & Parity Rules
 - **Declarative & Lazy `SpriteAsset`:** `texture`, `frames`, and `flashTexture` accept `SpriteSource = Texture | string | (() => Texture)`. Entities carry only `Visual.fields.asset` (1-based index). `Texture` and URL strings (`Assets.load` / custom `options.load`) are borrowed; `() => Texture` builders transfer ownership of the returned `Texture` & `TextureSource` to Stage (use `Texture.from(canvas, true)` to skip Pixi's global cache).
 - **Zero-stutter `stage.warm(renderer?)` & clean `stage.dispose()`:** `await stage.warm(kr)` resolves all declarative assets and uploads unique `TextureSource`s via `renderer.renderer.texture.initSource(src)` (note: Pixi GC may evict textures unused for 60 s). `stage.dispose()` detaches sprites/filters before destroying Stage-owned textures and unloading borrowed URL sources with **zero `[BindGroup]` warnings**.
+- **Thin-client mode without `World`:** drive `Stage2d` directly from `makeViewClient` snapshots using `stage.capture()` + `stage.projectActors(actors, alpha)` (`Stage2dActor`: `id`, `asset` index or string id, `x`/`y`/`z`, `yaw`, `frame`, `tint` preserved across hit-flashes, `scale`) and pass `CueEmission[]` directly to `presenter.present(cues)` — **zero `sim/world.ts` in the 2D client bundle!**
 - **RenderGroups, flat particles & 1-quad GPU Tilemap:** `makeStage` uses `isRenderGroup: true` layers, pooled `BitmapText` floaters, pooled flash overlays, and `Culler`. `makeTilemap` draws an entire grid in 1 draw call; `{ ...stage.cues, ...vfx.cues, ...camera.cues }` plugs directly into `makePresenter`.
 
 ## Headless 2D Stage (Lazy Builder + `warm`), Camera, VFX, Tilemap & Presenter Verification
 ```ts
 import { Container, Texture } from "pixi.js";
 import { makePresenter } from "kairos/client";
-import { Visual, definePlugin, makeWorld } from "kairos/sim";
+import { Visual, definePlugin, entityId, makeWorld } from "kairos/sim";
 import { makeCamera, makeRgbaTexture, makeStage, makeTilemap, makeVfx } from "kairos/pixi";
 import { auditScene } from "kairos/testing/pixi";
 
@@ -64,6 +65,8 @@ export function verify2dHeadless(): void {
   map.flush();
 
   if (!auditScene(root).ok) throw new Error("2D scene audit failed");
+  stage.projectActors([{ id: entityId(99), asset: "hero", x: 1, y: 0, z: 2, tint: 0xaaccff }], 1);
+  if (stage.size !== 1) throw new Error("Expected 1 projected 2D actor");
   map.dispose();
   vfx.dispose();
   stage.dispose();

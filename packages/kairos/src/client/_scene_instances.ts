@@ -1,4 +1,4 @@
-// Internal Stage crowd-instancing manager powering `VisualAsset.instances?: number` over `makeInstances` (GPU pose textures + interpolation + flash!).
+// Internal Stage crowd-instancing manager (`VisualAsset.instances?: number` over `makeInstances`) + shared actor resolution/validation helpers.
 
 import { Matrix4, Quaternion, Vector3, type AnimationClip, type Object3D, type Scene } from "three/webgpu";
 import type { EntityId } from "../protocol/ids.ts";
@@ -15,12 +15,115 @@ export interface InstancedAssetConfig {
   readonly shadows: boolean;
 }
 
+export interface StageActor {
+  readonly id: EntityId;
+  /** 1-based index into `StageOptions.assets` OR string `VisualAsset.id` (`0` hides/drops; invalid index or unknown id throws `RangeError`). */
+  readonly asset: number | string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly yaw: number;
+  readonly clip?: StageClipSpec;
+  /** Optional socket attachment (`parent` entity + 0-based `socket` index on parent's `VisualAsset.sockets`). */
+  readonly attach?: { readonly parent: EntityId; readonly socket: number };
+  /** Per-actor albedo tint hex (applied on `VisualAsset.instances` / `makeInstances`; resets to `0xffffff` when omitted). */
+  readonly tint?: number;
+}
+
+export interface ResolvedStageItem {
+  readonly id: EntityId;
+  readonly assetIndex: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly yaw: number;
+  readonly clipSpec: StageClipSpec | undefined;
+  readonly attach: { readonly parent: EntityId; readonly socket: number } | undefined;
+  readonly tint: number | undefined;
+}
+
+export function resolveAssetRef(
+  ref: number | string,
+  assetCount: number,
+  assetIndexById: ReadonlyMap<string, number>,
+): number {
+  if (typeof ref === "string") {
+    const idx = assetIndexById.get(ref);
+    if (idx === undefined) {
+      throw new RangeError(`Unknown Stage asset id "${ref}". Available assets: [${Array.from(assetIndexById.keys()).join(", ")}]`);
+    }
+    return idx;
+  }
+  if (ref === 0) return 0;
+  if (!Number.isInteger(ref) || ref < 0 || ref > assetCount) {
+    throw new RangeError(`Invalid Stage asset index ${String(ref)} (expected 0..${String(assetCount)})`);
+  }
+  return ref;
+}
+
+export function assertValidStageAttachments(
+  items: ReadonlyArray<ResolvedStageItem>,
+  isInstanced: (assetIndex: number) => boolean,
+): void {
+  const parentByChild = new Map<EntityId, EntityId>();
+  for (const it of items) {
+    if (it.attach === undefined) continue;
+    if (isInstanced(it.assetIndex)) {
+      throw new RangeError(`Instanced Stage entity ${String(it.id)} cannot attach to a socket`);
+    }
+    if (it.attach.parent === it.id) {
+      throw new RangeError(`Stage entity ${String(it.id)} cannot attach to itself`);
+    }
+    parentByChild.set(it.id, it.attach.parent);
+  }
+  for (const start of parentByChild.keys()) {
+    const seen = new Set<EntityId>([start]);
+    let cur = parentByChild.get(start);
+    while (cur !== undefined) {
+      if (seen.has(cur)) throw new RangeError(`Stage attachment cycle detected involving entity ${String(cur)}`);
+      seen.add(cur);
+      cur = parentByChild.get(cur);
+    }
+  }
+}
+
+export function prepareStageActors(
+  actors: ReadonlyArray<StageActor>,
+  assetCount: number,
+  assetIndexById: ReadonlyMap<string, number>,
+  isInstanced: (assetIndex: number) => boolean,
+): { readonly items: ReadonlyArray<ResolvedStageItem>; readonly desiredAssets: ReadonlyMap<EntityId, number> } {
+  const seenIds = new Set<EntityId>();
+  const desiredAssets = new Map<EntityId, number>();
+  const items: ResolvedStageItem[] = [];
+  for (const actor of actors) {
+    if (seenIds.has(actor.id)) throw new RangeError(`Duplicate actor id ${String(actor.id)} in Stage.projectActors()`);
+    seenIds.add(actor.id);
+    const assetIndex = resolveAssetRef(actor.asset, assetCount, assetIndexById);
+    if (assetIndex === 0) continue;
+    desiredAssets.set(actor.id, assetIndex);
+    items.push({
+      id: actor.id,
+      assetIndex,
+      x: actor.x,
+      y: actor.y,
+      z: actor.z,
+      yaw: actor.yaw,
+      clipSpec: actor.clip,
+      attach: actor.attach,
+      tint: actor.tint,
+    });
+  }
+  assertValidStageAttachments(items, isInstanced);
+  return { items, desiredAssets };
+}
+
 interface InstancedEntityState {
   readonly entity: EntityId;
   readonly assetIndex: number;
   slot: number;
   readonly prev: { x: number; y: number; z: number; yaw: number };
-  seeded: boolean;
+  readonly curr: { x: number; y: number; z: number; yaw: number };
   clip: string | undefined;
   clipTime: number;
   clipLoop: boolean;
@@ -34,8 +137,8 @@ export interface StageInstancedCrowd {
   bindAssetModel(assetIndex: number, model: Object3D, clips?: ReadonlyArray<AnimationClip>): void;
   setLoadError(assetIndex: number, error: unknown): void;
   capture(world: World, cols: { readonly x: ReturnType<World["read"]>; readonly y: ReturnType<World["read"]>; readonly z: ReturnType<World["read"]>; readonly yaw: ReturnType<World["read"]> }): void;
+  captureLast(): void;
   syncEntity(args: {
-    readonly world: World;
     readonly id: EntityId;
     readonly assetIndex: number;
     readonly pose: { readonly x: number; readonly y: number; readonly z: number; readonly yaw: number };
@@ -43,8 +146,9 @@ export interface StageInstancedCrowd {
     readonly dt: number;
     readonly clipSpec: StageClipSpec | undefined;
     readonly origin: Vec3 | undefined;
+    readonly tint?: number;
   }): void;
-  pruneInactive(active: ReadonlySet<EntityId>): void;
+  pruneOrChanged(desiredAssets: ReadonlyMap<EntityId, number>): void;
   drop(id: EntityId): void;
   flushAll(): void;
   triggerFlash(entity: EntityId, spec: FlashSpec): boolean;
@@ -103,7 +207,8 @@ export function makeStageInstancedCrowd(scene: Scene, configs: ReadonlyArray<Ins
     if (existing !== undefined) dropEntity(id, existing);
     const created: InstancedEntityState = {
       entity: id, assetIndex, slot: -1,
-      prev: { x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw }, seeded: true,
+      prev: { x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw },
+      curr: { x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw },
       clip: undefined, clipTime: 0, clipLoop: true, playGen: undefined,
       flash: undefined, flashHex: 0xffffff,
     };
@@ -151,10 +256,19 @@ export function makeStageInstancedCrowd(scene: Scene, configs: ReadonlyArray<Ins
         ent.prev.yaw = cols.yaw.get(s);
       }
     },
-    syncEntity({ id, assetIndex, pose, alpha, dt, clipSpec, origin }): void {
+    captureLast(): void {
+      for (const ent of entities.values()) {
+        ent.prev.x = ent.curr.x;
+        ent.prev.y = ent.curr.y;
+        ent.prev.z = ent.curr.z;
+        ent.prev.yaw = ent.curr.yaw;
+      }
+    },
+    syncEntity({ id, assetIndex, pose, alpha, dt, clipSpec, origin, tint }): void {
       const err = loadErrors.get(assetIndex);
       if (err !== undefined) { loadErrors.delete(assetIndex); throw err; }
       const ent = ensureEntityState(id, assetIndex, pose);
+      ent.curr.x = pose.x; ent.curr.y = pose.y; ent.curr.z = pose.z; ent.curr.yaw = pose.yaw;
       applyClipProgress(ent, clipSpec, dt);
       const pool = pools.get(assetIndex);
       if (pool === undefined) return;
@@ -165,13 +279,17 @@ export function makeStageInstancedCrowd(scene: Scene, configs: ReadonlyArray<Ins
       tmpMat.compose(tmpPos.set(ix, iy, iz), tmpQuat.setFromAxisAngle(Y_AXIS, lerpYaw(ent.prev.yaw, pose.yaw, alpha)), UNIT_SCALE);
       pool.set(slot, {
         matrix: tmpMat,
+        tint: tint ?? 0xffffff,
         ...(ent.clip === undefined ? {} : { clip: ent.clip, time: ent.clipTime, loop: ent.clipLoop }),
         ...(ent.flash === undefined ? {} : { flash: { color: ent.flashHex, intensity: ent.flash.intensity } }),
       });
     },
-    pruneInactive(active): void {
+    pruneOrChanged(desiredAssets): void {
       for (const [id, ent] of Array.from(entities)) {
-        if (!active.has(id)) dropEntity(id, ent);
+        const nextAsset = desiredAssets.get(id);
+        if (nextAsset === undefined || nextAsset !== ent.assetIndex || !cfgByAsset.has(nextAsset)) {
+          dropEntity(id, ent);
+        }
       }
     },
     drop(id): void {

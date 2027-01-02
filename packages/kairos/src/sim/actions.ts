@@ -3,6 +3,7 @@
 import type { EntityId, SimTick } from "../protocol/ids.ts";
 import type { SavedActionsState } from "../protocol/state.ts";
 import {
+  assertCompiledProfile,
   compileProfile,
   validateActionDef,
   validateActionPatch,
@@ -131,6 +132,7 @@ export function makeActionRuntime(
       if (isAlive !== undefined && !isAlive(entity)) {
         throw new RangeError(`Cannot set profile on dead entity ${String(entity)}`);
       }
+      assertCompiledProfile(profile);
       profiles.set(entity, profile);
     },
     profileOf: (entity) => profiles.get(entity) ?? defaultProfile,

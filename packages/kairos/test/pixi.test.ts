@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Container, Texture } from "pixi.js";
 import { makePresenter } from "kairos/client";
 import { makeCamera, makeRgbaTexture, makeStage, makeTilemap, makeVfx } from "kairos/pixi";
-import { Transform, Visual, definePlugin, makeWorld } from "kairos/sim";
+import { Transform, Visual, definePlugin, entityId, makeWorld } from "kairos/sim";
 import { auditScene } from "kairos/testing/pixi";
 
 describe("kairos/pixi: Stage, Camera, VFX, Tilemap, RGBA Texture, Presenter .cues parity & auditScene", () => {
@@ -184,5 +184,59 @@ describe("kairos/pixi: Stage, Camera, VFX, Tilemap, RGBA Texture, Presenter .cue
     try { await stageErr.warm(); } catch (e: unknown) { caughtWarm = e; }
     expect(caughtWarm).toBeInstanceOf(AggregateError);
     stageErr.dispose();
+
+    // Stage2d.projectActors: string/index assets, capture+interpolation, asset-switch snap (no lerp from 0), baseTint restore after flash, scale composition & validation!
+    const rootP = new Container();
+    const tA = makeRgbaTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const tB = makeRgbaTexture(new Uint8Array([200, 200, 200, 255]), 1, 1);
+    const stageP = makeStage({
+      root: rootP,
+      plane: "xz",
+      pixelsPerMeter: 10,
+      assets: [
+        { id: "cardA", texture: tA, scale: 2 },
+        { id: "cardB", texture: tB, scale: 1 },
+      ],
+    });
+    const a1 = entityId(50);
+    stageP.projectActors([{ id: a1, asset: "cardA", x: 2, y: 0, z: 3, tint: 0x33ccff, scale: 1.5 }], 0.25);
+    expect(stageP.size).toBe(1);
+    expect(stageP.sprite(a1)?.position.x).toBeCloseTo(20, 4); // brand-new snaps even at alpha=0.25!
+    expect(stageP.sprite(a1)?.scale.x).toBeCloseTo(3, 4); // asset.scale(2) * actor.scale(1.5) = 3!
+    expect(stageP.sprite(a1)?.tint).toBe(0x33ccff);
+
+    // Hit-flash then expire -> restores baseTint (0x33ccff), NOT hardcoded 0xffffff!
+    stageP.flash(a1, { color: 0xff0000, durationSec: 0.05 });
+    expect(stageP.sprite(a1)?.tint).toBe(0xff0000);
+    stageP.stepPresentation(0.1);
+    expect(stageP.sprite(a1)?.tint).toBe(0x33ccff);
+
+    // capture() + alpha=0.5 interpolates smoothly from x=2 -> x=6 (screen 20 -> 60 @ 0.5 = 40)!
+    stageP.capture();
+    stageP.projectActors([{ id: a1, asset: "cardA", x: 6, y: 0, z: 3, tint: 0x33ccff }], 0.5);
+    expect(stageP.sprite(a1)?.position.x).toBeCloseTo(40, 4);
+
+    // Switching asset from cardA -> cardB snaps cleanly to new pose (even at alpha=0.25 — fixes old isNew bug!)
+    stageP.projectActors([{ id: a1, asset: "cardB", x: 12, y: 0, z: 0 }], 0.25);
+    expect(stageP.sprite(a1)?.position.x).toBeCloseTo(120, 4);
+    expect(stageP.sprite(a1)?.tint).toBe(0xffffff); // omitted tint resets to white!
+
+    // Duplicate actor id & unknown asset throw RangeError without mutating stage!
+    expect(() => stageP.projectActors([{ id: a1, asset: "cardA", x: 0, y: 0 }, { id: a1, asset: "cardB", x: 0, y: 0 }])).toThrow(RangeError);
+    expect(() => stageP.projectActors([{ id: a1, asset: "nope", x: 0, y: 0 }])).toThrow(RangeError);
+    expect(stageP.size).toBe(1);
+
+    // bind(world) clears actor-mode entries cleanly & project(world) validates invalid asset index WITHOUT wiping existing sprite!
+    stageP.bind(world);
+    expect(stageP.size).toBe(0);
+    if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 1);
+    stageP.project(1);
+    expect(stageP.size).toBe(1);
+    if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 99);
+    expect(() => stageP.project(1)).toThrow(RangeError);
+    expect(stageP.size).toBe(1);
+    stageP.dispose();
+    tA.destroy(true);
+    tB.destroy(true);
   });
 });

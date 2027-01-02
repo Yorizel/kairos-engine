@@ -23,6 +23,7 @@ export {
   type SpriteAsset,
   type SpriteSource,
   type Stage2d,
+  type Stage2dActor,
   type Stage2dCues,
   type Stage2dFlashCueSpec,
   type Stage2dFloaterCueSpec,

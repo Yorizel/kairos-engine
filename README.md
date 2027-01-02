@@ -34,7 +34,7 @@ Zero adapters, zero codegen, zero plugins padrão embutidos, 10 entrypoints cris
 
 - [`AGENTS.md`](./AGENTS.md) — constituição de engenharia e regras anti-bloat
 - [`docs/DESIGN.md`](./docs/DESIGN.md) — os 10 entrypoints e invariantes
-- [`docs/COEVOLUTION_ROADMAP.md`](./docs/COEVOLUTION_ROADMAP.md) — roadmap `v0.20.0 → v1.0.0`
+- [`docs/COEVOLUTION_ROADMAP.md`](./docs/COEVOLUTION_ROADMAP.md) — roadmap `v0.20.1 → v1.0.0`
 
 ## Comandos
 

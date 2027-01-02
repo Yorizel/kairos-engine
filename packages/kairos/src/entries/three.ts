@@ -54,6 +54,7 @@ export {
   type OverlayStyle,
   type RecoilSpec,
   type Stage,
+  type StageActor,
   type StageClipSpec,
   type StageCues,
   type StageFlashCueSpec,

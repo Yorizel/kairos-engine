@@ -3,7 +3,7 @@
 import type { StateHash } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { WorldState } from "../protocol/state.ts";
-import { hashActionDef, type ActionDef, type CompiledProfile } from "./_action_patch.ts";
+import { assertCompiledProfile, hashActionDef, type ActionDef, type CompiledProfile } from "./_action_patch.ts";
 import type { CueQueue } from "./_cues.ts";
 import type { TagLeasePool, TimedTagPool, WindowEventBuffer } from "./_window_leases.ts";
 import { loadEcsStore, saveEcsStore, type EcsStore, type TickIntentBuffer } from "./_world_ecs.ts";
@@ -32,6 +32,7 @@ function registerProfileInto(
   actionsByKey: Map<string, ActionDef>,
   scratch: DataView,
 ): void {
+  assertCompiledProfile(prof);
   byHash.set(prof.contentHash, prof);
   for (const act of prof.actions.values()) {
     actionsByKey.set(actionKey(act.id, hashActionDef(FNV_OFFSET_BASIS, act, scratch)), act);

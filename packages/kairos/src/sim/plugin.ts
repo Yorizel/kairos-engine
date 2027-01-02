@@ -1,7 +1,7 @@
 // kairos/sim/plugin — Composable Full-ECS Data-Driven PluginDef (`requires`, composite `plugins`, mergeable `defineCatalog`/`bindCatalog`, `defineTable`/`bindTable`, `onRestore`).
 
 import type { CueQueue } from "./_cues.ts";
-import type { ActionDef, CompiledProfile } from "./actions.ts";
+import type { ActionDef, ActionRuntime, CompiledProfile } from "./actions.ts";
 import type { AnyComponentDef, CatalogKey, ComponentShape, FieldHandle, ReadonlyNumericColumn, TableKey } from "./columns.ts";
 import type { AnyEventDef, EventDef, EventView } from "./events.ts";
 import type { StateMachineDef } from "./fsm.ts";
@@ -19,6 +19,10 @@ export interface RestoreClockView {
 }
 
 export type ReadonlyCueQueue = Omit<CueQueue, "emit" | "emitContactAt" | "clear">;
+
+export type ReadonlyActionsView = Readonly<
+  Pick<ActionRuntime, "isActive" | "activeAction" | "activeDef" | "activeGen" | "localTick" | "profileOf" | "compiledAction">
+>;
 
 /** Read-only World view passed to `PluginDef.onRestore` for rebuilding derived caches after `world.restore()` (no RNG stream mutation!). */
 export interface RestoreWorldView {
@@ -41,6 +45,7 @@ export interface RestoreWorldView {
 
 /** Read-only World view for authoritative seat-filtered network projections (`makeHost({ view })`) and thin-client read models. */
 export interface ProjectWorldView extends RestoreWorldView {
+  readonly actions: ReadonlyActionsView;
   readonly cues: ReadonlyCueQueue;
   events<Name extends string, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
   entityOf(controller: ControllerId): EntityId | 0;

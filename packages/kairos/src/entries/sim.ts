@@ -95,6 +95,7 @@ export {
   type PluginDef,
   type PluginInputBindings,
   type ProjectWorldView,
+  type ReadonlyActionsView,
   type ReadonlyCueQueue,
   type RestoreClockView,
   type RestoreWorldView,

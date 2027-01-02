@@ -7,7 +7,7 @@ export {
   type HostViewNetMessage,
   type NetMessage,
 } from "../protocol/net.ts";
-export type { ProjectWorldView } from "../sim/plugin.ts";
+export type { ProjectWorldView, ReadonlyActionsView } from "../sim/plugin.ts";
 export {
   makeClient,
   type NetClient,

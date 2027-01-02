@@ -11,6 +11,7 @@ import {
   MeshStandardMaterial,
   Object3D,
   PerspectiveCamera,
+  PointLight,
   Quaternion,
   QuaternionKeyframeTrack,
   Scene,
@@ -20,7 +21,7 @@ import {
   Vector3,
 } from "three/webgpu";
 import { makeFxClock, makePresenter } from "kairos/client";
-import { Transform, Visual, definePlugin, makeHeightfield, makeWorld } from "kairos/sim";
+import { Transform, Visual, definePlugin, entityId, makeHeightfield, makeWorld } from "kairos/sim";
 import { auditScene, measureClipJoints } from "kairos/testing/three";
 import {
   instanceStatic,
@@ -70,6 +71,18 @@ function makeSkinnedBoxTemplate(): { readonly root: Group; readonly clip: Animat
   root.animations = [clip];
   return { root, clip, skeleton };
 }
+
+const mkSocketBody = (): Object3D => {
+  const g = new Group();
+  const m = new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial({ color: 0xffffff }));
+  const hand = new Object3D();
+  hand.name = "hand_r";
+  hand.position.set(2, 0, 0);
+  g.add(m, hand);
+  return g;
+};
+
+const mkSmallBox = (): Object3D => new Mesh(new BoxGeometry(0.5, 0.5, 0.5), new MeshStandardMaterial({ color: 0xffaa00 }));
 
 describe("kairos/three & kairos/testing/three: makeInstances, VisualAsset.instances, makeVfx (groundAt + 64/draw), makeHeightfieldMesh.updateRegion, IK & measureClipJoints", () => {
   test("makeInstances packs all per-instance data in 1 InstancedInterleavedBuffer, bakes 60fps RGBA32F clips & supports separate livePoses", () => {
@@ -249,6 +262,149 @@ describe("kairos/three & kairos/testing/three: makeInstances, VisualAsset.instan
     expect(auditScene(scene, cam).ok).toBe(true);
     vfx.dispose();
     rig.dispose();
+  });
+
+  test("Stage.projectActors: capacity=1 A<->B instanced swaps, child-before-parent sockets + lights, cycle/dup rejection & interpolation", () => {
+    const scene = new Scene();
+
+    // 1. P1 #3 regression: two instanced pools A & B both with capacity=1 swap cleanly in the same frame!
+    const stageSwap = makeStage({
+      scene,
+      assets: [
+        { id: "poolA", instances: 1 },
+        { id: "poolB", instances: 1 },
+      ],
+      builders: { poolA: mkSmallBox, poolB: mkSmallBox },
+    });
+    const e1 = entityId(1);
+    const e2 = entityId(2);
+    stageSwap.projectActors([
+      { id: e1, asset: "poolA", x: 0, y: 0, z: 0, yaw: 0, tint: 0xff0000 },
+      { id: e2, asset: "poolB", x: 5, y: 0, z: 0, yaw: 0 },
+    ], 1, 1 / 60);
+    expect(stageSwap.size).toBe(2);
+    stageSwap.projectActors([
+      { id: e1, asset: "poolB", x: 1, y: 0, z: 0, yaw: 0 },
+      { id: e2, asset: "poolA", x: 4, y: 0, z: 0, yaw: 0 },
+    ], 1, 1 / 60);
+    expect(stageSwap.size).toBe(2);
+    expect(() => stageSwap.projectActors([{ id: e1, asset: "poolA", x: 0, y: 0, z: 0, yaw: 0 }, { id: e1, asset: "poolB", x: 0, y: 0, z: 0, yaw: 0 }])).toThrow(RangeError);
+    expect(() => stageSwap.projectActors([{ id: e1, asset: "missing", x: 0, y: 0, z: 0, yaw: 0 }])).toThrow(RangeError);
+    expect(stageSwap.size).toBe(2);
+    stageSwap.dispose();
+
+    // 2. P1 #4 regression: child before parent attaches on frame 1 AND child light tracks parent's NEW position immediately!
+    const sceneAtt = new Scene();
+    const stageAtt = makeStage({
+      scene: sceneAtt,
+      assets: [
+        { id: "hero", sockets: ["hand_r"] },
+        { id: "torch", light: { color: 0xffaa33, intensity: 2, range: 8, y: 0 } },
+      ],
+      builders: { hero: mkSocketBody, torch: mkSmallBox },
+    });
+    const parentId = entityId(10);
+    const childId = entityId(11);
+    stageAtt.projectActors([
+      { id: childId, asset: "torch", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: parentId, socket: 0 } },
+      { id: parentId, asset: "hero", x: 24, y: 0, z: 0, yaw: 0 },
+    ], 1, 1 / 60);
+    const childRoot = stageAtt.root(childId);
+    const wp = new Vector3();
+    childRoot?.updateWorldMatrix(true, false);
+    childRoot?.getWorldPosition(wp);
+    expect(wp.x).toBeCloseTo(26, 4);
+
+    // Move parent to x=32 -> capture() + alpha=0.5 interpolates parent smoothly to 28 and child follows to 30!
+    stageAtt.capture();
+    stageAtt.projectActors([
+      { id: childId, asset: "torch", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: parentId, socket: 0 } },
+      { id: parentId, asset: "hero", x: 32, y: 0, z: 0, yaw: 0 },
+    ], 0.5, 1 / 60);
+    childRoot?.updateWorldMatrix(true, false);
+    childRoot?.getWorldPosition(wp);
+    expect(wp.x).toBeCloseTo(30, 4);
+
+    // Self-attachment & 2-node attachment cycle rejected BEFORE mutating stage!
+    expect(() => stageAtt.projectActors([{ id: parentId, asset: "hero", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: parentId, socket: 0 } }])).toThrow(/cannot attach to itself/u);
+    expect(() => stageAtt.projectActors([
+      { id: parentId, asset: "hero", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: childId, socket: 0 } },
+      { id: childId, asset: "torch", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: parentId, socket: 0 } },
+    ])).toThrow(/cycle/u);
+
+    // P2 #1 regression: verify PointLight actually tracked child world position & bind() resets pooled PointLight intensity to 0!
+    const lights = sceneAtt.children.filter((c): c is PointLight => c instanceof PointLight);
+    expect(lights.some((l) => l.intensity > 0 && Math.abs(l.position.x - 30) < 0.01)).toBe(true);
+    const wEmpty = makeWorld({ seed: 1, plugins: [definePlugin({ id: "vis_e", components: [Visual] })] });
+    stageAtt.bind(wEmpty);
+    expect(lights.every((l) => l.intensity === 0)).toBe(true);
+    stageAtt.dispose();
+
+    // P1 #3, P1 #4 & P2 #2 regressions:
+    // - Pre-resolved socketNodes prevent descendant node name collision ("left" child has decoy node named "right"!)
+    // - project(world) rejects invalid Visual.fields.asset WITHOUT destroying previous stage entries!
+    // - Instanced child attachment throws RangeError!
+    const sceneDecoy = new Scene();
+    const stageDecoy = makeStage({
+      scene: sceneDecoy,
+      assets: [
+        { id: "twoSock", sockets: ["left", "right"] },
+        { id: "decoyChild" },
+        { id: "rightTorch", light: { color: 0xffaa33, intensity: 3, range: 10, y: 0 } },
+        { id: "inst", instances: 2 },
+      ],
+      builders: {
+        twoSock: () => {
+          const g = new Group();
+          const left = new Object3D(); left.name = "left"; left.position.set(10, 0, 0);
+          const right = new Object3D(); right.name = "right"; right.position.set(4, 0, 0);
+          g.add(left, right);
+          return g;
+        },
+        decoyChild: () => {
+          const g = new Group();
+          const fakeRight = new Object3D(); fakeRight.name = "right"; fakeRight.position.set(42, 0, 0);
+          g.add(fakeRight);
+          return g;
+        },
+        rightTorch: mkSmallBox,
+        inst: mkSmallBox,
+      },
+    });
+    const pId = entityId(20);
+    const leftId = entityId(21);
+    const rightId = entityId(22);
+    stageDecoy.projectActors([
+      { id: pId, asset: "twoSock", x: 24, y: 0, z: 0, yaw: 0 },
+      { id: leftId, asset: "decoyChild", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: pId, socket: 0 } },
+      { id: rightId, asset: "rightTorch", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: pId, socket: 1 } },
+    ], 1, 1 / 60);
+    const rPos = new Vector3();
+    stageDecoy.root(rightId)?.updateWorldMatrix(true, false);
+    stageDecoy.root(rightId)?.getWorldPosition(rPos);
+    expect(rPos.x).toBeCloseTo(28, 4); // parent(24) + real right(4), NOT decoy(76)!
+    const decoyLights = sceneDecoy.children.filter((c): c is PointLight => c instanceof PointLight);
+    expect(decoyLights.some((l) => l.intensity > 0 && Math.abs(l.position.x - 28) < 0.01)).toBe(true);
+
+    // Instanced child attach throws RangeError!
+    expect(() => stageDecoy.projectActors([
+      { id: pId, asset: "twoSock", x: 0, y: 0, z: 0, yaw: 0 },
+      { id: entityId(23), asset: "inst", x: 0, y: 0, z: 0, yaw: 0, attach: { parent: pId, socket: 0 } },
+    ])).toThrow(/cannot attach/u);
+
+    // project(world) rejects invalid asset index WITHOUT wiping previous entry!
+    const wInv = makeWorld({ seed: 1, plugins: [definePlugin({ id: "vi", components: [Visual] })] });
+    const ie = wInv.spawn();
+    wInv.attach(ie, Visual);
+    const islot = wInv.slotOf(ie);
+    if (islot !== undefined) wInv.write(Visual.fields.asset).set(islot, 2);
+    stageDecoy.bind(wInv);
+    stageDecoy.project(1);
+    expect(stageDecoy.size).toBe(1);
+    if (islot !== undefined) wInv.write(Visual.fields.asset).set(islot, 99);
+    expect(() => stageDecoy.project(1)).toThrow(RangeError);
+    expect(stageDecoy.size).toBe(1);
+    stageDecoy.dispose();
   });
 
   test("makeHeightfieldMesh uses caller Material & updateRegion refreshes ONLY intersecting chunks", () => {

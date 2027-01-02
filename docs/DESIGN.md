@@ -1,4 +1,4 @@
-# Kairos Engine — Design & Invariantes (`v0.20.0`)
+# Kairos Engine — Design & Invariantes (`v0.20.1`)
 
 Engine Full-ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1`, Three.js WebGPU (`three` como `peerDependency` opcional) e PixiJS v8 (`pixi.js` como `peerDependency` opcional), **100% agnóstica de gênero e de fornecedor**. **Zero plugins padrão na engine** — todo domínio de jogo vive em plugins declarativos do jogo.
 

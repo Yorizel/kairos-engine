@@ -281,14 +281,35 @@ export interface Stage2dOptions {
   readonly onLoadError?: (url: string, error: unknown) => void;
 }
 
+export interface Stage2dActor {
+  readonly id: EntityId;
+  /** 1-based index into `Stage2dOptions.assets` OR string `SpriteAsset.id` (`0` hides/drops; invalid index or unknown id throws `RangeError`). */
+  readonly asset: number | string;
+  readonly x: number;
+  readonly y: number;
+  /** World Z coordinate used when `plane === "xz"` (defaults to `0`). */
+  readonly z?: number;
+  /** Sprite rotation in radians (defaults to `0`). */
+  readonly yaw?: number;
+  /** Optional animation frame index when `SpriteAsset.frames` is defined. */
+  readonly frame?: number;
+  /** Optional per-actor tint hex color (restored after hit-flash expires; omitted resets to `0xffffff`). */
+  readonly tint?: number;
+  /** Optional scale multiplier composed with `SpriteAsset.scale` (`(asset.scale ?? 1) * (actor.scale ?? 1)`). */
+  readonly scale?: number;
+}
+
 export interface Stage2d {
   readonly worldLayer: Container;
   readonly cues: Stage2dCues;
+  readonly size: number;
   bind(world: World): void;
   /** Resolves all declarative SpriteAssets and (when `renderer` is passed) uploads their TextureSources to the GPU via `texture.initSource` (note: Pixi GC may evict textures unused for 60s). */
   warm(renderer?: PixiRenderer): Promise<void>;
   capture(): void;
   project(alpha: number): void;
+  /** Projects an explicit list of 2D actors without requiring a `World` (thin-client mode; unbinds any previously bound World). */
+  projectActors(actors: ReadonlyArray<Stage2dActor>, alpha?: number): void;
   applyCamera(pose: CameraPose2d, viewport: readonly [w: number, h: number]): void;
   layer(id: string): Container | undefined;
   sprite(entity: EntityId): Sprite | undefined;
@@ -304,6 +325,8 @@ interface Stage2dEntry {
   readonly asset: SpriteAsset;
   readonly assetIndex: number;
   readonly prev: { x: number; y: number; rot: number; sx: number; sy: number };
+  readonly curr: { x: number; y: number; rot: number; sx: number; sy: number };
+  baseTint: number;
   flashOverlay: Sprite | undefined;
   flashRem: number;
   flashDur: number;
@@ -365,6 +388,11 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     ...(options.load === undefined ? {} : { load: options.load }),
     ...(options.onLoadError === undefined ? {} : { onLoadError: options.onLoadError }),
   });
+  const assetIndexById = new Map<string, number>();
+  for (let i = 0; i < options.assets.length; i += 1) {
+    const a = options.assets[i];
+    if (a !== undefined) assetIndexById.set(a.id, i + 1);
+  }
   const { map: layers, worldLayer } = makeLayerGroups(options.root, options.layers);
   const floaters = makeFloaterPool(worldLayer, options.floaters);
   let floaterCursor = 0;
@@ -402,9 +430,12 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     sprite.anchor.set(asset.anchor?.[0] ?? 0.5, asset.anchor?.[1] ?? 0.5);
     const parent = (asset.layer !== undefined ? layers.get(asset.layer)?.container : undefined) ?? worldLayer;
     parent.addChild(sprite);
+    const baseScale = asset.scale ?? 1;
     const entry: Stage2dEntry = {
       sprite, asset, assetIndex: assetIdx,
-      prev: { x: 0, y: 0, rot: 0, sx: asset.scale ?? 1, sy: asset.scale ?? 1 },
+      prev: { x: 0, y: 0, rot: 0, sx: baseScale, sy: baseScale },
+      curr: { x: 0, y: 0, rot: 0, sx: baseScale, sy: baseScale },
+      baseTint: 0xffffff,
       flashOverlay: undefined, flashRem: 0, flashDur: 0.1, flashAlpha: 1,
     };
     entries.set(id, entry);
@@ -421,10 +452,9 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     ov.visible = entry.sprite.visible;
   }
 
-  function syncSpriteTexture(w: World, id: EntityId, entry: Stage2dEntry): void {
-    if (options.frameOf !== undefined && entry.asset.frames !== undefined) {
-      const fIdx = options.frameOf(w, id);
-      const frameTex = fIdx !== undefined ? registry.resolveFrame(entry.assetIndex, fIdx) : undefined;
+  function syncSpriteTexture(entry: Stage2dEntry, frameIdx: number | undefined): void {
+    if (frameIdx !== undefined && entry.asset.frames !== undefined) {
+      const frameTex = registry.resolveFrame(entry.assetIndex, frameIdx);
       if (frameTex !== undefined) {
         if (entry.sprite.texture !== frameTex) entry.sprite.texture = frameTex;
         return;
@@ -434,8 +464,14 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     if (mainTex !== undefined && entry.sprite.texture !== mainTex) entry.sprite.texture = mainTex;
   }
 
-  function syncSpritePose(w: World, id: EntityId, entry: Stage2dEntry, pose: { readonly x: number; readonly y: number; readonly yaw: number; readonly isNew: boolean; readonly alpha: number }): void {
-    const sc = entry.asset.scale ?? 1;
+  function syncSpritePose(
+    entry: Stage2dEntry,
+    pose: { readonly x: number; readonly y: number; readonly yaw: number; readonly scale: number; readonly frame: number | undefined; readonly tint: number; readonly isNew: boolean; readonly alpha: number },
+  ): void {
+    const sc = pose.scale;
+    entry.curr.x = pose.x; entry.curr.y = pose.y; entry.curr.rot = pose.yaw; entry.curr.sx = sc; entry.curr.sy = sc;
+    entry.baseTint = pose.tint;
+    if (entry.flashRem <= 0 || entry.flashOverlay !== undefined) entry.sprite.tint = pose.tint;
     if (pose.isNew) {
       entry.prev.x = pose.x; entry.prev.y = pose.y; entry.prev.rot = pose.yaw; entry.prev.sx = sc; entry.prev.sy = sc;
       entry.sprite.position.set(pose.x, pose.y);
@@ -446,8 +482,45 @@ export function makeStage(options: Stage2dOptions): Stage2d {
       entry.sprite.rotation = lerpAngle(entry.prev.rot, pose.yaw, pose.alpha);
       entry.sprite.scale.set(entry.prev.sx + (sc - entry.prev.sx) * pose.alpha);
     }
-    syncSpriteTexture(w, id, entry);
+    syncSpriteTexture(entry, pose.frame);
     syncOverlayTransform(entry);
+  }
+
+  function resolveAssetIndex2d(ref: number | string): number {
+    if (typeof ref === "string") {
+      const idx = assetIndexById.get(ref);
+      if (idx === undefined) throw new RangeError(`Unknown SpriteAsset id "${ref}". Available assets: [${Array.from(assetIndexById.keys()).join(", ")}]`);
+      return idx;
+    }
+    if (ref === 0) return 0;
+    if (!Number.isInteger(ref) || ref < 0 || ref > options.assets.length) {
+      throw new RangeError(`Invalid SpriteAsset index ${String(ref)} (expected 0..${String(options.assets.length)})`);
+    }
+    return ref;
+  }
+
+  function resolveActorBatch(actors: ReadonlyArray<Stage2dActor>): {
+    readonly resolved: ReadonlyArray<{ readonly actor: Stage2dActor; readonly assetIdx: number }>;
+    readonly desiredAssets: ReadonlyMap<EntityId, number>;
+  } {
+    const resolved: Array<{ readonly actor: Stage2dActor; readonly assetIdx: number }> = [];
+    const desiredAssets = new Map<EntityId, number>();
+    const seenIds = new Set<EntityId>();
+    for (const actor of actors) {
+      if (seenIds.has(actor.id)) throw new RangeError(`Duplicate actor id ${String(actor.id)} in Stage2d.projectActors()`);
+      seenIds.add(actor.id);
+      const assetIdx = resolveAssetIndex2d(actor.asset);
+      if (assetIdx !== 0) {
+        resolved.push({ actor, assetIdx });
+        desiredAssets.set(actor.id, assetIdx);
+      }
+    }
+    return { resolved, desiredAssets };
+  }
+
+  function clearAllEntries(): void {
+    for (const [id, entry] of Array.from(entries)) removeEntry(id, entry);
+    for (const slot of floaters) { slot.active = false; slot.label.visible = false; }
   }
 
   function flash(entity: EntityId, opts?: FlashOptions): void {
@@ -498,11 +571,21 @@ export function makeStage(options: Stage2dOptions): Stage2d {
         floater(ctx.point.x, options.plane === "xz" ? ctx.point.z : ctx.point.y, spec.text, spec);
       },
     },
-    bind(world: World): void { worldRef = world; },
+    get size(): number { return entries.size; },
+    bind(world: World): void {
+      clearAllEntries();
+      worldRef = world;
+    },
     warm(renderer?: PixiRenderer): Promise<void> { return registry.warm(renderer); },
     capture(): void {
       const w = worldRef;
-      if (w === undefined) return;
+      if (w === undefined) {
+        for (const entry of entries.values()) {
+          entry.prev.x = entry.curr.x; entry.prev.y = entry.curr.y; entry.prev.rot = entry.curr.rot;
+          entry.prev.sx = entry.curr.sx; entry.prev.sy = entry.curr.sy;
+        }
+        return;
+      }
       const cx = w.read(Transform.fields.x); const cy = w.read(Transform.fields.y); const cz = w.read(Transform.fields.z);
       const cyaw = w.read(Transform.fields.yaw);
       for (const [id, entry] of entries) {
@@ -519,24 +602,56 @@ export function makeStage(options: Stage2dOptions): Stage2d {
       const a = Math.max(0, Math.min(1, alpha));
       const cx = w.read(Transform.fields.x); const cy = w.read(Transform.fields.y); const cz = w.read(Transform.fields.z);
       const cyaw = w.read(Transform.fields.yaw); const ca = w.read(Visual.fields.asset);
-      const seen = new Set<EntityId>();
       const q = w.query({ all: [Transform, Visual] });
-
+      // Phase 1: validate ALL asset indices BEFORE mutating any existing stage entries!
+      const resolved: Array<{ readonly id: EntityId; readonly slot: ReturnType<typeof q.slotAt>; readonly assetIdx: number }> = [];
+      const desiredAssets = new Map<EntityId, number>();
       for (let i = 0; i < q.count; i += 1) {
-        const id = entityId(q.entityAt(i));
         const s = q.slotAt(i);
-        const assetIdx = ca.get(s);
+        const assetIdx = resolveAssetIndex2d(ca.get(s));
         if (assetIdx === 0) continue;
-        seen.add(id);
-        const existing = entries.get(id);
-        if (existing !== undefined && existing.assetIndex !== assetIdx) removeEntry(id, existing);
+        const id = entityId(q.entityAt(i));
+        resolved.push({ id, slot: s, assetIdx });
+        desiredAssets.set(id, assetIdx);
+      }
+      // Phase 2: prune missing or asset-changed entries cleanly!
+      for (const [id, entry] of Array.from(entries)) {
+        const nextIdx = desiredAssets.get(id);
+        if (nextIdx === undefined || nextIdx !== entry.assetIndex) removeEntry(id, entry);
+      }
+      // Phase 3: spawn/sync poses!
+      for (const { id, slot: s, assetIdx } of resolved) {
+        const isNew = !entries.has(id);
         const entry = entries.get(id) ?? spawnEntry(id, assetIdx);
         if (entry === undefined) continue;
         const p = toScreen(cx.get(s), cy.get(s), cz.get(s));
-        syncSpritePose(w, id, entry, { x: p.x, y: p.y, yaw: cyaw.get(s), isNew: existing === undefined, alpha: a });
+        syncSpritePose(entry, {
+          x: p.x, y: p.y, yaw: cyaw.get(s), scale: entry.asset.scale ?? 1,
+          frame: options.frameOf?.(w, id), tint: 0xffffff, isNew, alpha: a,
+        });
       }
-      for (const [id, entry] of entries) {
-        if (!seen.has(id)) removeEntry(id, entry);
+    },
+    projectActors(actors: ReadonlyArray<Stage2dActor>, alpha = 1): void {
+      const { resolved, desiredAssets } = resolveActorBatch(actors);
+      if (worldRef !== undefined) {
+        worldRef = undefined;
+        clearAllEntries();
+      }
+      const a = Math.max(0, Math.min(1, alpha));
+      for (const [id, entry] of Array.from(entries)) {
+        const nextIdx = desiredAssets.get(id);
+        if (nextIdx === undefined || nextIdx !== entry.assetIndex) removeEntry(id, entry);
+      }
+      for (const { actor, assetIdx } of resolved) {
+        const isNew = !entries.has(actor.id);
+        const entry = entries.get(actor.id) ?? spawnEntry(actor.id, assetIdx);
+        if (entry === undefined) continue;
+        const p = toScreen(actor.x, actor.y, actor.z ?? 0);
+        syncSpritePose(entry, {
+          x: p.x, y: p.y, yaw: actor.yaw ?? 0,
+          scale: (entry.asset.scale ?? 1) * (actor.scale ?? 1),
+          frame: actor.frame, tint: actor.tint ?? 0xffffff, isNew, alpha: a,
+        });
       }
     },
     applyCamera(pose: CameraPose2d, viewport: readonly [w: number, h: number]): void {
@@ -560,7 +675,7 @@ export function makeStage(options: Stage2dOptions): Stage2d {
         entry.flashRem = Math.max(0, entry.flashRem - dt);
         if (entry.flashRem === 0) {
           recycleOverlay(entry);
-          entry.sprite.tint = 0xffffff;
+          entry.sprite.tint = entry.baseTint;
         } else if (entry.flashOverlay !== undefined) {
           entry.flashOverlay.alpha = (entry.flashRem / entry.flashDur) * entry.flashAlpha;
         }

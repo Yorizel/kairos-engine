@@ -43,6 +43,7 @@ export interface AstNode {
   readonly elements?: ReadonlyArray<AstNode | null>;
   readonly consequent?: AstNode;
   readonly alternate?: AstNode;
+  readonly exprName?: AstNode;
   readonly parent?: AstNode | null;
 }
 

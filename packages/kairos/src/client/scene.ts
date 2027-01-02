@@ -18,7 +18,15 @@ import {
   playClipSpec, stepRecoilPivot, type AnimEntryState,
   type EntityLightCandidate, type FlashSpec, type FlashState, type RecoilSpec, type RecoilState, type StageClipSpec,
 } from "./_scene_anim.ts";
-import { makeStageInstancedCrowd, type InstancedAssetConfig } from "./_scene_instances.ts";
+import {
+  assertValidStageAttachments,
+  makeStageInstancedCrowd,
+  prepareStageActors,
+  resolveAssetRef,
+  type InstancedAssetConfig,
+  type ResolvedStageItem,
+  type StageActor,
+} from "./_scene_instances.ts";
 import {
   makeVolumeOverlay,
   type OverlayScale,
@@ -36,6 +44,7 @@ export {
   type OverlayScale,
   type OverlayStyle,
   type RecoilSpec,
+  type StageActor,
   type StageClipSpec,
   type VolumeOverlay,
   type VolumeOverlaySpec,
@@ -103,6 +112,8 @@ export interface Stage {
   readonly size: number;
   capture(): void;
   project(alpha: number, dtOf?: (entity: EntityId) => number): void;
+  /** Projects an explicit list of actors without requiring a `World` (thin-client mode; unbinds any previously bound World). */
+  projectActors(actors: ReadonlyArray<StageActor>, alpha?: number, dtOf?: number | ((entity: EntityId) => number)): void;
   registerSubMesh(entity: EntityId, subMesh: Object3D, zoneBit: number): void;
   setVisibilityMask(entity: EntityId, maskU32: number): void;
   setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay?: number): void;
@@ -131,8 +142,10 @@ interface StageEntry extends AnimEntryState {
   readonly pivot: Group;
   readonly own: Set<{ dispose(): void }>;
   readonly prev: { x: number; y: number; z: number; yaw: number };
+  readonly curr: { x: number; y: number; z: number; yaw: number };
   readonly subMeshes: Array<{ readonly obj: Object3D; readonly bit: number }>;
   readonly springs: Map<VisualParam, ParamSpring>;
+  socketNodes: ReadonlyArray<Object3D>;
   recoil: RecoilState | undefined;
   flash: FlashState | undefined;
   loadError: unknown;
@@ -358,12 +371,33 @@ function readAttachedIfRegistered(world: World): { readonly parent: ReturnType<W
   return { parent: world.read(Attached.fields.parent), socket: world.read(Attached.fields.socket) };
 }
 
-function validateStageOptions(options: StageOptions): ReadonlyArray<InstancedAssetConfig> {
+function resolveActorDt(dtOf: number | ((entity: EntityId) => number) | undefined, id: EntityId): number {
+  if (dtOf === undefined) return 0;
+  return typeof dtOf === "number" ? dtOf : dtOf(id);
+}
+
+function validateInstancedAsset(asset: VisualAsset, index: number, out: InstancedAssetConfig[]): void {
+  if (asset.instances === undefined) return;
+  if (!Number.isInteger(asset.instances) || asset.instances <= 0) {
+    throw new RangeError(`Stage asset "${asset.id}" invalid instances capacity: ${String(asset.instances)}`);
+  }
+  if ((asset.sockets?.length ?? 0) > 0 || asset.upperBone !== undefined) {
+    throw new RangeError(`Stage asset "${asset.id}" cannot combine instances with sockets or upperBone`);
+  }
+  out.push({ assetIndex: index + 1, assetId: asset.id, capacity: asset.instances, shadows: asset.shadows !== false });
+}
+
+function validateStageOptions(
+  options: StageOptions,
+): { readonly instConfigs: ReadonlyArray<InstancedAssetConfig>; readonly assetIndexById: ReadonlyMap<string, number> } {
   const builderKeys = Object.keys(options.builders ?? {});
   const instConfigs: InstancedAssetConfig[] = [];
+  const assetIndexById = new Map<string, number>();
   for (let i = 0; i < options.assets.length; i += 1) {
     const asset = options.assets[i];
     if (asset === undefined) continue;
+    if (assetIndexById.has(asset.id)) throw new RangeError(`Duplicate VisualAsset id "${asset.id}"`);
+    assetIndexById.set(asset.id, i + 1);
     if (asset.url !== undefined) {
       if (options.load === undefined) {
         throw new RangeError(`Stage asset "${asset.id}" specifies url "${asset.url}" but options.load was not provided`);
@@ -371,21 +405,13 @@ function validateStageOptions(options: StageOptions): ReadonlyArray<InstancedAss
     } else if (options.builders?.[asset.id] === undefined) {
       throw new RangeError(`Stage asset "${asset.id}" has no url and no matching builder. Available builders: [${builderKeys.join(", ")}]`);
     }
-    if (asset.instances !== undefined) {
-      if (!Number.isInteger(asset.instances) || asset.instances <= 0) {
-        throw new RangeError(`Stage asset "${asset.id}" invalid instances capacity: ${String(asset.instances)}`);
-      }
-      if ((asset.sockets?.length ?? 0) > 0 || asset.upperBone !== undefined) {
-        throw new RangeError(`Stage asset "${asset.id}" cannot combine instances with sockets or upperBone`);
-      }
-      instConfigs.push({ assetIndex: i + 1, assetId: asset.id, capacity: asset.instances, shadows: asset.shadows !== false });
-    }
+    validateInstancedAsset(asset, i, instConfigs);
   }
-  return instConfigs;
+  return { instConfigs, assetIndexById };
 }
 
 export function makeStage(options: StageOptions): Stage {
-  const instConfigs = validateStageOptions(options);
+  const { instConfigs, assetIndexById } = validateStageOptions(options);
   const crowd = makeStageInstancedCrowd(options.scene, instConfigs);
   const entries = new Map<EntityId, StageEntry>();
   const cache = new Map<string, Promise<LoadedModel>>();
@@ -491,11 +517,15 @@ export function makeStage(options: StageOptions): Stage {
       if (assetDef.shadows !== false) enableShadows(obj, true);
       entry.pivot.add(obj);
       rescanMaterials(entry);
+      const resolvedSockets: Object3D[] = [];
       for (const sock of assetDef.sockets ?? []) {
-        if (obj.getObjectByName(sock) === undefined) {
+        const node = obj.getObjectByName(sock);
+        if (node === undefined) {
           throw new RangeError(`Missing socket "${sock}" on asset "${assetDef.id}". Available nodes: [${listNodeNames(obj).slice(0, 16).join(", ")}]`);
         }
+        resolvedSockets.push(node);
       }
+      entry.socketNodes = resolvedSockets;
       attachGlbClips({ entry, obj, assetId: assetDef.id, upperBone: assetDef.upperBone, embedded: model.animations, external: extClips });
     } catch (error: unknown) {
       if (options.onLoadError !== undefined) options.onLoadError(assetDef.url, error);
@@ -510,7 +540,7 @@ export function makeStage(options: StageOptions): Stage {
     root.add(pivot);
     const entry: StageEntry = {
       entity: id, asset: assetIndex, root, pivot, own: new Set(),
-      prev: { x: 0, y: 0, z: 0, yaw: 0 }, subMeshes: [], springs: new Map(),
+      prev: { x: 0, y: 0, z: 0, yaw: 0 }, curr: { x: 0, y: 0, z: 0, yaw: 0 }, subMeshes: [], springs: new Map(), socketNodes: [],
       actions: new Map<string, AnimationAction>(), upperActions: new Map<string, AnimationAction>(), lowerActions: new Map<string, AnimationAction>(),
       mixer: undefined, activeAction: undefined, clipLoop: true, clipPlay: undefined, lowerClip: "",
       recoil: undefined, flash: undefined, loadError: undefined, parent: 0, baseY: 0, materials: [],
@@ -520,12 +550,16 @@ export function makeStage(options: StageOptions): Stage {
     if (assetDef === undefined) return entry;
     const built = assetDef.url === undefined ? options.builders?.[assetDef.id]?.() : undefined;
     if (built !== undefined) {
+      const resolvedSockets: Object3D[] = [];
       for (const sock of assetDef.sockets ?? []) {
-        if (built.getObjectByName(sock) === undefined) {
+        const node = built.getObjectByName(sock);
+        if (node === undefined) {
           dropEntry(id, entry);
           throw new RangeError(`Missing socket "${sock}" on builder asset "${assetDef.id}". Available nodes: [${listNodeNames(built).slice(0, 16).join(", ")}]`);
         }
+        resolvedSockets.push(node);
       }
+      entry.socketNodes = resolvedSockets;
       if (assetDef.shadows !== false) enableShadows(built, true);
       collectOwnedResources(built, entry.own, resourceRefs, sharedResources);
       pivot.add(built);
@@ -547,8 +581,8 @@ export function makeStage(options: StageOptions): Stage {
     if (!isEntityId(parentId)) return false;
     const parentEntry = entries.get(entityId(parentId));
     if (parentEntry === undefined) return false;
-    const socketName = options.assets[parentEntry.asset - 1]?.sockets?.[socketRow];
-    const anchor = socketName === undefined ? undefined : parentEntry.root.getObjectByName(socketName);
+    // Use pre-resolved socket references captured from the original model (never searches inside attached children!).
+    const anchor = parentEntry.socketNodes[socketRow];
     if (anchor === undefined) return false;
     if (entry.root.parent !== anchor) {
       anchor.add(entry.root);
@@ -559,18 +593,6 @@ export function makeStage(options: StageOptions): Stage {
     }
     entry.parent = parentId;
     return true;
-  }
-
-  interface ProjectContext {
-    readonly world: World;
-    readonly asset: ReturnType<World["read"]>;
-    readonly x: ReturnType<World["read"]>;
-    readonly y: ReturnType<World["read"]>;
-    readonly z: ReturnType<World["read"]>;
-    readonly yaw: ReturnType<World["read"]>;
-    readonly attached: { readonly parent: ReturnType<World["read"]>; readonly socket: ReturnType<World["read"]> } | undefined;
-    readonly alpha: number;
-    readonly dtOf: ((entity: EntityId) => number) | undefined;
   }
 
   function pushEntityLight(entry: StageEntry, id: EntityId, assetIdx: number, didAttach: boolean): void {
@@ -585,63 +607,102 @@ export function makeStage(options: StageOptions): Stage {
     }
   }
 
-  function projectDetachedPose(ctx: ProjectContext, entry: StageEntry, slot: ReturnType<World["slotOf"]> & number): void {
+  function applyDetachedPose(entry: StageEntry, item: ResolvedStageItem, alpha: number): void {
     if (entry.parent !== 0) { options.scene.add(entry.root); entry.parent = 0; }
     const p = entry.prev;
     const orig = options.origin;
-    const ix = p.x + (ctx.x.get(slot) - p.x) * ctx.alpha - (orig?.x ?? 0);
-    const iy = p.y + (ctx.y.get(slot) - p.y) * ctx.alpha - (orig?.y ?? 0);
-    const iz = p.z + (ctx.z.get(slot) - p.z) * ctx.alpha - (orig?.z ?? 0);
+    const ix = p.x + (item.x - p.x) * alpha - (orig?.x ?? 0);
+    const iy = p.y + (item.y - p.y) * alpha - (orig?.y ?? 0);
+    const iz = p.z + (item.z - p.z) * alpha - (orig?.z ?? 0);
     entry.baseY = iy;
     const oy = entry.springs.get("offsetY")?.value ?? 0;
     entry.root.position.set(ix, iy + oy, iz);
-    entry.root.rotation.y = lerpYaw(p.yaw, ctx.yaw.get(slot), ctx.alpha);
+    entry.root.rotation.y = lerpYaw(p.yaw, item.yaw, alpha);
   }
 
-  function projectSingleEntry(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number, assetIdx: number): void {
-    const existing = entries.get(id);
-    const entry = existing ?? spawnEntry(id, assetIdx);
+  function pruneChangedEntries(desiredAssets: ReadonlyMap<EntityId, number>): void {
+    for (const [id, entry] of Array.from(entries)) {
+      const nextAsset = desiredAssets.get(id);
+      if (nextAsset === undefined || nextAsset !== entry.asset || crowd.isInstanced(nextAsset)) dropEntry(id, entry);
+    }
+    crowd.pruneOrChanged(desiredAssets);
+  }
+
+  function finalizeAttachmentsAndLights(
+    nonInstanced: ReadonlyArray<{ readonly item: ResolvedStageItem; readonly entry: StageEntry }>,
+    alpha: number,
+  ): void {
+    const attachedFlags: boolean[] = [];
+    for (let i = 0; i < nonInstanced.length; i += 1) {
+      const row = nonInstanced[i];
+      if (row === undefined) continue;
+      const att = row.item.attach;
+      const didAttach = att !== undefined && attachEntryToSocket(row.entry, att.parent, att.socket);
+      if (!didAttach && row.entry.parent !== 0) applyDetachedPose(row.entry, row.item, alpha);
+      attachedFlags[i] = didAttach;
+    }
+    lightCandidates.length = 0;
+    for (let i = 0; i < nonInstanced.length; i += 1) {
+      const row = nonInstanced[i];
+      if (row !== undefined) pushEntityLight(row.entry, row.item.id, row.item.assetIndex, attachedFlags[i] === true);
+    }
+    crowd.flushAll();
+    const focus = options.focusPoint?.() ?? { x: 0, z: 0 };
+    const orig = options.origin;
+    lightPool.sync(lightCandidates, focus.x - (orig?.x ?? 0), focus.z - (orig?.z ?? 0));
+  }
+
+  function syncSingleItemPose(item: ResolvedStageItem, alpha: number, dt: number): StageEntry {
+    const existing = entries.get(item.id);
+    const entry = existing ?? spawnEntry(item.id, item.assetIndex);
     if (entry.loadError !== undefined) {
       const err = entry.loadError;
       entry.loadError = undefined;
       throw err;
     }
     if (existing === undefined) {
-      entry.prev.x = ctx.x.get(slot); entry.prev.y = ctx.y.get(slot); entry.prev.z = ctx.z.get(slot); entry.prev.yaw = ctx.yaw.get(slot);
+      entry.prev.x = item.x; entry.prev.y = item.y; entry.prev.z = item.z; entry.prev.yaw = item.yaw;
     }
-    const didAttach =
-      ctx.attached !== undefined &&
-      ctx.world.has(id, Attached) &&
-      attachEntryToSocket(entry, ctx.attached.parent.get(slot), ctx.attached.socket.get(slot));
-    if (!didAttach) projectDetachedPose(ctx, entry, slot);
-    pushEntityLight(entry, id, assetIdx, didAttach);
+    entry.curr.x = item.x; entry.curr.y = item.y; entry.curr.z = item.z; entry.curr.yaw = item.yaw;
+    applyDetachedPose(entry, item, alpha);
     if (entry.mixer !== undefined) {
-      const assetId = options.assets[assetIdx - 1]?.id ?? `#${String(assetIdx)}`;
-      if (options.clipOf !== undefined) playClipSpec(entry, options.clipOf(ctx.world, id), assetId);
-      entry.mixer.update(ctx.dtOf === undefined ? 0 : ctx.dtOf(id));
+      const assetId = options.assets[item.assetIndex - 1]?.id ?? `#${String(item.assetIndex)}`;
+      if (item.clipSpec !== undefined) playClipSpec(entry, item.clipSpec, assetId);
+      entry.mixer.update(dt);
     }
+    return entry;
   }
 
-  function projectOne(ctx: ProjectContext, id: EntityId, slot: ReturnType<World["slotOf"]> & number): void {
-    const assetIdx = ctx.asset.get(slot);
-    if (assetIdx === 0) return;
-    if (!crowd.isInstanced(assetIdx)) {
-      crowd.drop(id);
-      projectSingleEntry(ctx, id, slot, assetIdx);
-      return;
+  function reconcileItems(
+    items: ReadonlyArray<ResolvedStageItem>,
+    desiredAssets: ReadonlyMap<EntityId, number>,
+    alpha: number,
+    dtOf: number | ((entity: EntityId) => number) | undefined,
+  ): void {
+    const a = Math.max(0, Math.min(1, alpha));
+    pruneChangedEntries(desiredAssets);
+    const nonInstanced: Array<{ readonly item: ResolvedStageItem; readonly entry: StageEntry }> = [];
+    for (const item of items) {
+      const dt = resolveActorDt(dtOf, item.id);
+      if (crowd.isInstanced(item.assetIndex)) {
+        crowd.syncEntity({
+          id: item.id, assetIndex: item.assetIndex,
+          pose: { x: item.x, y: item.y, z: item.z, yaw: item.yaw },
+          alpha: a, dt, clipSpec: item.clipSpec, origin: options.origin,
+          ...(item.tint === undefined ? {} : { tint: item.tint }),
+        });
+      } else {
+        nonInstanced.push({ item, entry: syncSingleItemPose(item, a, dt) });
+      }
     }
-    const old = entries.get(id);
-    if (old !== undefined) dropEntry(id, old);
-    crowd.syncEntity({
-      world: ctx.world,
-      id,
-      assetIndex: assetIdx,
-      pose: { x: ctx.x.get(slot), y: ctx.y.get(slot), z: ctx.z.get(slot), yaw: ctx.yaw.get(slot) },
-      alpha: ctx.alpha,
-      dt: ctx.dtOf === undefined ? 0 : ctx.dtOf(id),
-      clipSpec: options.clipOf?.(ctx.world, id),
-      origin: options.origin,
-    });
+    finalizeAttachmentsAndLights(nonInstanced, a);
+  }
+
+  function clearAllActors(): void {
+    for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
+    crowd.clear();
+    lightCandidates.length = 0;
+    lightPool.sync([], 0, 0);
   }
 
   function setParamSpring(entity: EntityId, param: VisualParam, peak: number, decay = 14): void {
@@ -687,8 +748,7 @@ export function makeStage(options: StageOptions): Stage {
       },
     },
     bind(nextWorld: World): void {
-      for (const [id, entry] of Array.from(entries)) dropEntry(id, entry);
-      crowd.clear();
+      clearAllActors();
       worldRef = nextWorld;
     },
     root: (id) => entries.get(id)?.root,
@@ -696,7 +756,13 @@ export function makeStage(options: StageOptions): Stage {
     get size(): number { return entries.size + crowd.size; },
     capture(): void {
       const w = worldRef;
-      if (w === undefined) return;
+      if (w === undefined) {
+        for (const entry of entries.values()) {
+          entry.prev.x = entry.curr.x; entry.prev.y = entry.curr.y; entry.prev.z = entry.curr.z; entry.prev.yaw = entry.curr.yaw;
+        }
+        crowd.captureLast();
+        return;
+      }
       const x = w.read(Transform.fields.x); const y = w.read(Transform.fields.y); const z = w.read(Transform.fields.z); const yaw = w.read(Transform.fields.yaw);
       for (const [id, entry] of entries) {
         const s = w.slotOf(id);
@@ -709,28 +775,37 @@ export function makeStage(options: StageOptions): Stage {
       const w = worldRef;
       if (w === undefined) return;
       const q = w.query({ all: [Transform, Visual] });
-      const ctx: ProjectContext = {
-        world: w, asset: w.read(Visual.fields.asset),
-        x: w.read(Transform.fields.x), y: w.read(Transform.fields.y), z: w.read(Transform.fields.z), yaw: w.read(Transform.fields.yaw),
-        attached: readAttachedIfRegistered(w), alpha, dtOf,
-      };
-      lightCandidates.length = 0;
-      const active = new Set<EntityId>();
+      const assetCol = w.read(Visual.fields.asset);
+      const xCol = w.read(Transform.fields.x); const yCol = w.read(Transform.fields.y);
+      const zCol = w.read(Transform.fields.z); const yawCol = w.read(Transform.fields.yaw);
+      const attached = readAttachedIfRegistered(w);
+      const desiredAssets = new Map<EntityId, number>();
+      const items: ResolvedStageItem[] = [];
       for (let i = 0; i < q.count; i += 1) {
-        if (ctx.asset.get(q.slotAt(i)) !== 0) active.add(q.entityAt(i));
-      }
-      for (const [id, entry] of Array.from(entries)) {
-        if (!active.has(id)) dropEntry(id, entry);
-      }
-      crowd.pruneInactive(active);
-      for (let i = 0; i < q.count; i += 1) {
+        const id = q.entityAt(i);
         const s = q.slotAt(i);
-        if (ctx.asset.get(s) !== 0) projectOne(ctx, q.entityAt(i), s);
+        const assetIndex = resolveAssetRef(assetCol.get(s), options.assets.length, assetIndexById);
+        if (assetIndex === 0) continue;
+        desiredAssets.set(id, assetIndex);
+        const pId = attached !== undefined && w.has(id, Attached) ? attached.parent.get(s) : 0;
+        items.push({
+          id, assetIndex,
+          x: xCol.get(s), y: yCol.get(s), z: zCol.get(s), yaw: yawCol.get(s),
+          clipSpec: options.clipOf?.(w, id),
+          attach: isEntityId(pId) ? { parent: entityId(pId), socket: attached?.socket.get(s) ?? 0 } : undefined,
+          tint: undefined,
+        });
       }
-      crowd.flushAll();
-      const focus = options.focusPoint?.() ?? { x: 0, z: 0 };
-      const orig = options.origin;
-      lightPool.sync(lightCandidates, focus.x - (orig?.x ?? 0), focus.z - (orig?.z ?? 0));
+      assertValidStageAttachments(items, (idx) => crowd.isInstanced(idx));
+      reconcileItems(items, desiredAssets, alpha, dtOf);
+    },
+    projectActors(actors: ReadonlyArray<StageActor>, alpha = 1, dtOf?: number | ((entity: EntityId) => number)): void {
+      const { items, desiredAssets } = prepareStageActors(actors, options.assets.length, assetIndexById, (idx) => crowd.isInstanced(idx));
+      if (worldRef !== undefined) {
+        worldRef = undefined;
+        clearAllActors();
+      }
+      reconcileItems(items, desiredAssets, alpha, dtOf);
     },
     registerSubMesh(entity, subMesh, zoneBit): void {
       if (!Number.isInteger(zoneBit) || zoneBit < 0 || zoneBit > 31) throw new RangeError(`Invalid zoneBit: ${String(zoneBit)}`);

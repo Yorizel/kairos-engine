@@ -10,6 +10,7 @@ export {
   type ResolutionScaler,
   type ResolutionScalerOptions,
 } from "../client/_frame.ts";
+export type { ContactConfirmed, CueEmission, CueTrigger } from "../protocol/cue.ts";
 export {
   defineEventCue,
   makePresenter,

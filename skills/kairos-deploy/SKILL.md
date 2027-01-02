@@ -15,7 +15,7 @@ Kairos Engine keeps cloud & native runtime tooling out of `packages/kairos/src/`
 ## Recipe 1 — Online Co-op on Cloudflare Durable Objects + Alchemy (`alchemy.run.ts`)
 1. Export your room class in `src/server/room.ts` using `makeDurableRoom({ world, session, build, onPeers, onError })` and a lobby Durable Object backed by `makeRoomDirectory`.
 2. Declare the Worker + Durable Object bindings (`ROOM`, `LOBBY`) in `alchemy.run.ts` (Alchemy provisions Cloudflare Workers & DOs with zero Wrangler boilerplate).
-3. Client connects over `wss://<worker>/room/<code6>` using `makeClient` from `kairos/net`; when all players disconnect, `makeDurableRoom` checkpoints `world.save()` into DO storage and hibernates at `$0` idle cost!
+3. Client connects over `wss://<worker>/room/<code6>` using `makeClient` (lockstep) OR `makeViewClient` + `stage.projectActors(...)` + `presenter.present(cues)` (**thin client bundle with zero `World`**, when `makeDurableRoom({ view: { project, events? } })` is configured); when all players disconnect, `makeDurableRoom` checkpoints `world.save()` into DO storage and hibernates at `$0` idle cost!
 
 ## Recipe 2 — Native Desktop via ThreeRT + 1 Single `effect/ui` HUD
 1. **Never write a second HUD:** author **1 single HUD in `effect/ui`** wired through `SendIntent` / `sendIntentLayer(input, () => world.clock.tick)`. It runs identically in Browser WebGPU (`kairos build --target web`) AND inside ThreeRT's native Desktop DOM Overlay over native WebGPU!

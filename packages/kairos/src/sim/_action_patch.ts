@@ -67,8 +67,8 @@ export interface CompiledProfile {
   readonly passiveTags: ReadonlyArray<string>;
   readonly appliedPatchIds: ReadonlyArray<string>;
   readonly contentHash: number;
-  has(id: string): boolean;
-  action(id: string): ActionDef;
+  readonly has: (id: string) => boolean;
+  readonly action: (id: string) => ActionDef;
 }
 
 const MAX_ACTION_WINDOWS = 32;
@@ -206,8 +206,66 @@ export function validateActionPatch(patch: ActionPatch): ActionPatch {
   return patch;
 }
 
+function deepFreeze<T>(value: T): T {
+  if (typeof value !== "object" || value === null || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const v of Object.values(value)) deepFreeze(v);
+  return value;
+}
+
+function cloneTagQuery(q: { readonly all?: ReadonlyArray<string>; readonly any?: ReadonlyArray<string>; readonly none?: ReadonlyArray<string> }): { readonly all?: ReadonlyArray<string>; readonly any?: ReadonlyArray<string>; readonly none?: ReadonlyArray<string> } {
+  return deepFreeze({
+    ...(q.all === undefined ? {} : { all: [...q.all] }),
+    ...(q.any === undefined ? {} : { any: [...q.any] }),
+    ...(q.none === undefined ? {} : { none: [...q.none] }),
+  });
+}
+
+function cloneLinearValue(v: number | { readonly base: number; readonly terms?: ReadonlyArray<{ readonly of: "source" | "target"; readonly stat: string; readonly mul: number }> }): number | { readonly base: number; readonly terms?: ReadonlyArray<{ readonly of: "source" | "target"; readonly stat: string; readonly mul: number }> } {
+  if (typeof v === "number") return v;
+  return deepFreeze({
+    base: v.base,
+    ...(v.terms === undefined ? {} : { terms: v.terms.map((t) => ({ ...t })) }),
+  });
+}
+
+function cloneEffectOp(ef: EffectOp): EffectOp {
+  const when = ef.when === undefined ? {} : { when: cloneTagQuery(ef.when) };
+  switch (ef.op) {
+    case "add":
+      return deepFreeze({ op: "add", target: ef.target, field: { ...ef.field }, value: cloneLinearValue(ef.value), ...when });
+    case "max":
+      return deepFreeze({ op: "max", target: ef.target, field: { ...ef.field }, value: cloneLinearValue(ef.value), ...when });
+    case "tag":
+      return deepFreeze({ op: "tag", target: ef.target, tag: ef.tag, ...(ef.ticks === undefined ? {} : { ticks: ef.ticks }), ...when });
+    case "spawn":
+      return deepFreeze({
+        op: "spawn",
+        prefabId: ef.prefabId,
+        ...(ef.count === undefined ? {} : { count: ef.count }),
+        ...(ef.spreadRad === undefined ? {} : { spreadRad: ef.spreadRad }),
+        ...(ef.offset === undefined ? {} : { offset: { ...ef.offset } }),
+        ...when,
+      });
+    case "cue":
+      return deepFreeze({ op: "cue", cueId: ef.cueId, ...(ef.key === undefined ? {} : { key: ef.key }), ...when });
+  }
+}
+
+function cloneFieldGate(g: FieldGate): FieldGate {
+  return deepFreeze({ ...g, field: { ...g.field } });
+}
+
+function cloneStatMod(m: StatModifier): StatModifier {
+  return deepFreeze({ ...m });
+}
+
+function cloneVolumeShape(v: VolumeShape): VolumeShape {
+  return deepFreeze({ ...v });
+}
+
 function freezeAction(a: ActionDef): ActionDef {
-  return {
+  return deepFreeze({
     id: a.id,
     duration: a.duration,
     ...(a.gate === undefined ? {} : {
@@ -215,7 +273,7 @@ function freezeAction(a: ActionDef): ActionDef {
         ...(a.gate.all === undefined ? {} : { all: [...a.gate.all] }),
         ...(a.gate.any === undefined ? {} : { any: [...a.gate.any] }),
         ...(a.gate.none === undefined ? {} : { none: [...a.gate.none] }),
-        ...(a.gate.fields === undefined ? {} : { fields: [...a.gate.fields] }),
+        ...(a.gate.fields === undefined ? {} : { fields: a.gate.fields.map(cloneFieldGate) }),
       },
     }),
     grantTags: [...a.grantTags],
@@ -225,13 +283,13 @@ function freezeAction(a: ActionDef): ActionDef {
       fromTick: w.fromTick,
       toTick: w.toTick,
       grantTags: [...w.grantTags],
-      ...(w.volume === undefined ? {} : { volume: { ...w.volume } }),
+      ...(w.volume === undefined ? {} : { volume: cloneVolumeShape(w.volume) }),
       limitPerTarget: w.limitPerTarget,
-      effects: [...w.effects],
+      effects: w.effects.map(cloneEffectOp),
     })),
-    effects: [...a.effects],
-    statModifiers: [...a.statModifiers],
-  };
+    effects: a.effects.map(cloneEffectOp),
+    statModifiers: a.statModifiers.map(cloneStatMod),
+  });
 }
 
 function compileSingleAction(base: ActionDef, patches: ReadonlyArray<ActionPatch>): ActionDef {
@@ -243,6 +301,14 @@ function compileSingleAction(base: ActionDef, patches: ReadonlyArray<ActionPatch
     }
     return next;
   }, freezeAction(base));
+}
+
+const COMPILED_PROFILE_SYM: unique symbol = Symbol("kairos.compiledProfile");
+
+export function assertCompiledProfile(profile: CompiledProfile): void {
+  if (!Object.isFrozen(profile) || !Object.hasOwn(profile, COMPILED_PROFILE_SYM)) {
+    throw new RangeError("Expected a CompiledProfile created by compileProfile()");
+  }
 }
 
 export function compileProfile(
@@ -282,27 +348,29 @@ export function compileProfile(
     byId.set(compiled.id, compiled);
   }
 
-  const passiveTags = [...(passives?.tags ?? [])];
-  const passiveModifiers = [...(passives?.modifiers ?? [])];
+  const passiveTags = Object.freeze([...(passives?.tags ?? [])]);
+  const passiveModifiers = Object.freeze((passives?.modifiers ?? []).map(cloneStatMod));
   validateGrantTags(passiveTags, "profile.passives", tagGraph);
   validateStatModifiers(passiveModifiers, "profile.passives");
-  const appliedPatchIds = ordered.map((p) => p.id);
+  const appliedPatchIds = Object.freeze(ordered.map((p) => p.id));
 
   const sc = new DataView(new ArrayBuffer(8));
   const passivesHash = hashStatMods(fnvMixStrings(fnvMixStrings(FNV_OFFSET_BASIS, appliedPatchIds), passiveTags), passiveModifiers, sc);
   const contentHash = actions.reduce((acc, a) => hashActionDef(acc, a, sc), fnvMixU32(passivesHash, actions.length));
 
-  return {
-    actions,
+  const profile: CompiledProfile = {
+    actions: Object.freeze(actions),
     passiveModifiers,
     passiveTags,
     appliedPatchIds,
     contentHash,
-    has: (id) => byId.has(id),
+    has: (id: string): boolean => byId.has(id),
     action(id: string): ActionDef {
       const found = byId.get(id);
       if (found === undefined) throw new RangeError(`Unknown compiled action "${id}"`);
       return found;
     },
   };
+  Object.defineProperty(profile, COMPILED_PROFILE_SYM, { value: true, enumerable: false, configurable: false, writable: false });
+  return Object.freeze(profile);
 }

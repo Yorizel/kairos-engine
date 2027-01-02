@@ -1,12 +1,14 @@
 // Scope-aware `kairos/no-client-world-write` rule: tracks `World` & sub-facade bindings through imports (named + namespace),
-// type annotations/aliases/generics, per-interface/class properties (including #private), `makeWorld`/`makeTestWorld`/same-file
-// factories, logical/conditional expressions, and destructured parameters/patterns — with zero false positives on Canvas2D / Tilemap2d.
+// type annotations/aliases/generics/`ReturnType<typeof makeWorld>`, per-interface/class properties (including #private),
+// logical/conditional expressions, and destructured patterns — while exempting ONLY proven `SystemView` / `ViewFor` parameters
+// inside `defineSystem` / `defineRoutine` (identified by exact lexical `ScopeVariable`).
 
 import {
   isAstNode,
   propName,
   staticString,
   unwrapExpr,
+  unwrapParent,
   type AstNode,
   type LintRule,
   type RuleContext,
@@ -30,19 +32,22 @@ const WORLD_SHARED_WRITES = new Set(["write", "attach", "detach", "emit", "spawn
 const WORLD_RECEIVER_RE = /(?:^|_)world$|^w$/iu;
 
 const SUB_FACADE_MUTATORS: Readonly<Record<string, ReadonlySet<string>>> = {
-  stats: new Set(["setBase", "setModifiers", "addModifier", "removeModifiers", "ensure", "remove"]),
-  tags: new Set(["add", "remove", "clearBit", "set"]),
-  spatial: new Set(["setLayers", "remove"]),
-  actions: new Set(["start", "cancel", "setProfile"]),
+  stats: new Set(["setBase", "setModifiers", "addModifier", "removeModifiers", "ensure", "remove", "load"]),
+  tags: new Set(["add", "remove", "clearBit", "set", "load"]),
+  spatial: new Set(["setLayers", "remove", "load"]),
+  actions: new Set(["start", "cancel", "setProfile", "advance", "expire", "recordWindowTarget", "load"]),
   cues: new Set(["emit", "clear"]),
-  clock: new Set(["advance"]),
-  possession: new Set(["possess", "release"]),
+  clock: new Set(["advance", "load"]),
+  intents: new Set(["load"]),
+  possession: new Set(["possess", "release", "load"]),
 };
 const SUB_FACADE_KEYS = new Set(["commands", "stats", "tags", "spatial", "actions", "cues", "clock", "intents"]);
 const WRAPPER_TYPE_REFS = new Set(["Readonly", "Pick", "Omit", "NonNullable", "Required", "Partial"]);
 
 type ExprKind =
   | "world"
+  | "sysview"
+  | "sysview:commands"
   | "sub:commands"
   | "sub:stats"
   | "sub:tags"
@@ -57,9 +62,13 @@ type ExprKind =
 
 interface ProgramWorldInfo {
   readonly worldTypes: Set<string>;
+  readonly viewTypes: Set<string>;
   readonly factoryNames: Set<string>;
+  readonly sysDefNames: Set<string>;
+  readonly routineDefNames: Set<string>;
   readonly kairosNamespaces: Set<string>;
   readonly propsByOwner: Map<string, Set<string>>;
+  readonly sysRunFns: Set<AstNode>;
   importedKairosWorld: boolean;
 }
 
@@ -97,22 +106,60 @@ function typeRefName(node: AstNode | undefined): string | undefined {
   return tn?.type === "Identifier" ? tn.name : tn?.type === "TSQualifiedName" ? tn.right?.name : undefined;
 }
 
-function isWorldTypeNode(node: AstNode | undefined, worldTypes: ReadonlySet<string>): boolean {
+function firstTypeArg(node: AstNode): AstNode | undefined {
+  const arg = node.typeArguments?.params?.[0] ?? node.typeParameters?.params?.[0];
+  return isAstNode(arg) ? arg : undefined;
+}
+
+function isReturnTypeOfWorldFactory(node: AstNode, info: ProgramWorldInfo): boolean {
+  const firstArg = firstTypeArg(node);
+  if (firstArg?.type !== "TSTypeQuery") return false;
+  const expr = firstArg.exprName;
+  const id = identNameOf(expr);
+  if (id !== undefined) return info.factoryNames.has(id);
+  if (expr?.type !== "TSQualifiedName") return false;
+  const ns = identNameOf(expr.left);
+  const fn = identNameOf(expr.right);
+  return ns !== undefined && info.kairosNamespaces.has(ns) && (fn === "makeWorld" || fn === "makeTestWorld");
+}
+
+function isWorldTypeNode(node: AstNode | undefined, info: ProgramWorldInfo): boolean {
   if (!node) return false;
-  if (node.type === "TSParenthesizedType") return isWorldTypeNode(node.typeAnnotation, worldTypes);
+  if (node.type === "TSParenthesizedType") return isWorldTypeNode(node.typeAnnotation, info);
   if (node.type === "TSUnionType" || node.type === "TSIntersectionType") {
-    return (node.types ?? []).some((t) => isWorldTypeNode(t, worldTypes));
+    return (node.types ?? []).some((t) => isWorldTypeNode(t, info));
   }
   const name = typeRefName(node);
   if (name === undefined) return false;
-  if (worldTypes.has(name)) return true;
+  if (info.worldTypes.has(name)) return true;
+  if (name === "ReturnType") return isReturnTypeOfWorldFactory(node, info);
+  return WRAPPER_TYPE_REFS.has(name) && isWorldTypeNode(firstTypeArg(node), info);
+}
+
+function isViewTypeNode(node: AstNode | undefined, viewTypes: ReadonlySet<string>): boolean {
+  if (!node) return false;
+  if (node.type === "TSParenthesizedType") return isViewTypeNode(node.typeAnnotation, viewTypes);
+  if (node.type === "TSUnionType" || node.type === "TSIntersectionType") {
+    return (node.types ?? []).some((t) => isViewTypeNode(t, viewTypes));
+  }
+  const name = typeRefName(node);
+  if (name === undefined) return false;
+  if (viewTypes.has(name)) return true;
   if (!WRAPPER_TYPE_REFS.has(name)) return false;
   const firstArg = node.typeArguments?.params?.[0] ?? node.typeParameters?.params?.[0];
-  return isWorldTypeNode(isAstNode(firstArg) ? firstArg : undefined, worldTypes);
+  return isViewTypeNode(isAstNode(firstArg) ? firstArg : undefined, viewTypes);
 }
 
 function isKairosSimSource(src: string): boolean {
   return src === "kairos/sim" || src === "kairos/testing" || src.endsWith("/sim/world.ts") || src.endsWith("/entries/sim.ts");
+}
+
+function registerKairosSpecifier(imp: string, loc: string, info: ProgramWorldInfo): void {
+  if (imp === "World") { info.worldTypes.add(loc); info.importedKairosWorld = true; }
+  else if (imp === "SystemView" || imp === "ViewFor") info.viewTypes.add(loc);
+  else if (imp === "makeWorld" || imp === "makeTestWorld") info.factoryNames.add(loc);
+  else if (imp === "defineSystem") info.sysDefNames.add(loc);
+  else if (imp === "defineRoutine") info.routineDefNames.add(loc);
 }
 
 function processImportSpecifier(sp: AstNode, isKairos: boolean, info: ProgramWorldInfo): void {
@@ -125,9 +172,10 @@ function processImportSpecifier(sp: AstNode, isKairos: boolean, info: ProgramWor
   const imp = identNameOf(sp.imported);
   const loc = identNameOf(sp.local);
   if (imp === undefined || loc === undefined) return;
-  if (isKairos && imp === "World") { info.worldTypes.add(loc); info.importedKairosWorld = true; }
-  if (isKairos && (imp === "makeWorld" || imp === "makeTestWorld")) info.factoryNames.add(loc);
-  if (!isKairos && loc === "World") info.worldTypes.delete("World");
+  if (isKairos) { registerKairosSpecifier(imp, loc, info); return; }
+  if (loc === "World") info.worldTypes.delete("World");
+  if (loc === "defineSystem") info.sysDefNames.delete("defineSystem");
+  if (loc === "defineRoutine") info.routineDefNames.delete("defineRoutine");
 }
 
 function scanImports(program: AstNode, info: ProgramWorldInfo): void {
@@ -182,15 +230,15 @@ function findEnclosingOwnerName(node: AstNode): string | undefined {
   return undefined;
 }
 
-function isWorldReturnFn(node: AstNode | undefined, worldTypes: ReadonlySet<string>): boolean {
+function isWorldReturnFn(node: AstNode | undefined, info: ProgramWorldInfo): boolean {
   if (!node) return false;
   if (node.type !== "ArrowFunctionExpression" && node.type !== "FunctionExpression" && node.type !== "FunctionDeclaration") return false;
-  return isWorldTypeNode(node.returnType?.typeAnnotation, worldTypes);
+  return isWorldTypeNode(node.returnType?.typeAnnotation, info);
 }
 
 function collectPropOrFactory(node: AstNode, info: ProgramWorldInfo): void {
   if (node.type === "TSPropertySignature" || node.type === "PropertyDefinition") {
-    if (!isWorldTypeNode(node.typeAnnotation?.typeAnnotation, info.worldTypes)) return;
+    if (!isWorldTypeNode(node.typeAnnotation?.typeAnnotation, info)) return;
     const k = memberKeyName(node.key, node.computed);
     const owner = findEnclosingOwnerName(node);
     if (k !== undefined && owner !== undefined) recordOwnerWorldProp(info, owner, k);
@@ -198,22 +246,11 @@ function collectPropOrFactory(node: AstNode, info: ProgramWorldInfo): void {
   }
   const name = identNameOf(node.id);
   if (name === undefined) return;
-  if (node.type === "FunctionDeclaration" && isWorldReturnFn(node, info.worldTypes)) {
+  if (node.type === "FunctionDeclaration" && isWorldReturnFn(node, info)) {
     info.factoryNames.add(name);
-  } else if (node.type === "VariableDeclarator" && isWorldReturnFn(unwrapExpr(node.init), info.worldTypes)) {
+  } else if (node.type === "VariableDeclarator" && isWorldReturnFn(unwrapExpr(node.init), info)) {
     info.factoryNames.add(name);
   }
-}
-
-function collectTypeAliasesAndProps(program: AstNode, info: ProgramWorldInfo): void {
-  const decls: TypeAliasEntry[] = [];
-  walkAst(program, new WeakSet<object>(), (node) => { collectDeclEntry(node, decls, info); });
-  for (let pass = 0; pass < 4; pass += 1) {
-    for (const d of decls) {
-      if (isWorldTypeNode(d.ann, info.worldTypes)) info.worldTypes.add(d.name);
-    }
-  }
-  walkAst(program, new WeakSet<object>(), (node) => { collectPropOrFactory(node, info); });
 }
 
 function resolveScopeVar(context: RuleContext, node: AstNode, name: string): ScopeVariable | undefined {
@@ -224,6 +261,127 @@ function resolveScopeVar(context: RuleContext, node: AstNode, name: string): Sco
     scope = scope.upper ?? undefined;
   }
   return undefined;
+}
+
+function findRunPropertyIdent(props: ReadonlyArray<AstNode> | undefined): AstNode | undefined {
+  for (const prop of props ?? []) {
+    if (prop.type === "Property" && propName(prop.key, prop.computed) === "run" && isAstNode(prop.value)) {
+      const val = unwrapExpr(prop.value);
+      return val?.type === "Identifier" ? val : undefined;
+    }
+  }
+  return undefined;
+}
+
+function isShadowedLocalFn(context: RuleContext, ident: AstNode, name: string): boolean {
+  const v = resolveScopeVar(context, ident, name);
+  if (v === undefined) return false;
+  return v.defs.some((d) => d.type !== "ImportBinding" && d.node.type !== "TSDeclareFunction");
+}
+
+function isKairosDefCall(
+  call: AstNode,
+  context: RuleContext,
+  names: ReadonlySet<string>,
+  nsMethod: "defineSystem" | "defineRoutine",
+  info: ProgramWorldInfo,
+): boolean {
+  const c = unwrapExpr(call.callee);
+  if (c?.type === "Identifier" && typeof c.name === "string") {
+    return names.has(c.name) && !isShadowedLocalFn(context, c, c.name);
+  }
+  if (c?.type === "MemberExpression") {
+    const nsNode = unwrapExpr(c.object);
+    const ns = identNameOf(nsNode);
+    if (nsNode === undefined || ns === undefined || !info.kairosNamespaces.has(ns)) return false;
+    return !isShadowedLocalFn(context, nsNode, ns) && propName(c.property, c.computed) === nsMethod;
+  }
+  return false;
+}
+
+function isInlineKairosSysFn(node: AstNode, context: RuleContext, info: ProgramWorldInfo): boolean {
+  const wrapped = unwrapParent(node);
+  const parent = wrapped.parent;
+  if (parent?.type === "CallExpression" && parent.arguments?.[1] === wrapped) {
+    return isKairosDefCall(parent, context, info.routineDefNames, "defineRoutine", info);
+  }
+  if (parent?.type !== "Property" || parent.value !== wrapped || propName(parent.key, parent.computed) !== "run") return false;
+  if (parent.parent?.type !== "ObjectExpression") return false;
+  const obj = unwrapParent(parent.parent);
+  const call = obj.parent;
+  return call?.type === "CallExpression" && call.arguments?.[0] === obj && isKairosDefCall(call, context, info.sysDefNames, "defineSystem", info);
+}
+
+function extractReferencedRunIdentNode(call: AstNode, context: RuleContext, info: ProgramWorldInfo): AstNode | undefined {
+  if (isKairosDefCall(call, context, info.routineDefNames, "defineRoutine", info)) {
+    const arg = unwrapExpr(call.arguments?.[1]);
+    return arg?.type === "Identifier" ? arg : undefined;
+  }
+  if (!isKairosDefCall(call, context, info.sysDefNames, "defineSystem", info)) return undefined;
+  const spec = unwrapExpr(call.arguments?.[0]);
+  return spec?.type === "ObjectExpression" ? findRunPropertyIdent(spec.properties) : undefined;
+}
+
+function collectReferencedSysRunFns(program: AstNode, context: RuleContext, info: ProgramWorldInfo): void {
+  walkAst(program, new WeakSet<object>(), (node) => {
+    if (node.type !== "CallExpression") return;
+    const refIdent = extractReferencedRunIdentNode(node, context, info);
+    if (refIdent === undefined || typeof refIdent.name !== "string") return;
+    const v = resolveScopeVar(context, refIdent, refIdent.name);
+    if (v === undefined) return;
+    for (const def of v.defs) {
+      if (def.node.type === "FunctionDeclaration") info.sysRunFns.add(def.node);
+      else if (def.node.type === "VariableDeclarator") {
+        const fn = unwrapExpr(def.node.init);
+        if (fn && (fn.type === "FunctionExpression" || fn.type === "ArrowFunctionExpression")) info.sysRunFns.add(fn);
+      }
+    }
+  });
+}
+
+function collectTypeAliasesAndProps(program: AstNode, context: RuleContext, info: ProgramWorldInfo): void {
+  const decls: TypeAliasEntry[] = [];
+  walkAst(program, new WeakSet<object>(), (node) => { collectDeclEntry(node, decls, info); });
+  for (let pass = 0; pass < 4; pass += 1) {
+    for (const d of decls) {
+      if (isWorldTypeNode(d.ann, info)) info.worldTypes.add(d.name);
+      if (isViewTypeNode(d.ann, info.viewTypes)) info.viewTypes.add(d.name);
+    }
+  }
+  walkAst(program, new WeakSet<object>(), (node) => { collectPropOrFactory(node, info); });
+  // Second pass after factoryNames includes same-file `getWorld(): World` so `type W = ReturnType<typeof getWorld>` resolves!
+  for (const d of decls) {
+    if (isWorldTypeNode(d.ann, info)) info.worldTypes.add(d.name);
+  }
+  collectReferencedSysRunFns(program, context, info);
+}
+
+function isSysRunFirstParamNode(fn: AstNode | null | undefined, target: AstNode, context: RuleContext, info: ProgramWorldInfo): boolean {
+  if (!fn) return false;
+  if (fn.type !== "FunctionDeclaration" && fn.type !== "FunctionExpression" && fn.type !== "ArrowFunctionExpression") return false;
+  const p0 = fn.params?.[0];
+  const p0Target = p0?.type === "AssignmentPattern" ? p0.left : p0;
+  if (p0Target !== target) return false;
+  return isInlineKairosSysFn(fn, context, info) || info.sysRunFns.has(fn);
+}
+
+function isFirstParamOfSysRun(def: ScopeDefinition, context: RuleContext, info: ProgramWorldInfo): boolean {
+  return def.type === "Parameter" && isSysRunFirstParamNode(def.node, def.name, context, info);
+}
+
+function isDestructuredPropName(node: AstNode): boolean {
+  return node.parent?.type === "Property" && node.parent.parent?.type === "ObjectPattern";
+}
+
+function isWorldLikeKind(kind: ExprKind): boolean {
+  return kind === "world" || kind.startsWith("sub:");
+}
+
+function mergeBranchKinds(a: ExprKind, b: ExprKind): ExprKind {
+  if (isWorldLikeKind(a)) return a;
+  if (isWorldLikeKind(b)) return b;
+  if (a === "sysview" || a === "sysview:commands") return b === "unknown" || b === "nonworld" || b === a ? a : b;
+  return a !== "unknown" && a !== "nonworld" ? a : b;
 }
 
 function isFieldsHandleArg(raw: AstNode | undefined): boolean {
@@ -276,15 +434,19 @@ function varTypeName(v: ScopeVariable): string | undefined {
   return undefined;
 }
 
-/** Forbids direct World state mutation from client/screen code (client reads World and sends Intents; sim/plugins own all mutations!). */
+/** Forbids direct World state mutation from client/screen code (allows `SystemView` inside `defineSystem`/`defineRoutine`!). */
 export const noClientWorldWrite: LintRule = {
   meta: { type: "problem", docs: { description: "Disallow mutating World state directly from client/screen modules; send Intents instead." } },
   create(context): RuleVisitor {
     const info: ProgramWorldInfo = {
       worldTypes: new Set<string>(["World"]),
+      viewTypes: new Set<string>(["SystemView", "ViewFor"]),
       factoryNames: new Set<string>(["makeWorld", "makeTestWorld"]),
+      sysDefNames: new Set<string>(["defineSystem"]),
+      routineDefNames: new Set<string>(["defineRoutine"]),
       kairosNamespaces: new Set<string>(),
       propsByOwner: new Map<string, Set<string>>(),
+      sysRunFns: new Set<AstNode>(),
       importedKairosWorld: false,
     };
     const varMemo = new Map<ScopeVariable, ExprKind>();
@@ -296,7 +458,16 @@ export const noClientWorldWrite: LintRule = {
       if (pp?.type === "Property" && pp.parent?.type === "ObjectPattern") {
         return classifyDestructuredDef(isAstNode(pp.value) ? pp.value : fallback);
       }
-      return isWorldTypeNode(pat.typeAnnotation?.typeAnnotation, info.worldTypes) ? "world" : "unknown";
+      if (isWorldTypeNode(pat.typeAnnotation?.typeAnnotation, info)) return "world";
+      if (isViewTypeNode(pat.typeAnnotation?.typeAnnotation, info.viewTypes)) return "sysview";
+      const fn = pp?.type === "AssignmentPattern" ? pp.parent : pp;
+      return isSysRunFirstParamNode(fn, pat, context, info) ? "sysview" : "unknown";
+    }
+
+    function classifyPropFromParentKind(parentKind: ExprKind, key: string): ExprKind {
+      if (parentKind === "world") return subKindForWorldProp(key) ?? "unknown";
+      if (parentKind === "sysview") return key === "commands" ? "sysview:commands" : "unknown";
+      return parentKind === "sub:intents" && key === "possession" ? "sub:possession" : "unknown";
     }
 
     function classifyDestructuredDef(nameNode: AstNode): ExprKind {
@@ -304,23 +475,24 @@ export const noClientWorldWrite: LintRule = {
       if (p?.type !== "Property" || p.parent?.type !== "ObjectPattern") return "unknown";
       const key = propName(p.key, p.computed);
       if (key === undefined) return "unknown";
-      const pat = p.parent;
-      const owner = typeRefName(pat.typeAnnotation?.typeAnnotation);
+      const owner = typeRefName(p.parent.typeAnnotation?.typeAnnotation);
       if (owner !== undefined && info.propsByOwner.get(owner)?.has(key) === true) return "world";
-      const parentKind = patternSourceKind(pat, nameNode);
-      if (parentKind === "world") return subKindForWorldProp(key) ?? "unknown";
-      return parentKind === "sub:intents" && key === "possession" ? "sub:possession" : "unknown";
+      return classifyPropFromParentKind(patternSourceKind(p.parent, nameNode), key);
+    }
+
+    function classifyAnnotatedDef(ann: AstNode): ExprKind {
+      if (isWorldTypeNode(ann, info)) return "world";
+      if (isViewTypeNode(ann, info.viewTypes)) return "sysview";
+      return ann.type === "TSTypeLiteral" ? "unknown" : "nonworld";
     }
 
     function classifyDef(def: ScopeDefinition): ExprKind {
       const ann = def.name.typeAnnotation?.typeAnnotation ?? def.node.id?.typeAnnotation?.typeAnnotation;
-      if (ann !== undefined) {
-        if (isWorldTypeNode(ann, info.worldTypes)) return "world";
-        return ann.type === "TSTypeLiteral" ? "unknown" : "nonworld";
-      }
-      if (def.name.parent?.type === "Property" && def.name.parent.parent?.type === "ObjectPattern") {
-        return classifyDestructuredDef(def.name);
-      }
+      const ak = ann === undefined ? undefined : classifyAnnotatedDef(ann);
+      if (ak === "world" || ak === "sysview") return ak;
+      if (isFirstParamOfSysRun(def, context, info)) return "sysview";
+      if (ak !== undefined) return ak;
+      if (isDestructuredPropName(def.name)) return classifyDestructuredDef(def.name);
       const init = defInitializer(def);
       return init !== undefined && init !== null ? classifyExpr(init) : "unknown";
     }
@@ -367,6 +539,7 @@ export const noClientWorldWrite: LintRule = {
       const obj = unwrapExpr(node.object);
       const objKind = classifyExpr(obj);
       if (objKind === "world") return subKindForWorldProp(prop) ?? "unknown";
+      if (objKind === "sysview") return prop === "commands" ? "sysview:commands" : "unknown";
       if (objKind === "sub:intents" && prop === "possession") return "sub:possession";
       const owner = ownerNameOfExpr(obj);
       if (owner !== undefined && info.propsByOwner.get(owner)?.has(prop) === true) return "world";
@@ -382,14 +555,8 @@ export const noClientWorldWrite: LintRule = {
       }
       if (n.type === "CallExpression") return classifyCallExpr(n);
       if (n.type === "MemberExpression") return classifyMemberExpr(n);
-      if (n.type === "LogicalExpression") {
-        const l = classifyExpr(n.left);
-        return l !== "unknown" && l !== "nonworld" ? l : classifyExpr(n.right);
-      }
-      if (n.type === "ConditionalExpression") {
-        const c1 = classifyExpr(n.consequent);
-        return c1 !== "unknown" && c1 !== "nonworld" ? c1 : classifyExpr(n.alternate);
-      }
+      if (n.type === "LogicalExpression") return mergeBranchKinds(classifyExpr(n.left), classifyExpr(n.right));
+      if (n.type === "ConditionalExpression") return mergeBranchKinds(classifyExpr(n.consequent), classifyExpr(n.alternate));
       return "unknown";
     }
 
@@ -423,7 +590,7 @@ export const noClientWorldWrite: LintRule = {
     function checkFnParams(node: AstNode): void {
       for (const p of node.params ?? []) {
         const pat = p.type === "AssignmentPattern" ? p.left : p;
-        if (pat?.type === "ObjectPattern" && isWorldTypeNode(pat.typeAnnotation?.typeAnnotation, info.worldTypes)) {
+        if (pat?.type === "ObjectPattern" && isWorldTypeNode(pat.typeAnnotation?.typeAnnotation, info)) {
           checkPatternAgainstKind(pat, "world");
         }
       }
@@ -446,17 +613,23 @@ export const noClientWorldWrite: LintRule = {
       }
     }
 
+    function isHandledOrExemptKind(kind: ExprKind): boolean {
+      return kind === "world" || kind === "sysview" || kind === "sysview:commands" || kind.startsWith("sub:");
+    }
+
+    function checkCommandsFallback(node: AstNode, obj: AstNode, method: string): boolean {
+      if (obj.type !== "MemberExpression" || propName(obj.property, obj.computed) !== "commands") return false;
+      const root = unwrapExpr(obj.object);
+      const rootKind = classifyExpr(root);
+      if (rootKind !== "sysview" && rootKind !== "nonworld" && hasWorldNameHeuristic(root)) {
+        context.report({ node, message: `Direct 'world.commands.${method}()' mutation is forbidden in client code. Send an Intent instead.` });
+      }
+      return true;
+    }
+
     function checkFallbackCall(node: AstNode, obj: AstNode | undefined, method: string): void {
       const objKind = classifyExpr(obj);
-      if (objKind === "world" || objKind.startsWith("sub:")) return;
-      if (obj?.type === "MemberExpression" && propName(obj.property, obj.computed) === "commands") {
-        const root = unwrapExpr(obj.object);
-        if (classifyExpr(root) !== "nonworld" && hasWorldNameHeuristic(root)) {
-          context.report({ node, message: `Direct 'world.commands.${method}()' mutation is forbidden in client code. Send an Intent instead.` });
-        }
-        return;
-      }
-      if (objKind === "nonworld") return;
+      if (isHandledOrExemptKind(objKind) || (obj !== undefined && checkCommandsFallback(node, obj, method)) || objKind === "nonworld") return;
       if (WORLD_UNIQUE_WRITES.has(method)) {
         context.report({ node, message: `Direct World mutation '.${method}()' is forbidden in client code. Send an Intent instead.` });
         return;
@@ -473,13 +646,17 @@ export const noClientWorldWrite: LintRule = {
     return {
       Program(node): void {
         info.worldTypes.clear(); info.worldTypes.add("World");
+        info.viewTypes.clear(); info.viewTypes.add("SystemView"); info.viewTypes.add("ViewFor");
         info.factoryNames.clear(); info.factoryNames.add("makeWorld"); info.factoryNames.add("makeTestWorld");
+        info.sysDefNames.clear(); info.sysDefNames.add("defineSystem");
+        info.routineDefNames.clear(); info.routineDefNames.add("defineRoutine");
         info.kairosNamespaces.clear();
         info.propsByOwner.clear();
+        info.sysRunFns.clear();
         info.importedKairosWorld = false;
         varMemo.clear();
         scanImports(node, info);
-        collectTypeAliasesAndProps(node, info);
+        collectTypeAliasesAndProps(node, context, info);
       },
       FunctionDeclaration: checkFnParams,
       FunctionExpression: checkFnParams,

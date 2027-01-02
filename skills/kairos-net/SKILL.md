@@ -10,14 +10,15 @@ description: Build deterministic Co-op LAN and online multiplayer sessions with 
 
 ## Architecture
 - **Lockstep mode (default, `view` omitted):** `makeHost` runs the authoritative `World`, stamps incoming client intents, broadcasts `bundle` messages, and periodically verifies post-step `StateHash`. `makeClient` applies `welcome` snapshots (`world.restore()`), advances lockstep bundles, measures RTT via `ping()`/`pong`, and auto-resyncs on hash drift.
-- **Seat-filtered authoritative projection mode (`makeHost({ view: { project, events? } })` + `makeViewClient`):** for hidden-information games (card hands/decks, RTS fog-of-war, secret inventories). The server runs the authoritative `World` and sends each seat ONLY its filtered view & filtered events over the wire — **NEVER `world.save()`, `hash`, or other seats' intents**. `makeViewClient` requires zero `World` / `WorldStateSchema`, validates incoming views with caller `decodeView` (e.g. `Schema.decodeUnknownSync(...)`), and delivers all tick events via `onEvents`. Always validate intent targets inside the authoritative sim (monotonic `EntityId`s reveal spawn counts if exposed directly).
+- **Seat-filtered authoritative projection mode (`makeHost({ view: { project, events? } })` + `makeViewClient` → `makeStage.projectActors`):** for hidden-information & thin-client games (card hands/decks, RTS fog-of-war, MMO thin bundles with **ZERO `World` on the client**). `ProjectWorldView` exposes read-only `actions` (`activeAction`, `activeDef` deeply frozen, `activeGen`, `localTick`), `cues`, `events`, columns, stats, tags, and `entityOf`/`controllerOf`. The server sends each seat ONLY its filtered view & filtered events — **NEVER `world.save()`, `hash`, or other seats' intents**. Feed projected actors directly to `stage.projectActors(actors, alpha, dtOf)` in 3D or `stage.projectActors(actors, alpha)` in 2D, and projected `CueEmission[]` directly to `presenter.present(cues)`! Always validate intent targets inside the authoritative sim (monotonic `EntityId`s reveal spawn counts if exposed directly).
 - **Same host runs everywhere:** locally via `serveRoom` (Bun WebSocket LAN), or online via `makeDurableRoom` + `makeRoomDirectory` (Cloudflare Durable Objects — see `kairos-deploy`; `NetProjectionError` never wipes saved DO Worlds).
 
 ## Headless Lockstep + Seat-Filtered Thin-Client Verification
 ```ts
 import { Schema } from "effect";
+import { makePresenter, type CueContext, type CueEmission } from "kairos/client";
 import { makeClient, makeHost, makeRoomDirectory, makeViewClient, type NetPeer, type NetSession } from "kairos/net";
-import { Col, defineComponent, definePlugin, makeWorld } from "kairos/sim";
+import { Col, defineComponent, definePlugin, entityId, makeWorld, simTick } from "kairos/sim";
 
 export function verifyNetHeadless(): void {
   const Secret = defineComponent("secret", { code: Col.u32 });
@@ -50,7 +51,7 @@ export function verifyNetHeadless(): void {
   if (clientWorld.stateHash() !== hostWorld.stateHash()) throw new Error("Host/client StateHash diverged");
 
   // 2. Seat-filtered authoritative view projection mode (thin client, zero hidden state leaks!)
-  const ViewSchema = Schema.Struct({ seat: Schema.Finite, secret: Schema.Finite });
+  const ViewSchema = Schema.Struct({ seat: Schema.Finite, secret: Schema.Finite, activeAction: Schema.String });
   const viewHost = makeHost({
     world: makeNetW(),
     session,
@@ -58,7 +59,7 @@ export function verifyNetHeadless(): void {
     view: {
       project: (w, seat) => {
         const e = w.entityOf(seat);
-        return { seat, secret: e === 0 ? 0 : w.get(e, Secret.fields.code) };
+        return { seat, secret: e === 0 ? 0 : w.get(e, Secret.fields.code), activeAction: e === 0 ? "" : (w.actions.activeAction(e) ?? "") };
       },
     },
   });
@@ -73,6 +74,17 @@ export function verifyNetHeadless(): void {
   thin.open();
   viewHost.step();
   if (thin.status !== "ready" || thin.view?.secret !== 1042) throw new Error("Expected projected seat view");
+
+  // Present projected CueEmission[] directly without a World
+  let cueCount = 0;
+  const presenter = makePresenter({
+    handlers: { note: (_s: { readonly id: string }, _ctx: CueContext) => { cueCount += 1; } },
+    cues: { "fx.ping": [{ kind: "note", id: "ok" }] },
+  });
+  const projectedCues: ReadonlyArray<CueEmission> = [
+    { cueId: "fx.ping", trigger: "on_event", payload: { source: entityId(1), point: { x: 0, y: 0, z: 0 }, normal: { x: 0, y: 1, z: 0 }, key: "ping", tick: simTick(1) } },
+  ];
+  if (presenter.present(projectedCues) !== 1 || cueCount !== 1) throw new Error("Expected thin-client cue dispatch");
 
   let now = 1000;
   let rng = 0x1234_5678;

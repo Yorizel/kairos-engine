@@ -22,7 +22,7 @@ import {
 import type { EffectOp } from "./effects.ts";
 import type { EventDef, EventStore, EventView } from "./events.ts";
 import type { IntentScheduler } from "./intents.ts";
-import type { AxisInputRule, HoldInputRule, ProjectWorldView, ReadonlyCueQueue, RestoreWorldView } from "./plugin.ts";
+import type { AxisInputRule, HoldInputRule, ProjectWorldView, ReadonlyActionsView, ReadonlyCueQueue, RestoreWorldView } from "./plugin.ts";
 import type { CommandQueue } from "./prefab.ts";
 import type { ContactFilter, ContactView, SpatialIndex } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
@@ -327,22 +327,22 @@ export function requireTransformRead(sysId: string, readsSet: ReadonlySet<string
 }
 
 export function makeRestoreWorldView(w: RestoreWorldView): RestoreWorldView {
-  return {
-    clock: {
+  const view: RestoreWorldView = {
+    clock: Object.freeze({
       get tick(): SimTick { return w.clock.tick; },
       get fixedDt(): number { return w.clock.fixedDt; },
       get seed(): number { return w.clock.seed; },
-    },
-    tags: {
+    }),
+    tags: Object.freeze<SystemTagsView>({
       has: (e, tag) => w.tags.has(e, tag),
       ticksLeft: (e, tag) => w.tags.ticksLeft(e, tag),
       matches: (e, q) => w.tags.matches(e, q),
       count: (e, tag) => w.tags.count(e, tag),
-    },
-    stats: {
+    }),
+    stats: Object.freeze<SystemStatsView>({
       get: (e, stat) => w.stats.get(e, stat),
       base: (e, stat) => w.stats.base(e, stat),
-    },
+    }),
     get entityCount(): number { return w.entityCount; },
     query: (spec) => w.query(spec),
     read: (field) => w.read(field),
@@ -356,16 +356,27 @@ export function makeRestoreWorldView(w: RestoreWorldView): RestoreWorldView {
     isAlive: (entity) => w.isAlive(entity),
     has: (entity, comp) => w.has(entity, comp),
   };
+  return Object.freeze(view);
 }
 
 export interface ProjectWorldSource extends RestoreWorldView {
+  readonly actions: ActionRuntime;
   readonly cues: CueQueue;
   readonly intents: { readonly possession: { entityOf(controller: ControllerId): EntityId | 0; controllerOf(entity: EntityId): ControllerId | 0 } };
   events<Name extends string, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
 }
 
 export function makeProjectWorldView(w: ProjectWorldSource): ProjectWorldView {
-  const cues: ReadonlyCueQueue = {
+  const actions: ReadonlyActionsView = Object.freeze({
+    isActive: (e) => w.actions.isActive(e),
+    activeAction: (e) => w.actions.activeAction(e),
+    activeDef: (e) => w.actions.activeDef(e),
+    activeGen: (e) => w.actions.activeGen(e),
+    localTick: (e) => w.actions.localTick(e),
+    profileOf: (e) => w.actions.profileOf(e),
+    compiledAction: (e, actionId) => w.actions.compiledAction(e, actionId),
+  });
+  const cues: ReadonlyCueQueue = Object.freeze({
     get count(): number { return w.cues.count; },
     cueIdAt: (i) => w.cues.cueIdAt(i),
     keyAt: (i) => w.cues.keyAt(i),
@@ -379,15 +390,17 @@ export function makeProjectWorldView(w: ProjectWorldSource): ProjectWorldView {
     normalYAt: (i) => w.cues.normalYAt(i),
     normalZAt: (i) => w.cues.normalZAt(i),
     read: (i) => w.cues.read(i),
-  };
-  return {
+  });
+  const view: ProjectWorldView = {
     ...makeRestoreWorldView(w),
     get entityCount(): number { return w.entityCount; },
+    actions,
     cues,
     events: (ev) => w.events(ev),
     entityOf: (ctrl) => w.intents.possession.entityOf(ctrl),
     controllerOf: (ent) => w.intents.possession.controllerOf(ent),
   };
+  return Object.freeze(view);
 }
 
 export function makeScopedSystemView(w: ScopedViewHost, sys: SystemDef, scope: AccessScope, shared: SharedSystemFacades): SystemView {

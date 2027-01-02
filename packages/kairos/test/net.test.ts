@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Schema } from "effect";
+import { Container } from "pixi.js";
+import { BoxGeometry, Mesh, MeshStandardMaterial, Scene } from "three/webgpu";
+import { makePresenter, type CueContext, type CueEmission } from "kairos/client";
 import {
   makeClient,
   makeDurableRoom,
@@ -13,7 +16,22 @@ import {
   type NetPeer,
   type NetSession,
 } from "kairos/net";
-import { Col, defineComponent, defineEvent, definePlugin, defineSystem, makeWorld, simTick, type World } from "kairos/sim";
+import { makeRgbaTexture, makeStage as makeStage2d } from "kairos/pixi";
+import {
+  Col,
+  Transform,
+  compileProfile,
+  defineAction,
+  defineComponent,
+  defineEvent,
+  definePlugin,
+  defineSystem,
+  entityId,
+  makeWorld,
+  simTick,
+  type World,
+} from "kairos/sim";
+import { makeStage as makeStage3d } from "kairos/three";
 
 function makeNetWorld(seed = 1): World {
   const Counter = defineComponent("ctr", { ticks: Col.u32 });
@@ -322,5 +340,220 @@ describe("kairos/net: makeHost, makeClient, RTT ping/pong, serveRoom LAN, makeDu
     expect(doErrors[0]).toBeInstanceOf(NetProjectionError);
     // Authoritative saved World survived the projection error!
     expect(doStore.has("kairos.world")).toBe(true);
+  });
+
+  test("end-to-end thin client WITHOUT World: makeHost({ view }) + ProjectWorldView.actions (deeply immutable) -> makeViewClient -> makePresenter(CueEmission[]) -> makeStage (3D + 2D)", () => {
+    const Dash = defineAction({
+      id: "dash",
+      duration: 6,
+      params: { speed: 12 },
+      windows: [{ key: "active", fromTick: 0, toTick: 5 }],
+      effects: [{ op: "cue", cueId: "fx.dash" }],
+    });
+    const p = definePlugin({
+      id: "act_p",
+      actions: [Dash],
+      cues: [{ on: "on_window", key: "active", cueId: "fx.dash" }],
+    });
+    const hostW = makeWorld({ seed: 5, plugins: [p] });
+
+    const session: NetSession = {
+      join(w, ctrl) {
+        const e = w.spawn();
+        const s = w.slotOf(e);
+        if (s !== undefined) {
+          w.write(Transform.fields.x).set(s, ctrl * 4);
+          w.write(Transform.fields.z).set(s, 2);
+        }
+        w.possess(ctrl, e);
+        w.tryStart(e, "dash");
+      },
+      leave(w, ctrl) {
+        const e = w.intents.possession.entityOf(ctrl);
+        if (e !== 0) w.despawn(e);
+      },
+    };
+
+    const ActorSchema = Schema.Struct({
+      id: Schema.Finite,
+      asset: Schema.String,
+      x: Schema.Finite,
+      y: Schema.Finite,
+      z: Schema.Finite,
+      yaw: Schema.Finite,
+      action: Schema.String,
+      actionGen: Schema.Finite,
+      localTick: Schema.Finite,
+    });
+    const ViewSchema = Schema.Struct({ actors: Schema.Array(ActorSchema) });
+    const CueSchema = Schema.Struct({
+      cueId: Schema.String,
+      trigger: Schema.Literals(["on_window", "on_tag_enter", "on_contact", "on_event"]),
+      payload: Schema.Struct({
+        source: Schema.Finite,
+        target: Schema.optional(Schema.Finite),
+        point: Schema.Struct({ x: Schema.Finite, y: Schema.Finite, z: Schema.Finite }),
+        normal: Schema.Struct({ x: Schema.Finite, y: Schema.Finite, z: Schema.Finite }),
+        key: Schema.String,
+        tick: Schema.Finite,
+      }),
+    });
+
+    let actionImmutableVerified = false;
+    const host = makeHost({
+      world: hostW,
+      session,
+      build: "v0.20.1",
+      view: {
+        project(w, seat) {
+          const ent = w.entityOf(seat);
+          if (ent === 0) return { actors: [] };
+          const def = w.actions.activeDef(ent);
+          // Prove runtime read-only actions facade, frozen ProjectWorldView & deeply frozen ActionDef!
+          expect("start" in w.actions).toBe(false);
+          expect("cancel" in w.actions).toBe(false);
+          expect("advance" in w.actions).toBe(false);
+          expect(Object.isFrozen(w)).toBe(true);
+          expect(Object.isFrozen(def)).toBe(true);
+          expect(Object.isFrozen(def?.params)).toBe(true);
+          expect(Object.isFrozen(def?.windows)).toBe(true);
+          actionImmutableVerified = true;
+          return {
+            actors: [{
+              id: ent,
+              asset: "hero",
+              x: w.get(ent, Transform.fields.x),
+              y: w.get(ent, Transform.fields.y),
+              z: w.get(ent, Transform.fields.z),
+              yaw: w.get(ent, Transform.fields.yaw),
+              action: w.actions.activeAction(ent) ?? "",
+              actionGen: w.actions.activeGen(ent),
+              localTick: w.actions.localTick(ent) ?? 0,
+            }],
+          };
+        },
+        events(w) {
+          const out: CueEmission[] = [];
+          for (let i = 0; i < w.cues.count; i += 1) out.push(w.cues.read(i));
+          return out;
+        },
+      },
+    });
+
+    // Client creates ZERO World! Only makeViewClient + makePresenter + makeStage (3D & 2D)!
+    const scene3d = new Scene();
+    const stage3d = makeStage3d({
+      scene: scene3d,
+      assets: [{ id: "hero", instances: 4 }],
+      builders: { hero: () => new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial({ color: 0xffffff })) },
+    });
+    const root2d = new Container();
+    const tex2d = makeRgbaTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const stage2d = makeStage2d({
+      root: root2d,
+      plane: "xz",
+      pixelsPerMeter: 32,
+      assets: [{ id: "hero", texture: tex2d }],
+    });
+
+    const cueTicks: number[] = [];
+    const presenter = makePresenter({
+      handlers: {
+        ...stage3d.cues,
+        flash2d: stage2d.cues.flash,
+        record: (_spec: { readonly tag: string }, ctx: CueContext) => { cueTicks.push(ctx.tick); },
+      },
+      cues: {
+        "fx.dash": [
+          { kind: "flash", on: "source", color: 0xffaa00, intensity: 1.5 },
+          { kind: "flash2d", on: "source", color: 0xffaa00, durationSec: 0.1 },
+          { kind: "record", tag: "dash" },
+        ],
+      },
+    });
+
+    const decView = Schema.decodeUnknownSync(ViewSchema);
+    const decCue = Schema.decodeUnknownSync(CueSchema);
+    const thinBox: { cur?: ReturnType<typeof makeViewClient<Schema.Schema.Type<typeof ViewSchema>, CueEmission>> } = {};
+    const peer: NetPeer = { send: (d) => { thinBox.cur?.receive(d); }, close: () => {} };
+    const thin = makeViewClient({
+      build: "v0.20.1",
+      send: (d) => { host.receive(peer, d); },
+      decodeView: decView,
+      decodeEvent: (raw): CueEmission => {
+        const d = decCue(raw);
+        return {
+          cueId: d.cueId,
+          trigger: d.trigger,
+          payload: {
+            source: d.payload.source === 0 ? 0 : entityId(d.payload.source),
+            ...(d.payload.target === undefined ? {} : { target: entityId(d.payload.target) }),
+            point: d.payload.point,
+            normal: d.payload.normal,
+            key: d.payload.key,
+            tick: simTick(d.payload.tick),
+          },
+        };
+      },
+      onView(v) {
+        stage3d.capture();
+        stage2d.capture();
+        const actors3d = v.actors.map((a) => ({ id: entityId(a.id), asset: a.asset, x: a.x, y: a.y, z: a.z, yaw: a.yaw, tint: 0x88ccff }));
+        const actors2d = v.actors.map((a) => ({ id: entityId(a.id), asset: a.asset, x: a.x, y: a.y, z: a.z, yaw: a.yaw, tint: 0x88ccff }));
+        stage3d.projectActors(actors3d, 1, 1 / 60);
+        stage2d.projectActors(actors2d, 1);
+      },
+      onEvents(cues) {
+        presenter.present(cues);
+      },
+    });
+    thinBox.cur = thin;
+
+    thin.open();
+    host.step();
+    expect(actionImmutableVerified).toBe(true);
+    expect(thin.status).toBe("ready");
+    expect(thin.view?.actors[0]?.action).toBe("dash");
+    expect(thin.view?.actors[0]?.actionGen).toBeGreaterThan(0);
+    expect(stage3d.size).toBe(1);
+    expect(stage2d.size).toBe(1);
+    expect(cueTicks).toEqual([0]); // payload.tick (0) preserved even though post-step host tick is 1!
+
+    // Move hero on server & step -> verify thin client updates smoothly with zero World!
+    const ent = thin.controller === 0 ? 0 : hostW.intents.possession.entityOf(thin.controller);
+    const s = ent === 0 ? undefined : hostW.slotOf(ent);
+    if (s !== undefined) hostW.write(Transform.fields.x).set(s, 10);
+    host.step();
+    if (ent !== 0) expect(stage2d.sprite(ent)?.position.x).toBeCloseTo(320, 4);
+
+    stage3d.dispose();
+    stage2d.dispose();
+    tex2d.destroy(true);
+
+    // P1 #1 & #2 regressions: setProfile rejects mutable structural spread & compileProfile NEVER freezes consumer's FieldHandle!
+    const Meter = defineComponent("meter", { val: Col.f64 });
+    const actWithField = defineAction({
+      id: "charge",
+      duration: 4,
+      gate: { fields: [{ field: Meter.fields.val, min: 0 }] },
+      windows: [{ key: "w", fromTick: 0, toTick: 2 }],
+      effects: [{ op: "add", target: "source", field: Meter.fields.val, value: 1 }],
+    });
+    const prof = compileProfile([actWithField], []);
+    expect(Object.isFrozen(Meter.fields.val)).toBe(false);
+    expect(Object.isFrozen(prof.action("charge").effects[0])).toBe(true);
+    const pw = makeWorld({ seed: 1, plugins: [definePlugin({ id: "mp", components: [Meter], tags: ["buff"], actions: [actWithField], profiles: [prof] })] });
+    const pe = pw.spawn();
+    const profWithTag = compileProfile([actWithField], [], { tags: ["buff"] });
+    pw.setProfile(pe, profWithTag);
+    const hashBeforeBadProfile = pw.stateHash();
+    // Spread, Object.create inherited-symbol fake, and plugin-registered spread all rejected BEFORE mutating previous tags/stateHash!
+    expect(() => pw.setProfile(pe, { ...prof })).toThrow(/compileProfile/u);
+    const protoFake: typeof prof = Object.freeze(Object.create(prof, { has: { value: () => false } }));
+    expect(() => pw.setProfile(pe, protoFake)).toThrow(/compileProfile/u);
+    expect(pw.tags.has(pe, "buff")).toBe(true);
+    expect(pw.stateHash()).toBe(hashBeforeBadProfile);
+    expect(() => makeWorld({ seed: 1, plugins: [definePlugin({ id: "bad_reg", components: [Meter], actions: [actWithField], profiles: [{ ...prof }] })] })).toThrow(/compileProfile/u);
+    pw.setProfile(pe, prof);
   });
 });

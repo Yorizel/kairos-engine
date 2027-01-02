@@ -1,6 +1,11 @@
-# Roadmap da Kairos Engine (`v0.20.0` → `v1.0.0`)
+# Roadmap da Kairos Engine (`v0.20.1` → `v1.0.0`)
 
-## Estado Atual (`v0.20.0` — Projeção Autoritativa por Assento, Cache Estrutural ECS, `SpriteAsset` Preguiçoso & Oxlint Scope-Aware)
+## Estado Atual (`v0.20.1` — Thin Client Bundle Zero-`World` Completo + `ReadonlyActionsView` + `SystemView` Lint Fix)
+- **`ReadonlyActionsView` em `ProjectWorldView` (`kairos/sim`):** leitura segura e profundamente congelada (`Object.freeze`) da ação ativa (`activeAction`, `activeDef`, `activeGen`, `localTick`, `profileOf`, `compiledAction`) em `makeHost({ view })`.
+- **Thin Client Bundle sem `World` (`kairos/three`, `kairos/pixi`, `kairos/client`):** `Stage.projectActors` (`StageActor`, reconciliação em 4 fases suportando trocas `A↔B` em capacidade 1, sockets/luzes independentes da ordem, `VisualAsset.instances` + `tint` + `capture()`), `Stage2d.projectActors` (`Stage2dActor` + `size` + `baseTint`), e `makePresenter.present(ReadonlyCueQueue | ReadonlyArray<CueEmission>)` — zero import runtime de `sim/world.ts` ou `net/_codec.ts` provado por `Bun.Transpiler.scanImports`.
+- **`@kairos/oxlint@0.15.1`:** isenção precisa por identidade léxica de `ScopeVariable` para `SystemView`/`ViewFor` dentro de `defineSystem`/`defineRoutine` em `src/screen/**`, mantendo bloqueadas escritas diretas em `World`, `ReturnType<typeof makeWorld>` e `actions.advance/expire/recordWindowTarget`.
+
+## Marco `v0.20.0` — Projeção Autoritativa por Assento, Cache Estrutural ECS, `SpriteAsset` Preguiçoso & Oxlint Scope-Aware
 - **Projeção autoritativa por assento (`kairos/net`):** `makeHost({ view: { project, events? } })` + `makeViewClient` + `ProjectWorldView` read-only + `makeDurableRoom` preservando `WORLD_KEY` em `NetProjectionError` (zero vazamento de `world.save()`, `hash` ou dados secretos entre assentos).
 - **Cache estrutural de `query()` e `single()` (`kairos/sim`):** cache por 4×u32 bitmasks e singleton versionado (`Float64Array`) em `_world_ecs.ts`, com invalidação automática em `spawn`/`despawn`/`attach`/`detach`/`restore` e `stateHash` bit-a-bit idêntico.
 - **`SpriteAsset` declarativo & preguiçoso (`kairos/pixi`):** `SpriteSource = Texture | string | (() => Texture)`, `stage.warm(renderer?)` via `texture.initSource` e `stage.dispose()` com 0 avisos `[BindGroup]` do PixiJS v8.

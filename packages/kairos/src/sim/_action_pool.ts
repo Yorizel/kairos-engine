@@ -3,7 +3,7 @@
 import { entityId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixU32, mixUnordered } from "../protocol/snapshot.ts";
 import type { SavedActionsState, SavedActiveAction, SavedDedupEntry } from "../protocol/state.ts";
-import { hashActionDef, type ActionDef, type ActiveWindow, type CompiledProfile } from "./_action_patch.ts";
+import { assertCompiledProfile, hashActionDef, type ActionDef, type ActiveWindow, type CompiledProfile } from "./_action_patch.ts";
 import { growF64, growI32, growU32 } from "./_storage.ts";
 
 export interface WindowHooks {
@@ -398,6 +398,7 @@ export function loadActivePool(
   for (const [ent, ch] of saved.profiles) {
     const prof = resolveProfile(ch);
     if (prof === undefined) throw new RangeError(`Cannot restore unregistered CompiledProfile (hash ${String(ch)})`);
+    assertCompiledProfile(prof);
     profiles.set(ent, prof);
   }
   p.count = 0;

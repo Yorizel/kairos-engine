@@ -87,7 +87,26 @@ function walkReachableFiles(entryAbs: string): ReadonlySet<string> {
 const isThreeSpec = (s: string): boolean => s === "three" || s.startsWith("three/");
 const isPixiSpec = (s: string): boolean => s === "pixi.js" || s.startsWith("pixi.js/");
 
-describe("Mechanical v0.20.0 Entrypoint Isolation & Zero-Vendor Guard", () => {
+function walkRuntimeReachableFiles(entryAbs: string): ReadonlySet<string> {
+  const transpiler = new Bun.Transpiler({ loader: "ts" });
+  const visitedFiles = new Set<string>();
+  const stack: string[] = [entryAbs];
+  while (stack.length > 0) {
+    const file = stack.pop();
+    if (file === undefined || visitedFiles.has(file) || !existsSync(file)) continue;
+    visitedFiles.add(file);
+    const code = readFileSync(file, "utf8");
+    for (const imp of transpiler.scanImports(code)) {
+      if (!imp.path.startsWith(".")) continue;
+      const next = resolve(dirname(file), imp.path);
+      if (existsSync(next)) stack.push(next);
+      else if (existsSync(`${next}.ts`)) stack.push(`${next}.ts`);
+    }
+  }
+  return visitedFiles;
+}
+
+describe("Mechanical v0.20.1 Entrypoint Isolation & Zero-Vendor Guard", () => {
   const pkg = decodePkg(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
 
   test("package.json exposes exactly the 10 crystal-clear entrypoints with sideEffects: false and zero export *", () => {
@@ -134,9 +153,15 @@ describe("Mechanical v0.20.0 Entrypoint Isolation & Zero-Vendor Guard", () => {
     expect(violations).toEqual([]);
   });
 
-  test("thin-client makeViewClient never reaches WorldStateSchema (_codec.ts) or sim/world.ts", () => {
-    const files = walkReachableFiles(join(SRC_DIR, "net/view_client.ts"));
-    expect(files.has(join(SRC_DIR, "net/_codec.ts"))).toBe(false);
-    expect(files.has(join(SRC_DIR, "sim/world.ts"))).toBe(false);
+  test("thin-client bundles (kairos/client, kairos/three, kairos/pixi, net/view_client) have ZERO runtime imports reaching sim/world.ts or net/_codec.ts", () => {
+    const viewFiles = walkReachableFiles(join(SRC_DIR, "net/view_client.ts"));
+    expect(viewFiles.has(join(SRC_DIR, "net/_codec.ts"))).toBe(false);
+    expect(viewFiles.has(join(SRC_DIR, "sim/world.ts"))).toBe(false);
+
+    for (const rel of ["entries/client.ts", "entries/three.ts", "entries/pixi.ts", "net/view_client.ts"]) {
+      const runtimeFiles = walkRuntimeReachableFiles(join(SRC_DIR, rel));
+      expect(runtimeFiles.has(join(SRC_DIR, "sim/world.ts")), `${rel} must not import sim/world.ts at runtime`).toBe(false);
+      expect(runtimeFiles.has(join(SRC_DIR, "net/_codec.ts")), `${rel} must not import net/_codec.ts at runtime`).toBe(false);
+    }
   });
 });

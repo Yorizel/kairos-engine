@@ -29,6 +29,7 @@ import {
 } from "./_world_merge.ts";
 import { buildProfileRegistry, computeWorldFingerprint, restoreWorldState, saveWorldState, type WorldStateHost } from "./_world_state.ts";
 import { acquireTag, addTag, emitContactCues, emitDeclarativeCues, leaseTag, readEntityPointOrZero } from "./_world_tags.ts";
+import { assertCompiledProfile } from "./_action_patch.ts";
 import { makeActionRuntime, type ActionDef, type ActionRuntime, type ActiveWindow, type CompiledProfile, type WindowHooks } from "./actions.ts";
 import { makeClock, type SimClock } from "./clock.ts";
 import {
@@ -144,7 +145,7 @@ interface WorldInternals extends WorldStateHost {
 
 function applyProfileToEntity(w: WorldInternals, entity: EntityId, profile: CompiledProfile | undefined): void {
   if (!w.isAlive(entity)) throw new RangeError(`Cannot set profile on dead entity ${String(entity)}`);
-  if (profile !== undefined) validateProfileRefs(profile, w.refEnv);
+  if (profile !== undefined) { assertCompiledProfile(profile); validateProfileRefs(profile, w.refEnv); }
   w.stats.removeModifiers(entity, PROFILE_SCOPE);
   w.leasePool.revokeScope(entity, PROFILE_SCOPE, w.tags);
   w.actions.setProfile(entity, profile);

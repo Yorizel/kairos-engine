@@ -1,11 +1,12 @@
 // kairos/client/cues — Extensible, 100% typed presentation Presenter (`makePresenter` + `defineEventCue`, ZERO Three.js / ZERO PixiJS!).
 // Plug subsystem `.cues` records directly into `handlers: { ...stage.cues, ...vfx.cues, ...sound.cues, ...camera.cues, ...fxClock.cues, custom }`.
 
+import type { CueEmission } from "../protocol/cue.ts";
 import type { EntityId, SimTick } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { CueQueue } from "../sim/_cues.ts";
 import type { ComponentShape } from "../sim/columns.ts";
 import type { EventDef, EventView } from "../sim/events.ts";
+import type { ReadonlyCueQueue } from "../sim/plugin.ts";
 import type { World } from "../sim/world.ts";
 
 export interface CueContext {
@@ -49,8 +50,8 @@ export interface PresenterOptions<M> {
 }
 
 export interface Presenter {
-  /** Presents cues emitted during the current fixed sim step (call ONCE per sim step!). */
-  present(cues: CueQueue): number;
+  /** Presents cues from a `CueQueue` (`world.cues`) OR a projected `ReadonlyArray<CueEmission>` (thin client without `World`, preserving `payload.tick`!). */
+  present(cues: ReadonlyCueQueue | ReadonlyArray<CueEmission>): number;
   /** Evaluates registered `EventCueRule` entries against `world.events(...)` (call ONCE per sim step!). */
   presentEvents(world: World): number;
 }
@@ -74,6 +75,9 @@ export function defineEventCue<Shape extends ComponentShape>(rule: EventCueRule<
   };
 }
 
+const isCueQueue = (cues: ReadonlyCueQueue | ReadonlyArray<CueEmission>): cues is ReadonlyCueQueue =>
+  "cueIdAt" in cues;
+
 export function makePresenter<M>(options: PresenterOptions<M>): Presenter {
   const actionsByCue = new Map(Object.entries(options.cues));
   const lastPlayedAt = new Map<string, number>();
@@ -89,10 +93,14 @@ export function makePresenter<M>(options: PresenterOptions<M>): Presenter {
     return true;
   }
 
-  function buildContext(cues: CueQueue, i: number, cueId: string): CueContext {
+  function resolveContext(
+    cueId: string,
+    key: string,
+    source: EntityId | 0,
+    target: EntityId | 0,
+    raw: { readonly px: number; readonly py: number; readonly pz: number; readonly nx: number; readonly ny: number; readonly nz: number; readonly tick: SimTick },
+  ): CueContext {
     const origin = options.origin ?? ZERO_ORIGIN;
-    const source = cues.sourceAt(i);
-    const target = cues.targetAt(i);
     const focused =
       options.focusEntity === undefined
         ? true
@@ -103,36 +111,61 @@ export function makePresenter<M>(options: PresenterOptions<M>): Presenter {
     const yaw = source !== 0 ? options.sourceYaw?.(source) : undefined;
     return {
       cueId,
-      key: cues.keyAt(i),
+      key,
       source,
       target,
-      point: { x: cues.pointXAt(i) - origin.x, y: cues.pointYAt(i) - origin.y, z: cues.pointZAt(i) - origin.z },
-      normal: { x: cues.normalXAt(i), y: cues.normalYAt(i), z: cues.normalZAt(i) },
-      tick: cues.tickAt(i),
+      point: { x: raw.px - origin.x, y: raw.py - origin.y, z: raw.pz - origin.z },
+      normal: { x: raw.nx, y: raw.ny, z: raw.nz },
+      tick: raw.tick,
       origin,
       focused,
       ...(yaw === undefined ? {} : { sourceYaw: yaw }),
     };
   }
 
+  function dispatchCue(cueId: string, tickCounts: Map<string, number>, now: number, makeCtx: () => CueContext): number {
+    const steps = actionsByCue.get(cueId);
+    if (steps === undefined) return 0;
+    const lim = options.limits?.[cueId];
+    const curCount = tickCounts.get(cueId) ?? 0;
+    if (!canFire(`cue:${cueId}`, lim?.minGapSec, curCount, lim?.maxPerTick, now)) return 0;
+    tickCounts.set(cueId, curCount + 1);
+    const ctx = makeCtx();
+    let applied = 0;
+    for (const step of steps) {
+      runStep(options.handlers, step.kind, step, ctx);
+      applied += 1;
+    }
+    return applied;
+  }
+
   return {
-    present(cues: CueQueue): number {
+    present(cues: ReadonlyCueQueue | ReadonlyArray<CueEmission>): number {
       let applied = 0;
       const now = readNow();
       const tickCounts = new Map<string, number>();
+      if (!isCueQueue(cues)) {
+        for (const em of cues) {
+          const p = em.payload;
+          applied += dispatchCue(em.cueId, tickCounts, now, () =>
+            resolveContext(em.cueId, p.key, p.source, p.target ?? 0, {
+              px: p.point.x, py: p.point.y, pz: p.point.z,
+              nx: p.normal.x, ny: p.normal.y, nz: p.normal.z,
+              tick: p.tick,
+            }),
+          );
+        }
+        return applied;
+      }
       for (let i = 0; i < cues.count; i += 1) {
         const cueId = cues.cueIdAt(i);
-        const steps = actionsByCue.get(cueId);
-        if (steps === undefined) continue;
-        const lim = options.limits?.[cueId];
-        const curCount = tickCounts.get(cueId) ?? 0;
-        if (!canFire(`cue:${cueId}`, lim?.minGapSec, curCount, lim?.maxPerTick, now)) continue;
-        tickCounts.set(cueId, curCount + 1);
-        const ctx = buildContext(cues, i, cueId);
-        for (const step of steps) {
-          runStep(options.handlers, step.kind, step, ctx);
-          applied += 1;
-        }
+        applied += dispatchCue(cueId, tickCounts, now, () =>
+          resolveContext(cueId, cues.keyAt(i), cues.sourceAt(i), cues.targetAt(i), {
+            px: cues.pointXAt(i), py: cues.pointYAt(i), pz: cues.pointZAt(i),
+            nx: cues.normalXAt(i), ny: cues.normalYAt(i), nz: cues.normalZAt(i),
+            tick: cues.tickAt(i),
+          }),
+        );
       }
       return applied;
     },
