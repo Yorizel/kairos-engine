@@ -28,6 +28,11 @@ description: MANDATORY for ALL 3D art, characters, props, rigs, animations, PBR 
    - `kairos doctor public/assets/hero.glb --max-draws 16 --max-tex 1024`
    - `kairos preview public/assets/hero.glb --clip Idle --out ~/.cache/ci-tmp/proj/idle.png`
 
+## Animation Sources in Blender 5.3.1 (MIT / CC0 Only — NEVER Download NC Assets!)
+- **Combat, weapons & heroic actions:** retarget from `/home/yorizel/.cache/kairos-anim-cc0/UAL1_Standard.glb` (CC0, 65 bones, 43 mocap clips) + refine keyframes in Blender.
+- **NPC life (180 presets), crafts/tools, stairs & foot-slide-free locomotion:** use **Ajian Motion 6.5.1 (100% MIT source)** at `/home/yorizel/.cache/kairos-ajian-motion/` (`Motions/BVH/`, 500 `.bvh`, 51 bones) or generate via `/home/yorizel/.cache/kairos-ajian-motion/.venv/bin/python motion.py --find npc` / `--preset <id> --out tmp.bvh` / `--example run --speed ... --turn ... --out tmp.bvh` + `--check tmp.json` → import `.bvh` into Blender 5.3.1, retarget to the game rig, and export `.glb`!
+- **License rule:** NEVER download `Full-Kit.zip` or the Non-Commercial `Ajian AC02` character mesh — use ONLY the MIT motion/BVH source.
+
 ## Pipeline 2 — Blender 5.3.1 VFX (Custom Meshes, Soft Sprites, Geometry Nodes & PBR Bakes)
 1. **Slash / Impact / Aura Meshes → `.glb`:** model curved crescent/shockwave/cone meshes with clean radial UVs `(u = arc, v = width)`; export lightweight `.glb` and pass its `BufferGeometry` into `makeVfx({ scene, shapes: { slash: geo } })` or drive a custom `MeshBasicNodeMaterial` via `makeStage`!
 2. **Fire / Smoke / Glow Particle Sprites → `.webp`:** render soft centered radial fire/smoke/spark sprites (`<= 512px` WebP, transparent or black additive background) from Blender or `nano-banana` and feed into `makeVfx({ scene, textures: { flame } })` (if your game needs animated flipbooks, drive UV offsets in a custom TSL `MeshBasicNodeMaterial`).
