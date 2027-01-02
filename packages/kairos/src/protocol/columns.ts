@@ -1,6 +1,6 @@
-// kairos/sim/columns — Typed SoA columns (6 pure scalar numeric kinds), FieldHandle<Key>, Component.define, and built-in Transform/Visual/Attached.
+// kairos/protocol/columns — Typed SoA columns (6 pure scalar numeric kinds), FieldHandle<Key>, defineComponent, and built-in Transform/Visual/Attached.
 
-import { lit } from "../protocol/ids.ts";
+import { lit } from "./ids.ts";
 
 const COLUMN_KINDS = lit(["f64", "i32", "u32", "u16", "u8", "entity"]);
 export type ColumnKind = (typeof COLUMN_KINDS)[number];

@@ -3,7 +3,7 @@
 import type { EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixStrings, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { FieldHandle } from "./columns.ts";
+import type { FieldHandle } from "../protocol/columns.ts";
 import type { StatStore } from "./stats.ts";
 import type { TagGraph, TagQuery } from "./tags.ts";
 

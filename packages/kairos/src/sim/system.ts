@@ -17,7 +17,7 @@ import type {
   ReadonlyNumericColumn,
   TableKey,
   WriteNumericColumn,
-} from "./columns.ts";
+} from "../protocol/columns.ts";
 import type { EffectOp } from "./effects.ts";
 import type { AnyEventDef, EventDef, EventPayload, EventView } from "./events.ts";
 import type { SpawnOptions } from "./prefab.ts";

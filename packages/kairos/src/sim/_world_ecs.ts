@@ -34,7 +34,7 @@ import {
   type FieldHandle,
   type ReadonlyNumericColumn,
   type WriteNumericColumn,
-} from "./columns.ts";
+} from "../protocol/columns.ts";
 import type { EventStore } from "./events.ts";
 import type { IntentScheduler } from "./intents.ts";
 import type { CommandQueue } from "./prefab.ts";

@@ -5,7 +5,7 @@ import { validateActionDef } from "./_action_patch.ts";
 import { validateColumnValue } from "./_storage.ts";
 import type { ColumnEntry } from "./_world_ecs.ts";
 import type { ActionDef, CompiledProfile } from "./actions.ts";
-import type { AnyComponentDef, FieldHandle } from "./columns.ts";
+import type { AnyComponentDef, FieldHandle } from "../protocol/columns.ts";
 import { validateEffectOp, validateTagQuery, type EffectOp } from "./effects.ts";
 import type { AnyEventDef } from "./events.ts";
 import type { StateMachineDef } from "./fsm.ts";

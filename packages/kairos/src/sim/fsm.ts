@@ -1,7 +1,7 @@
 // kairos/sim/fsm — Tiny declarative SoA StateMachine (`defineStateMachine`: Col.u8 state + Col.u16 ticks) with tag-gated transitions & onEnter EffectOps.
 
 import { lit } from "../protocol/ids.ts";
-import { Col, defineComponent, Transform, type ColKindSpec, type ComponentDef, type FieldHandle } from "./columns.ts";
+import { Col, defineComponent, Transform, type ColKindSpec, type ComponentDef, type FieldHandle } from "../protocol/columns.ts";
 import type { EffectOp } from "./effects.ts";
 import type { SystemDef } from "./system.ts";
 import type { TagQuery } from "./tags.ts";

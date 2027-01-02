@@ -2,7 +2,7 @@
 
 import { seqNo, type ControllerId, type EntityId, type SimTick } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { FieldHandle } from "../sim/columns.ts";
+import type { FieldHandle } from "../protocol/columns.ts";
 import type { World } from "../sim/world.ts";
 
 export interface BotCueRecord {

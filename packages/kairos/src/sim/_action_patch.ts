@@ -3,7 +3,7 @@
 
 import { FNV_OFFSET_BASIS, fnvMixF64, fnvMixString, fnvMixStrings, fnvMixU32 } from "../protocol/snapshot.ts";
 import { isValidVolumeShape, type VolumeShape } from "../protocol/volume.ts";
-import type { FieldHandle } from "./columns.ts";
+import type { FieldHandle } from "../protocol/columns.ts";
 import { hashEffectOp, hashTagQuery, validateEffectOp, validateTagQuery, type EffectOp } from "./effects.ts";
 import type { StatModifier } from "./stats.ts";
 import type { TagGraph, TagQuery } from "./tags.ts";

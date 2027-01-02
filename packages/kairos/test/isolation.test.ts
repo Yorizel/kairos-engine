@@ -153,15 +153,17 @@ describe("Mechanical v0.20.1 Entrypoint Isolation & Zero-Vendor Guard", () => {
     expect(violations).toEqual([]);
   });
 
-  test("thin-client bundles (kairos/client, kairos/three, kairos/pixi, net/view_client) have ZERO runtime imports reaching sim/world.ts or net/_codec.ts", () => {
+  test("thin-client bundles (kairos/client, kairos/sound, kairos/three, kairos/pixi, net/view_client) have ZERO runtime imports from src/sim/** or net/_codec.ts", () => {
     const viewFiles = walkReachableFiles(join(SRC_DIR, "net/view_client.ts"));
     expect(viewFiles.has(join(SRC_DIR, "net/_codec.ts"))).toBe(false);
     expect(viewFiles.has(join(SRC_DIR, "sim/world.ts"))).toBe(false);
 
-    for (const rel of ["entries/client.ts", "entries/three.ts", "entries/pixi.ts", "net/view_client.ts"]) {
-      const runtimeFiles = walkRuntimeReachableFiles(join(SRC_DIR, rel));
-      expect(runtimeFiles.has(join(SRC_DIR, "sim/world.ts")), `${rel} must not import sim/world.ts at runtime`).toBe(false);
-      expect(runtimeFiles.has(join(SRC_DIR, "net/_codec.ts")), `${rel} must not import net/_codec.ts at runtime`).toBe(false);
+    const simDirPrefix = `${join(SRC_DIR, "sim")}/`;
+    for (const rel of ["entries/client.ts", "entries/sound.ts", "entries/three.ts", "entries/pixi.ts", "net/view_client.ts"]) {
+      const runtimeFiles = Array.from(walkRuntimeReachableFiles(join(SRC_DIR, rel)));
+      const simHits = runtimeFiles.filter((f) => f.startsWith(simDirPrefix));
+      expect(simHits, `${rel} must have 0 runtime imports from src/sim/**`).toEqual([]);
+      expect(runtimeFiles.includes(join(SRC_DIR, "net/_codec.ts")), `${rel} must not import net/_codec.ts at runtime`).toBe(false);
     }
   });
 });

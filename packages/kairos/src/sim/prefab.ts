@@ -4,7 +4,7 @@ import { isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { LayerMask } from "../protocol/phase.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32 } from "../protocol/snapshot.ts";
 import type { CompiledProfile } from "./_action_patch.ts";
-import type { AnyComponentDef, ComponentDef, ComponentShape, FieldHandle } from "./columns.ts";
+import type { AnyComponentDef, ComponentDef, ComponentShape, FieldHandle } from "../protocol/columns.ts";
 import type { StatModifier } from "./stats.ts";
 
 export interface PrefabPart {

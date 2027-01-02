@@ -11,7 +11,7 @@ import { abs, dot, float, normalView, positionViewDirection, pow, uniform } from
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { entityId, isEntityId, type EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import { Attached, Transform, Visual } from "../sim/columns.ts";
+import { Attached, Transform, Visual } from "../protocol/columns.ts";
 import type { World } from "../sim/world.ts";
 import {
   attachGlbClips, instanceStatic, listNodeNames, makeFlashState, makeRecoilState, makeStageLightPool,

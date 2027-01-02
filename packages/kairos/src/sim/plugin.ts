@@ -2,7 +2,7 @@
 
 import type { CueQueue } from "./_cues.ts";
 import type { ActionDef, ActionRuntime, CompiledProfile } from "./actions.ts";
-import type { AnyComponentDef, CatalogKey, ComponentShape, FieldHandle, ReadonlyNumericColumn, TableKey } from "./columns.ts";
+import type { AnyComponentDef, CatalogKey, ComponentShape, FieldHandle, ReadonlyNumericColumn, TableKey } from "../protocol/columns.ts";
 import type { AnyEventDef, EventDef, EventView } from "./events.ts";
 import type { StateMachineDef } from "./fsm.ts";
 import type { PrefabDef } from "./prefab.ts";
@@ -10,7 +10,7 @@ import type { Conversion, StatDef, StatEdge } from "./stats.ts";
 import type { EntityQuerySpec, EntityQueryView, SystemDef, SystemStatsView, SystemTagsView } from "./system.ts";
 import type { InteractionRule } from "./tags.ts";
 import type { ControllerId, EntityId, SimTick } from "../protocol/ids.ts";
-import type { DenseSlot } from "./columns.ts";
+import type { DenseSlot } from "../protocol/columns.ts";
 
 export interface RestoreClockView {
   readonly tick: SimTick;

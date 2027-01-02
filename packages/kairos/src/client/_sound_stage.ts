@@ -1,7 +1,7 @@
 // Internal Full-ECS declarative SoundStage (`World -> SoundSink`): drives BOTH live `SoundBank` AND offline `SoundRecorder` without polluting `World`!
 
 import type { EntityId } from "../protocol/ids.ts";
-import { Transform } from "../sim/columns.ts";
+import { Transform } from "../protocol/columns.ts";
 import type { World } from "../sim/world.ts";
 import type { SoundLoopHandle, SoundLoopRule, SoundSink, SoundStage, SoundStageSpec } from "./_sound_types.ts";
 

@@ -35,7 +35,7 @@ import { makeClock, type SimClock } from "./clock.ts";
 import {
   denseSlot, Transform, type AnyComponentDef, type CatalogKey, type ComponentShape, type DenseSlot,
   type FieldHandle, type ReadonlyNumericColumn, type TableKey, type WriteNumericColumn,
-} from "./columns.ts";
+} from "../protocol/columns.ts";
 import { evalLinearValue, type EffectOp } from "./effects.ts";
 import { makeEventStore, type EventDef, type EventPayload, type EventView } from "./events.ts";
 import { makeIntentScheduler, type IntentScheduler } from "./intents.ts";

@@ -8,7 +8,7 @@ import type {
   FieldHandle,
   ReadonlyNumericColumn,
   WriteNumericColumn,
-} from "./columns.ts";
+} from "../protocol/columns.ts";
 
 export interface LiveColumnBacking {
   readonly field: FieldHandle;

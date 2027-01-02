@@ -4,7 +4,7 @@ import { entityId, type EntityId } from "../protocol/ids.ts";
 import { fnvMixF64, fnvMixString, fnvMixU32, type NumericTypedArray } from "../protocol/snapshot.ts";
 import type { SavedEventChannel } from "../protocol/state.ts";
 import { allocateTypedArray, growNumericArray, validateColumnValue } from "./_storage.ts";
-import type { ColumnKind, ComponentShape } from "./columns.ts";
+import type { ColumnKind, ComponentShape } from "../protocol/columns.ts";
 
 export interface EventFieldSpec {
   readonly name: string;

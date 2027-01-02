@@ -4,7 +4,7 @@
 import type { CueEmission } from "../protocol/cue.ts";
 import type { EntityId, SimTick } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import type { ComponentShape } from "../sim/columns.ts";
+import type { ComponentShape } from "../protocol/columns.ts";
 import type { EventDef, EventView } from "../sim/events.ts";
 import type { ReadonlyCueQueue } from "../sim/plugin.ts";
 import type { World } from "../sim/world.ts";

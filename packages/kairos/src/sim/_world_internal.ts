@@ -18,7 +18,7 @@ import {
   type ReadonlyNumericColumn,
   type TableKey,
   type WriteNumericColumn,
-} from "./columns.ts";
+} from "../protocol/columns.ts";
 import type { EffectOp } from "./effects.ts";
 import type { EventDef, EventStore, EventView } from "./events.ts";
 import type { IntentScheduler } from "./intents.ts";

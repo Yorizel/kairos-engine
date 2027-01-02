@@ -27,7 +27,7 @@ import {
 import { instancedBufferAttribute } from "three/tsl";
 import type { EntityId } from "../protocol/ids.ts";
 import type { Vec3 } from "../protocol/volume.ts";
-import { Transform, type AnyComponentDef } from "../sim/columns.ts";
+import { Transform, type AnyComponentDef } from "../protocol/columns.ts";
 import type { World } from "../sim/world.ts";
 import type { CueContext } from "./cues.ts";
 import { makeClientRng } from "./_rng.ts";

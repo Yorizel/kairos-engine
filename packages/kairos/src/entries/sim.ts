@@ -64,7 +64,7 @@ export {
   type ReadonlyNumericColumn,
   type TableKey,
   type WriteNumericColumn,
-} from "../sim/columns.ts";
+} from "../protocol/columns.ts";
 export { type EffectOp, type EffectTargetRole, type LinearTerm, type LinearValue } from "../sim/effects.ts";
 export {
   defineEvent,

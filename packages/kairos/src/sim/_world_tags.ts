@@ -6,7 +6,7 @@ import type { TimedTagPool } from "./_window_leases.ts";
 import { hasEcsComponent, type EcsStore } from "./_world_ecs.ts";
 import type { CompiledCueIndex, TriggerCueIndex } from "./_world_merge.ts";
 import type { SimClock } from "./clock.ts";
-import { Transform } from "./columns.ts";
+import { Transform } from "../protocol/columns.ts";
 import type { ContactView, SpatialIndex } from "./spatial.ts";
 import { canAddTag, type InteractionRule, type RefTagSet, type TagGraph, type TagLease } from "./tags.ts";
 

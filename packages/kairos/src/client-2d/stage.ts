@@ -4,7 +4,7 @@
 import { BitmapText, BufferImageSource, Container, Culler, Sprite, Texture } from "pixi.js";
 import type { CueContext } from "../client/cues.ts";
 import { entityId, type EntityId } from "../protocol/ids.ts";
-import { Transform, Visual } from "../sim/columns.ts";
+import { Transform, Visual } from "../protocol/columns.ts";
 import type { World } from "../sim/world.ts";
 import { createStageAssetRegistry, type SpriteSource } from "./_stage_assets.ts";
 import type { PixiRenderer } from "./renderer.ts";
