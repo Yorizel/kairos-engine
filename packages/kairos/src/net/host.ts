@@ -42,6 +42,8 @@ export interface NetHostOptions {
   readonly peerTimeoutTicks?: number;
   /** Enables seat-filtered authoritative projection mode (NEVER sends `world.save()`, `hash`, or other seats' intents over the wire!). */
   readonly view?: NetHostViewOptions;
+  /** Optional list of previously host-allocated network seats to reclaim via `session.leave` on the next step (used by Durable Object wake-up; never touches non-network AI/NPC possessions!). */
+  readonly reclaimControllers?: ReadonlyArray<ControllerId>;
 }
 
 export interface NetHost {
@@ -51,6 +53,8 @@ export interface NetHost {
   readonly fixedDt: number;
   readonly tick: SimTick;
   readonly controllers: ReadonlyArray<ControllerId>;
+  /** All network-allocated controllers currently present in the World (joined peers plus pending leaves; persisted by Durable Objects for clean hibernation reclaim). */
+  readonly seatedControllers: ReadonlyArray<ControllerId>;
   receive(peer: NetPeer, data: string): void;
   disconnect(peer: NetPeer): void;
   /** Advances the authoritative World by 1 deterministic tick and broadcasts TickBundles (lockstep) or seat-filtered Views (`view` mode). */
@@ -145,11 +149,14 @@ export function makeHost(options: NetHostOptions): NetHost {
   const seats = new Map<NetPeer, PeerSeat>();
   const pendingLeaves = new Set<ControllerId>();
 
-  // If constructed over a restored World (e.g. Cloudflare DO wake-up), advance nextCtrl past all existing controllers & enqueue orphaned seats for clean leave!
+  // Advance nextCtrl past all existing possessions (AI/NPC/simulation controllers + reclaimed network seats) without touching non-network possessions!
   const existingPossessions = options.world.intents.possession.save();
-  const maxExistingCtrl = existingPossessions.reduce((m, [c]) => Math.max(m, c), 0);
-  for (const [c] of existingPossessions) pendingLeaves.add(c);
-  const seqRef = { next: 0, nextCtrl: maxExistingCtrl + 1 };
+  let maxCtrl = existingPossessions.reduce((m, [c]) => Math.max(m, c), 0);
+  for (const c of options.reclaimControllers ?? []) {
+    if (c > maxCtrl) maxCtrl = c;
+    pendingLeaves.add(c);
+  }
+  const seqRef = { next: 0, nextCtrl: maxCtrl + 1 };
 
   const allocSeq = (): number => {
     const s = seqRef.next;
@@ -298,6 +305,13 @@ export function makeHost(options: NetHostOptions): NetHost {
     get tick(): SimTick { return options.world.clock.tick; },
     get controllers(): ReadonlyArray<ControllerId> {
       return Array.from(seats.values()).map((s) => s.controller);
+    },
+    get seatedControllers(): ReadonlyArray<ControllerId> {
+      const out = new Set<ControllerId>(pendingLeaves);
+      for (const s of seats.values()) {
+        if (s.joined) out.add(s.controller);
+      }
+      return Array.from(out).toSorted((a, b) => a - b);
     },
     receive(peer, data): void {
       const msg = (() => {

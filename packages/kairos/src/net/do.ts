@@ -1,5 +1,7 @@
 // kairos/net/do — Cloudflare Durable Objects WebSocket Hibernation room (0 cloud runtime deps, compiles with tsconfig.core.json AND @cloudflare/workers-types!).
 
+import { Schema } from "effect";
+import { controllerId, type ControllerId } from "../protocol/ids.ts";
 import type { World } from "../sim/world.ts";
 import { decodeWorldState } from "./_codec.ts";
 import { makeTickPump } from "./_pump.ts";
@@ -62,8 +64,17 @@ declare function setTimeout(run: () => void, ms: number): unknown;
 declare function clearTimeout(timer: unknown): void;
 
 const WORLD_KEY = "kairos.world";
+const SEATS_KEY = "kairos.seats";
 const OPEN = 1;
 const CLOSED = 3;
+
+const SavedSeatsSchema = Schema.Array(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 0xffff_ffff })));
+const decodeSavedSeatsRaw = Schema.decodeUnknownSync(SavedSeatsSchema);
+
+function decodeSavedSeats(raw: unknown): ReadonlyArray<ControllerId> {
+  if (raw === undefined) return [];
+  return decodeSavedSeatsRaw(raw).map((c) => controllerId(c));
+}
 
 interface LiveRoom {
   readonly host: NetHost;
@@ -121,8 +132,13 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
       if (this.#live !== undefined) return this.#live;
       if (this.#booting !== undefined) return this.#booting;
       this.#booting = (async () => {
-        const saved = await this.#state.storage.get(WORLD_KEY);
-        const world = this.#restored(saved) ?? options.world();
+        const [saved, savedSeats] = await Promise.all([
+          this.#state.storage.get(WORLD_KEY),
+          this.#state.storage.get(SEATS_KEY),
+        ]);
+        const restoredWorld = this.#restored(saved);
+        const world = restoredWorld ?? options.world();
+        const reclaimControllers = restoredWorld === undefined ? [] : this.#decodeSeatsSafe(savedSeats);
         const peerTimeoutTicks = peerTimeoutSec > 0 ? Math.max(1, Math.round(peerTimeoutSec / world.clock.fixedDt)) : 0;
         const host = makeHost({
           world,
@@ -130,6 +146,7 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
           build: options.build,
           maxPeers,
           peerTimeoutTicks,
+          ...(reclaimControllers.length === 0 ? {} : { reclaimControllers }),
           ...(options.view === undefined ? {} : { view: options.view }),
         });
         const live: LiveRoom = { host, world, bootTick: host.tick, timer: undefined, savedTick: host.tick, peers: 0 };
@@ -140,6 +157,15 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
         return await this.#booting;
       } finally {
         this.#booting = undefined;
+      }
+    }
+
+    #decodeSeatsSafe(raw: unknown): ReadonlyArray<ControllerId> {
+      try {
+        return decodeSavedSeats(raw);
+      } catch (error: unknown) {
+        options.onError(error);
+        return [];
       }
     }
 
@@ -169,8 +195,10 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
     #save(live: LiveRoom): void {
       // Save BEFORE bumping savedTick so a throwing world.save() never bypasses the crash-loop guard!
       const saved = live.world.save();
+      const seated = live.host.seatedControllers;
       live.savedTick = live.host.tick;
       this.#track(this.#state.storage.put(WORLD_KEY, saved, { allowUnconfirmed: true }));
+      this.#track(this.#state.storage.put(SEATS_KEY, seated, { allowUnconfirmed: true }));
       this.#track(this.#state.storage.setAlarm(Date.now() + retainMs, { allowUnconfirmed: true }));
     }
 
@@ -210,6 +238,7 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
         } else if (live.savedTick === live.bootTick) {
           // Failed before one good checkpoint since boot -> drop corrupt saved World so the DO cannot crash-loop!
           this.#track(this.#state.storage.delete(WORLD_KEY));
+          this.#track(this.#state.storage.delete(SEATS_KEY));
         }
         if (live.peers !== 0) this.#reportPeers(0);
       }
@@ -263,6 +292,7 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
       }
       this.#live = undefined;
       await this.#state.storage.delete(WORLD_KEY);
+      await this.#state.storage.delete(SEATS_KEY);
     }
   };
 }

@@ -21,6 +21,7 @@ import {
   Col,
   Transform,
   compileProfile,
+  controllerId,
   defineAction,
   defineComponent,
   defineEvent,
@@ -565,5 +566,107 @@ describe("kairos/net: makeHost, makeClient, RTT ping/pong, serveRoom LAN, makeDu
     expect(pw.stateHash()).toBe(hashBeforeBadProfile);
     expect(() => makeWorld({ seed: 1, plugins: [definePlugin({ id: "bad_reg", components: [Meter], actions: [actWithField], profiles: [{ ...prof }] })] })).toThrow(/compileProfile/u);
     pw.setProfile(pe, prof);
+  });
+
+  test("v0.20.5 regression: makeHost preserves pre-existing AI/NPC possessions & makeDurableRoom reclaims ONLY orphaned network seats on wake-up", async () => {
+    const aiCtrl1 = controllerId(10);
+    const aiCtrl2 = controllerId(11);
+    const leftCtrls: number[] = [];
+    const session: NetSession = {
+      join(w, ctrl) { const e = w.spawn(); w.possess(ctrl, e); },
+      leave(w, ctrl) {
+        leftCtrls.push(ctrl);
+        const e = w.intents.possession.entityOf(ctrl);
+        if (e !== 0) w.despawn(e);
+      },
+    };
+
+    // (a) makeHost over a World with pre-existing AI possessions NEVER kills AI controllers!
+    const wHost = makeWorld({ seed: 42 });
+    const mob1 = wHost.spawn();
+    const mob2 = wHost.spawn();
+    wHost.possess(aiCtrl1, mob1);
+    wHost.possess(aiCtrl2, mob2);
+
+    const host = makeHost({ world: wHost, session, build: "v0.20.5", view: { project: (w, seat) => ({ seat, n: w.entityCount }) } });
+    expect(host.idle).toBe(true);
+    const p1: NetPeer = { send() {}, close() {} };
+    host.receive(p1, JSON.stringify({ t: "hello", v: 2, mode: "view", build: "v0.20.5" }));
+    host.step();
+    // Network seat allocates past max existing controller (12), and BOTH AI mobs stay alive & possessed!
+    expect(host.controllers).toEqual([controllerId(12)]);
+    expect(host.seatedControllers).toEqual([controllerId(12)]);
+    expect(wHost.isAlive(mob1)).toBe(true);
+    expect(wHost.isAlive(mob2)).toBe(true);
+    expect(wHost.intents.possession.entityOf(aiCtrl1)).toBe(mob1);
+    expect(wHost.intents.possession.entityOf(aiCtrl2)).toBe(mob2);
+    expect(leftCtrls).toEqual([]);
+
+    host.disconnect(p1);
+    expect(host.seatedControllers).toEqual([controllerId(12)]);
+    host.step();
+    expect(leftCtrls).toEqual([12]);
+    expect(host.seatedControllers).toEqual([]);
+    expect(wHost.isAlive(mob1)).toBe(true);
+    expect(wHost.isAlive(mob2)).toBe(true);
+
+    // (b) makeDurableRoom wake-up reclaims ONLY saved network seats ("kairos.seats"), leaving AI possessions intact!
+    leftCtrls.length = 0;
+    const savedW = makeWorld({ seed: 99 });
+    const aiBoss = savedW.spawn();
+    const aiBossCtrl = controllerId(5);
+    savedW.possess(aiBossCtrl, aiBoss);
+    const oldNetPlayer = savedW.spawn();
+    const oldNetCtrl = controllerId(6);
+    savedW.possess(oldNetCtrl, oldNetPlayer);
+
+    const doStore = new Map<string, unknown>();
+    doStore.set("kairos.world", savedW.save());
+    doStore.set("kairos.seats", [oldNetCtrl]);
+
+    const doSockets: DurableRoomSocket[] = [];
+    const doState: DurableRoomState = {
+      id: { name: "WAKE01" },
+      acceptWebSocket: (s) => { doSockets.push(s); },
+      getWebSockets: () => doSockets,
+      storage: {
+        get: async (k) => doStore.get(k),
+        put: async (k, v) => { doStore.set(k, v); },
+        delete: async (k) => doStore.delete(k),
+        setAlarm: async () => {},
+      },
+    };
+    let bossAliveAfterWake = false;
+    let oldPlayerAliveAfterWake = true;
+    const RoomClass = makeDurableRoom({
+      world: () => makeWorld({ seed: 99 }),
+      session,
+      build: "v0.20.5",
+      view: {
+        project(w, seat) {
+          bossAliveAfterWake = w.isAlive(aiBoss) && w.entityOf(aiBossCtrl) === aiBoss;
+          oldPlayerAliveAfterWake = w.isAlive(oldNetPlayer);
+          return { seat };
+        },
+      },
+      onError: (e) => { throw e; },
+      createPair: () => [makeInMemorySocket(), makeInMemorySocket()],
+    });
+    const room = new RoomClass(doState, {});
+    await room.fetch({ headers: { get: (n) => (n.toLowerCase() === "upgrade" ? "websocket" : null) } });
+    const sock = doSockets[0];
+    if (sock !== undefined) {
+      room.webSocketMessage(sock, JSON.stringify({ t: "hello", v: 2, mode: "view", build: "v0.20.5" }));
+    }
+    await waitFor(() => leftCtrls.length > 0, 2000);
+    // Cleanly close socket so DO timer stops before test ends!
+    if (sock !== undefined) room.webSocketClose(sock);
+    await waitFor(() => leftCtrls.length >= 2, 2000);
+
+    // ONLY orphaned network seat 6 (and then the newly joined seat 7) left — NEVER AI boss 5!
+    expect(leftCtrls).toEqual([6, 7]);
+    expect(bossAliveAfterWake).toBe(true);
+    expect(oldPlayerAliveAfterWake).toBe(false);
+    expect(doStore.get("kairos.seats")).toEqual([]);
   });
 });
