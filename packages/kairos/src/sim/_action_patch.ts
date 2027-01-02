@@ -229,13 +229,17 @@ function cloneLinearValue(v: number | { readonly base: number; readonly terms?: 
   });
 }
 
+function freezeFieldHandle(f: FieldHandle): FieldHandle {
+  return Object.isFrozen(f) ? f : Object.freeze({ ...f });
+}
+
 function cloneEffectOp(ef: EffectOp): EffectOp {
   const when = ef.when === undefined ? {} : { when: cloneTagQuery(ef.when) };
   switch (ef.op) {
     case "add":
-      return deepFreeze({ op: "add", target: ef.target, field: { ...ef.field }, value: cloneLinearValue(ef.value), ...when });
+      return deepFreeze({ op: "add", target: ef.target, field: freezeFieldHandle(ef.field), value: cloneLinearValue(ef.value), ...when });
     case "max":
-      return deepFreeze({ op: "max", target: ef.target, field: { ...ef.field }, value: cloneLinearValue(ef.value), ...when });
+      return deepFreeze({ op: "max", target: ef.target, field: freezeFieldHandle(ef.field), value: cloneLinearValue(ef.value), ...when });
     case "tag":
       return deepFreeze({ op: "tag", target: ef.target, tag: ef.tag, ...(ef.ticks === undefined ? {} : { ticks: ef.ticks }), ...when });
     case "spawn":
@@ -253,7 +257,7 @@ function cloneEffectOp(ef: EffectOp): EffectOp {
 }
 
 function cloneFieldGate(g: FieldGate): FieldGate {
-  return deepFreeze({ ...g, field: { ...g.field } });
+  return deepFreeze({ ...g, field: freezeFieldHandle(g.field) });
 }
 
 function cloneStatMod(m: StatModifier): StatModifier {

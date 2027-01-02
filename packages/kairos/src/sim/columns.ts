@@ -84,20 +84,20 @@ function isComponentFields<Name extends string, Shape extends ComponentShape>(
 function buildFields<Name extends string, Shape extends ComponentShape>(
   name: Name,
   shape: Shape,
-): { readonly fields: ComponentFields<Name, Shape>; readonly fieldList: FieldHandle[] } {
+): { readonly fields: ComponentFields<Name, Shape>; readonly fieldList: ReadonlyArray<FieldHandle> } {
   const fields: Record<string, FieldHandle> = {};
   const fieldList: FieldHandle[] = [];
   for (const [field, spec] of Object.entries(shape)) {
     if (field.trim().length === 0 || field !== field.trim()) {
       throw new RangeError(`Invalid field name "${field}" on component "${name}"`);
     }
-    const handle: FieldHandle = {
+    const handle: FieldHandle = Object.freeze({
       accessKind: "field",
       key: `${name}.${field}`,
       component: name,
       field,
       kind: spec.kind,
-    };
+    });
     fields[field] = handle;
     fieldList.push(handle);
   }
@@ -105,7 +105,7 @@ function buildFields<Name extends string, Shape extends ComponentShape>(
   if (!isComponentFields(fields, name, shape)) {
     throw new RangeError(`Failed to construct fields for component "${name}"`);
   }
-  return { fields, fieldList };
+  return { fields: Object.freeze(fields), fieldList: Object.freeze(fieldList) };
 }
 
 export function defineComponent<const Name extends string, const Shape extends ComponentShape>(

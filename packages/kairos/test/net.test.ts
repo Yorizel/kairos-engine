@@ -530,8 +530,10 @@ describe("kairos/net: makeHost, makeClient, RTT ping/pong, serveRoom LAN, makeDu
     stage2d.dispose();
     tex2d.destroy(true);
 
-    // P1 #1 & #2 regressions: setProfile rejects mutable structural spread & compileProfile NEVER freezes consumer's FieldHandle!
+    // P1 #1 & v0.20.2 regressions: FieldHandles are frozen at birth so compiled actions preserve exact `===` identity,
+    // while forged mutable handles are cloned+frozen without mutating the caller's object!
     const Meter = defineComponent("meter", { val: Col.f64 });
+    expect(Object.isFrozen(Meter.fields.val)).toBe(true);
     const actWithField = defineAction({
       id: "charge",
       duration: 4,
@@ -540,8 +542,16 @@ describe("kairos/net: makeHost, makeClient, RTT ping/pong, serveRoom LAN, makeDu
       effects: [{ op: "add", target: "source", field: Meter.fields.val, value: 1 }],
     });
     const prof = compileProfile([actWithField], []);
-    expect(Object.isFrozen(Meter.fields.val)).toBe(false);
-    expect(Object.isFrozen(prof.action("charge").effects[0])).toBe(true);
+    const compiledCharge = prof.action("charge");
+    const ef0 = compiledCharge.effects[0];
+    expect(ef0?.op === "add" && ef0.field === Meter.fields.val).toBe(true);
+    expect(compiledCharge.gate?.fields?.[0]?.field).toBe(Meter.fields.val);
+    expect(Object.isFrozen(ef0)).toBe(true);
+    const forgedHandle = { ...Meter.fields.val };
+    const profForged = compileProfile([defineAction({ id: "forged", duration: 2, windows: [], effects: [{ op: "add", target: "source", field: forgedHandle, value: 1 }] })], []);
+    expect(Object.isFrozen(forgedHandle)).toBe(false);
+    const forgedEf = profForged.action("forged").effects[0];
+    expect(forgedEf?.op === "add" && Object.isFrozen(forgedEf.field)).toBe(true);
     const pw = makeWorld({ seed: 1, plugins: [definePlugin({ id: "mp", components: [Meter], tags: ["buff"], actions: [actWithField], profiles: [prof] })] });
     const pe = pw.spawn();
     const profWithTag = compileProfile([actWithField], [], { tags: ["buff"] });
