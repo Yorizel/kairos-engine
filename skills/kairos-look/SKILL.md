@@ -19,8 +19,9 @@ Run all visual/audio/perf validation via the native `kairos` CLI (NEVER Chrome/P
 - `kairos shot --entry shot.ts --out out.mp4|dir/ [--width 1280] [--height 720] [--fps 30] [--wav track.wav]` — headless Dawn PNG frames or `.mp4` film with muxed WAV.
 - `kairos bench bench.ts [--frames 60] [--warmup 10] [--json]` — native Dawn WebGPU `p50/p95/max ms/frame`, draws & triangles.
 
-## Budgets & Lighting Rules
-- **Draws:** `<= 150` draw calls (`instanceStatic` for static props, `VisualAsset.instances` / `makeInstances` for crowds, `makeVfx` instancing for particles).
+## Budgets, Materials & Lighting Rules
+- **Real PBR Materials Only (No Flat Untextured Slop):** every terrain, building, rock, tree, prop, and character MUST use real PBR textures (Poly Haven CC0 / Blender Cycles `bake` / `nano-banana` WebP `<= 1024px`, with normal + roughness maps) exported from Blender 5.3.1 (`kairos-blender`) — NEVER flat untextured brown terrain, plain beige boxes, cylindrical mannequins, or faceted icospheres!
+- **Draws:** `<= 150` draw calls (`instanceStatic` for static `.glb` props, `VisualAsset.instances` / `makeInstances` for crowds, `makeVfx` instancing for particles).
 - **Lights:** `makeLightRig` (sun + hemisphere + studio IBL `env: true` + 4-tap fast PCF shadow filter) + `<= 4` total PointLights (`maxLights: 2` stage + `maxLights: 2` VFX).
 - **Textures:** `<= 1024px` WebP, `maxPixelRatio: 1.5`, FXAA instead of MSAA, Bloom `resolutionScale: 0.25`, `bloomPasses: 2`.
 

@@ -10,10 +10,11 @@ description: Build a 3D WebGPU client and `effect/ui` HUD with `kairos/client` (
 - `kairos/three`: `makeRenderer`, `makeStage`, `makeInstances`, `makeCamera`, `syncCamera`, `makeLightRig`, `makeVfx`, `makeHeightfieldMesh`, `makeVolumeOverlay`, `instanceStatic`, `makeTwoBoneIk`, `makeInertializer` — WebGPU Three.js 3D projector (`0` PixiJS).
 
 ## Rules
-1. **Read-only World on client (`kairos/no-client-world-write`):** the client (`src/client/**`, `src/client-2d/**`, `src/screen(s)/**`, plus configurable `clientFiles`) reads `World` (`read`, `get`, `query`, `stats.get`, `tags.has`, `events`) and sends player actions exclusively via `makeInput` / `SendIntent`. Visual-only ECS systems inside `defineSystem`/`defineRoutine`/`ViewFor` are cleanly exempted on their `SystemView` parameter while direct `World` writes remain blocked everywhere. For true thin-client bundles (**zero `World` in client bundle**), drive `makeStage` via `stage.projectActors(actors, alpha, dtOf)` (supports `VisualAsset.instances`, `clip`, `attach`, `tint`, and `capture()` interpolation) and `makePresenter.present(cues)` with `ReadonlyArray<CueEmission>`!
-2. **Extensible `makePresenter`:** spread subsystem `.cues` handlers (`{ ...stage.cues, ...vfx.cues, ...sound.cues, ...camera.cues, ...fxClock.cues, custom }`) into `makePresenter` and call `presenter.present(world.cues)` + `presenter.presentEvents(world)` **once per fixed sim step**.
-3. **GPU Crowd Instancing:** set `VisualAsset.instances: N` on horde/prop assets in `makeStage` (or use `makeInstances` directly) to render up to `N` skinned animated entities in 1 draw call via GPU `RGBA32F` pose textures.
-4. **Deterministic held-key repeat:** configure `repeat: { afterTicks, everyTicks }` on `DiscreteBinding` / `GamepadButtonBinding` and call `input.sample(world.clock.tick, camera.inputBasis)` every sim tick (never OS `ev.repeat`).
+1. **Zero Synthetic TS 3D Art — Blender `.glb` + ECS Catalog Only:** NEVER build characters, props, environments, weapons, or VFX geometry with Three.js primitives in TypeScript! Author all 3D models/rigs/PBR textures in **Blender 5.3.1** (`kairos-blender`) and declare `assets: [{ id, url: "/assets/....glb", instances? }]` in `makeStage` (`builders` in the headless snippet below exists ONLY because the skill test runs without `.glb` files on disk — NEVER in real game art!).
+2. **Read-only World on client (`kairos/no-client-world-write`):** the client (`src/client/**`, `src/client-2d/**`, `src/screen(s)/**`, plus configurable `clientFiles`) reads `World` (`read`, `get`, `query`, `stats.get`, `tags.has`, `events`) and sends player actions exclusively via `makeInput` / `SendIntent`. Visual-only ECS systems inside `defineSystem`/`defineRoutine`/`ViewFor` are cleanly exempted on their `SystemView` parameter while direct `World` writes remain blocked everywhere. For true thin-client bundles (**zero `World` in client bundle**), drive `makeStage` via `stage.projectActors(actors, alpha, dtOf)` (supports `VisualAsset.instances`, `clip`, `attach`, `tint`, and `capture()` interpolation) and `makePresenter.present(cues)` with `ReadonlyArray<CueEmission>`!
+3. **Extensible `makePresenter`:** spread subsystem `.cues` handlers (`{ ...stage.cues, ...vfx.cues, ...sound.cues, ...camera.cues, ...fxClock.cues, custom }`) into `makePresenter` and call `presenter.present(world.cues)` + `presenter.presentEvents(world)` **once per fixed sim step**.
+4. **GPU Crowd Instancing:** set `VisualAsset.instances: N` on horde/prop `.glb` assets in `makeStage` (or use `makeInstances` directly) to render up to `N` skinned animated entities in 1 draw call via GPU `RGBA32F` pose textures.
+5. **Deterministic held-key repeat:** configure `repeat: { afterTicks, everyTicks }` on `DiscreteBinding` / `GamepadButtonBinding` and call `input.sample(world.clock.tick, camera.inputBasis)` every sim tick (never OS `ev.repeat`).
 
 ## Headless 3D Presenter, Input Repeat, Crowd Instancing & IK Example
 ```ts
@@ -37,6 +38,7 @@ export function verifyClient3d(): void {
   const sound = makeSoundBank({ ping: { layers: [{ osc: { wave: "sine", freqFrom: 440 }, duration: 0.08, gain: 0.3 }] } });
   const camera = makeCamera({ position: { x: 0, y: 4, z: 6 }, target: { x: 0, y: 1, z: 0 }, up: { x: 0, y: 1, z: 0 }, fovDeg: 50 });
 
+  // Headless disk-free stub ONLY — real games load Blender `.glb` files via `assets: [{ id: "crowd", url: "/assets/crowd.glb", instances: 32 }]`!
   const stage = makeStage({
     scene,
     assets: [{ id: "crowd", instances: 32 }],

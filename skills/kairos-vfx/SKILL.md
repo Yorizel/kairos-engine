@@ -10,9 +10,10 @@ description: Craft GPU-instanced VFX (`makeVfx` bursts, decals, ribbons, `ground
 - `kairos/sound`: `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `renderSound`, `mixSoundTrack`, `inspectSound`, `encodeWav` — PolyBLEP/Modal/Karplus synthesis + URL foley, buses, sidechain ducking, FDN reverb, `.cues` (`0` Three.js, `0` PixiJS).
 
 ## Rules
-1. **1 draw call per `(geo, tex, blend)`:** `makeVfx` batches 64+ `arc` / `disc` / `ring` instances in a single `InstancedMesh` draw call (`capacityPerBatch`, default `256`).
-2. **Terrain-pinned trails:** pass `groundAt: (x, z) => sampleHeight(hf, x, z)` on `VfxTrailRule` so footsteps/dust/skid trails always hug uneven heightfields.
-3. **Zero-clip audio:** audit sound packs with `inspectSound` and `kairos doctor <sounds.ts> --audio --json` (catches `>= -0.1 dBFS` single-sample clipping, DC offset, silence & invalid defs). Use `makeSoundRecorder` + `makeSoundStage` so offline `kairos shot` films share 100% of live sound code.
+1. **Blender VFX Meshes/Sprites + Real CC0 Foley Audio:** author slash/impact/projectile meshes in **Blender 5.3.1** (`.glb` → `makeVfx({ shapes })`), author particle/sprite/flipbook textures in Blender or `nano-banana` (`<= 512px` WebP → `makeVfx({ textures })`), and layer real **CC0 Foley `.ogg` (`/home/yorizel/.cache/kairos-foley-cc0/`)** with synthesis inside `makeSoundBank` — NEVER hardcode VFX geometry or hand-painted `<canvas>` VFX textures in TypeScript!
+2. **1 draw call per `(geo, tex, blend)`:** `makeVfx` batches 64+ `arc` / `disc` / `ring` instances in a single `InstancedMesh` draw call (`capacityPerBatch`, default `256`).
+3. **Terrain-pinned trails:** pass `groundAt: (x, z) => sampleHeight(hf, x, z)` on `VfxTrailRule` so footsteps/dust/skid trails always hug uneven heightfields.
+4. **Zero-clip audio:** audit sound packs with `inspectSound` and `kairos doctor <sounds.ts> --audio --json` (catches `>= -0.1 dBFS` single-sample clipping, DC offset, silence & invalid defs). Use `makeSoundRecorder` + `makeSoundStage` so offline `kairos shot` films share 100% of live sound code.
 
 ## Headless VFX + Hybrid Audio Verification
 ```ts
