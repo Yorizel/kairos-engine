@@ -21,6 +21,7 @@ export {
   type ParallaxLayerSpec,
   type RoomBounds,
   type SpriteAsset,
+  type SpriteSource,
   type Stage2d,
   type Stage2dCues,
   type Stage2dFlashCueSpec,

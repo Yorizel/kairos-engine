@@ -53,6 +53,21 @@ export interface ColumnEntry {
 
 export const MAX_ECS_COMPONENTS = 64;
 
+interface CachedQuery {
+  readonly allLo: number;
+  readonly allHi: number;
+  readonly noneLo: number;
+  readonly noneHi: number;
+  slots: Uint32Array<ArrayBuffer>;
+  len: number;
+  version: number;
+  view: GuardedQueryView | undefined;
+  viewEpoch: number;
+  externalEpoch: number;
+}
+
+const MAX_QUERY_CACHE_ENTRIES = 512;
+
 export interface EcsStore {
   capacity: number;
   count: number;
@@ -62,15 +77,19 @@ export interface EcsStore {
   entities: Uint32Array<ArrayBuffer>;
   presenceLo: Uint32Array<ArrayBuffer>;
   presenceHi: Uint32Array<ArrayBuffer>;
-  queryArena: Uint32Array<ArrayBuffer>;
-  queryTop: number;
   queryEpoch: number;
+  structureVersion: number;
   readonly transform: SpatialTransform;
   readonly slotByEntity: Map<number, number>;
   readonly compBitByName: Map<string, number>;
+  readonly compBitByDef: WeakMap<AnyComponentDef, number>;
   readonly compDefByName: Map<string, AnyComponentDef>;
   readonly columnsByKey: Map<string, ColumnEntry>;
   readonly allColumns: ColumnEntry[];
+  readonly singletonSlots: Int32Array<ArrayBuffer>;
+  readonly singletonVersions: Float64Array<ArrayBuffer>;
+  readonly queryBuckets: Map<number, CachedQuery[]>;
+  queryCacheCount: number;
   readonly statScratch: Array<Float64Array<ArrayBuffer> | undefined>;
   readonly hashScratch: DataView;
 }
@@ -114,8 +133,7 @@ class GuardedQueryView implements EntityQueryView {
 }
 
 export function resetEcsQueryArena(s: EcsStore): void {
-  s.queryTop = 0;
-  s.queryEpoch = (s.queryEpoch + 1) >>> 0;
+  s.queryEpoch += 1;
 }
 
 function requireF64Backing(s: EcsStore, field: FieldHandle): Float64Array<ArrayBuffer> {
@@ -144,15 +162,19 @@ export function makeEcsStore(capacity: number): EcsStore {
     entities: new Uint32Array(capacity),
     presenceLo: new Uint32Array(capacity),
     presenceHi: new Uint32Array(capacity),
-    queryArena: new Uint32Array(Math.max(256, capacity * 4)),
-    queryTop: 0,
     queryEpoch: 0,
+    structureVersion: 1,
     transform: { x: emptyF64, y: emptyF64, z: emptyF64, yaw: emptyF64 },
     slotByEntity: new Map<number, number>(),
     compBitByName: new Map<string, number>(),
+    compBitByDef: new WeakMap<AnyComponentDef, number>(),
     compDefByName: new Map<string, AnyComponentDef>(),
     columnsByKey: new Map<string, ColumnEntry>(),
     allColumns: [],
+    singletonSlots: new Int32Array(MAX_ECS_COMPONENTS),
+    singletonVersions: new Float64Array(MAX_ECS_COMPONENTS),
+    queryBuckets: new Map<number, CachedQuery[]>(),
+    queryCacheCount: 0,
     statScratch: [],
     hashScratch: new DataView(new ArrayBuffer(8)),
   };
@@ -172,6 +194,7 @@ export function registerEcsComponent(s: EcsStore, def: AnyComponentDef): void {
   const maskLo = bit < 32 ? (1 << bit) >>> 0 : 0;
   const maskHi = bit >= 32 ? (1 << (bit - 32)) >>> 0 : 0;
   s.compBitByName.set(def.name, bit);
+  s.compBitByDef.set(def, bit);
   s.compDefByName.set(def.name, def);
   for (const field of def.fieldList) {
     if (s.columnsByKey.has(field.key)) throw new RangeError(`Duplicate field "${field.key}"`);
@@ -189,9 +212,12 @@ export function registerEcsComponent(s: EcsStore, def: AnyComponentDef): void {
 }
 
 function componentBitIndex(s: EcsStore, def: AnyComponentDef): number {
+  const fast = s.compBitByDef.get(def);
+  if (fast !== undefined) return fast;
   const registered = s.compDefByName.get(def.name);
   const bit = s.compBitByName.get(def.name);
   if (bit === undefined || registered !== def) throw new RangeError(`Unregistered component "${def.name}"`);
+  s.compBitByDef.set(def, bit);
   return bit;
 }
 
@@ -241,6 +267,8 @@ function validateSavedEcs(s: EcsStore, saved: SavedEcsState): void {
 
 export function loadEcsStore(s: EcsStore, saved: SavedEcsState): void {
   validateSavedEcs(s, saved);
+  s.structureVersion += 1;
+  s.queryEpoch += 1;
   const n = saved.entities.length;
   growEcsStoreTo(s, n);
   const oldCount = s.count;
@@ -265,8 +293,6 @@ export function loadEcsStore(s: EcsStore, saved: SavedEcsState): void {
   for (let i = n; i < oldCount; i += 1) { s.entities[i] = 0; s.presenceLo[i] = 0; s.presenceHi[i] = 0; }
   s.count = n;
   s.nextEntity = saved.nextEntity;
-  s.queryTop = 0;
-  s.queryEpoch = (s.queryEpoch + 1) >>> 0;
   refreshTransformRefs(s);
 }
 
@@ -280,6 +306,7 @@ export function spawnEcsEntity(s: EcsStore, stats: StatStore, withTransform = tr
   s.presenceHi[slot] = 0;
   s.slotByEntity.set(id, slot);
   s.count += 1;
+  s.structureVersion += 1;
   if (stats.graph.names.length > 0) stats.ensure(id);
   return id;
 }
@@ -293,6 +320,7 @@ export function attachEcsComponent(s: EcsStore, entity: EntityId, def: AnyCompon
   const cur = arr[slot] ?? 0;
   if (((cur & mask) >>> 0) !== 0) return;
   arr[slot] = (cur | mask) >>> 0;
+  s.structureVersion += 1;
   const ds = denseSlot(slot);
   for (const field of def.fieldList) {
     const entry = s.columnsByKey.get(field.key);
@@ -306,7 +334,11 @@ export function detachEcsComponent(s: EcsStore, entity: EntityId, def: AnyCompon
   const bit = componentBitIndex(s, def);
   const arr = bit < 32 ? s.presenceLo : s.presenceHi;
   const mask = (1 << (bit & 31)) >>> 0;
-  arr[slot] = ((arr[slot] ?? 0) & ~mask) >>> 0;
+  const cur = arr[slot] ?? 0;
+  if (((cur & mask) >>> 0) !== 0) {
+    arr[slot] = (cur & ~mask) >>> 0;
+    s.structureVersion += 1;
+  }
   const ds = denseSlot(slot);
   for (const field of def.fieldList) {
     const entry = s.columnsByKey.get(field.key);
@@ -322,53 +354,139 @@ export function hasEcsComponent(s: EcsStore, entity: EntityId, def: AnyComponent
   return (((arr[slot] ?? 0) & ((1 << (bit & 31)) >>> 0)) >>> 0) !== 0;
 }
 
-function reserveQuerySlots(s: EcsStore): Uint32Array<ArrayBuffer> {
-  const needed = s.queryTop + s.count;
-  if (needed > s.queryArena.length) s.queryArena = growU32(s.queryArena, Math.max(needed, s.queryArena.length * 2));
-  return s.queryArena;
+function hashQueryMasks(allLo: number, allHi: number, noneLo: number, noneHi: number): number {
+  let h = (2166136261 ^ allLo) >>> 0;
+  h = Math.imul(h, 16777619);
+  h = (h ^ allHi) >>> 0;
+  h = Math.imul(h, 16777619);
+  h = (h ^ noneLo) >>> 0;
+  h = Math.imul(h, 16777619);
+  h = (h ^ noneHi) >>> 0;
+  return Math.imul(h, 16777619) >>> 0;
 }
 
-function componentMasks(s: EcsStore, defs: ReadonlyArray<AnyComponentDef>): { readonly lo: number; readonly hi: number } {
-  const acc = { lo: 0, hi: 0 };
-  for (const def of defs) {
-    const bit = componentBitIndex(s, def);
-    if (bit < 32) acc.lo = (acc.lo | (1 << bit)) >>> 0;
-    else acc.hi = (acc.hi | (1 << (bit - 32))) >>> 0;
+function getOrCreateCachedQuery(
+  s: EcsStore,
+  allLo: number,
+  allHi: number,
+  noneLo: number,
+  noneHi: number,
+): CachedQuery {
+  const key = hashQueryMasks(allLo, allHi, noneLo, noneHi);
+  let bucket = s.queryBuckets.get(key);
+  if (bucket !== undefined) {
+    for (let i = 0; i < bucket.length; i += 1) {
+      const c = bucket[i];
+      if (c !== undefined && c.allLo === allLo && c.allHi === allHi && c.noneLo === noneLo && c.noneHi === noneHi) {
+        return c;
+      }
+    }
   }
-  return acc;
+  if (s.queryCacheCount >= MAX_QUERY_CACHE_ENTRIES) {
+    s.queryBuckets.clear();
+    s.queryCacheCount = 0;
+    bucket = undefined;
+  }
+  const created: CachedQuery = {
+    allLo,
+    allHi,
+    noneLo,
+    noneHi,
+    slots: new Uint32Array(Math.max(16, s.capacity)),
+    len: 0,
+    version: 0,
+    view: undefined,
+    viewEpoch: -1,
+    externalEpoch: -1,
+  };
+  if (bucket === undefined) s.queryBuckets.set(key, [created]);
+  else bucket.push(created);
+  s.queryCacheCount += 1;
+  return created;
 }
 
-export function runEcsQuery(s: EcsStore, spec: EntityQuerySpec): EntityQueryView {
-  const allM = componentMasks(s, spec.all);
-  const noneM = spec.none === undefined ? { lo: 0, hi: 0 } : componentMasks(s, spec.none);
-  const slots = s.stepping ? reserveQuerySlots(s) : new Uint32Array(s.count);
-  const start = s.stepping ? s.queryTop : 0;
+function populateCachedQuery(s: EcsStore, c: CachedQuery): void {
   const { presenceLo, presenceHi, count } = s;
-  const found = { count: 0 };
+  const needFreshBuf = (!s.stepping && c.externalEpoch === s.queryEpoch) || (s.stepping && c.viewEpoch === s.queryEpoch);
+  if (needFreshBuf || c.slots.length < count) {
+    c.slots = new Uint32Array(Math.max(16, count, needFreshBuf ? count : c.slots.length * 2));
+  }
+  const slots = c.slots;
+  const { allLo, allHi, noneLo, noneHi } = c;
+  let found = 0;
   for (let slot = 0; slot < count; slot += 1) {
     const lo = presenceLo[slot] ?? 0;
     const hi = presenceHi[slot] ?? 0;
-    if (((lo & allM.lo) >>> 0) !== allM.lo || ((hi & allM.hi) >>> 0) !== allM.hi) continue;
-    if ((lo & noneM.lo) !== 0 || (hi & noneM.hi) !== 0) continue;
-    slots[start + found.count] = slot;
-    found.count += 1;
+    if (((lo & allLo) >>> 0) !== allLo || ((hi & allHi) >>> 0) !== allHi) continue;
+    if ((lo & noneLo) !== 0 || (hi & noneHi) !== 0) continue;
+    slots[found] = slot;
+    found += 1;
   }
-  if (s.stepping) s.queryTop = start + found.count;
-  return new GuardedQueryView(s, slots, start, found.count);
+  c.len = found;
+  c.version = s.structureVersion;
+  c.view = undefined;
+}
+
+export function runEcsQuery(s: EcsStore, spec: EntityQuerySpec): EntityQueryView {
+  let allLo = 0;
+  let allHi = 0;
+  const allDefs = spec.all;
+  for (let i = 0; i < allDefs.length; i += 1) {
+    const def = allDefs[i];
+    if (def === undefined) continue;
+    const bit = componentBitIndex(s, def);
+    if (bit < 32) allLo = (allLo | (1 << bit)) >>> 0;
+    else allHi = (allHi | (1 << (bit - 32))) >>> 0;
+  }
+  let noneLo = 0;
+  let noneHi = 0;
+  const noneDefs = spec.none;
+  if (noneDefs !== undefined) {
+    for (let i = 0; i < noneDefs.length; i += 1) {
+      const def = noneDefs[i];
+      if (def === undefined) continue;
+      const bit = componentBitIndex(s, def);
+      if (bit < 32) noneLo = (noneLo | (1 << bit)) >>> 0;
+      else noneHi = (noneHi | (1 << (bit - 32))) >>> 0;
+    }
+  }
+  const c = getOrCreateCachedQuery(s, allLo, allHi, noneLo, noneHi);
+  if (c.version !== s.structureVersion) populateCachedQuery(s, c);
+  if (s.stepping) {
+    if (c.view === undefined || c.viewEpoch !== s.queryEpoch) {
+      c.view = new GuardedQueryView(s, c.slots, 0, c.len);
+      c.viewEpoch = s.queryEpoch;
+    }
+    return c.view;
+  }
+  c.externalEpoch = s.queryEpoch;
+  return new GuardedQueryView(s, c.slots, 0, c.len);
 }
 
 export function findEcsSingleton(s: EcsStore, def: AnyComponentDef): DenseSlot {
   const bit = componentBitIndex(s, def);
+  if (s.singletonVersions[bit] === s.structureVersion) {
+    const cached = s.singletonSlots[bit] ?? -1;
+    if (cached >= 0) return denseSlot(cached);
+    if (cached === -2) throw new RangeError(`Expected singleton component "${def.name}", found multiple entities`);
+    throw new RangeError(`Expected singleton component "${def.name}", found none`);
+  }
   const arr = bit < 32 ? s.presenceLo : s.presenceHi;
   const mask = (1 << (bit & 31)) >>> 0;
-  const found = { slot: -1 };
+  let found = -1;
   for (let slot = 0; slot < s.count; slot += 1) {
     if (((arr[slot] ?? 0) & mask) === 0) continue;
-    if (found.slot !== -1) throw new RangeError(`Expected singleton component "${def.name}", found multiple entities`);
-    found.slot = slot;
+    if (found !== -1) {
+      s.singletonSlots[bit] = -2;
+      s.singletonVersions[bit] = s.structureVersion;
+      throw new RangeError(`Expected singleton component "${def.name}", found multiple entities`);
+    }
+    found = slot;
   }
-  if (found.slot === -1) throw new RangeError(`Expected singleton component "${def.name}", found none`);
-  return denseSlot(found.slot);
+  s.singletonSlots[bit] = found;
+  s.singletonVersions[bit] = s.structureVersion;
+  if (found === -1) throw new RangeError(`Expected singleton component "${def.name}", found none`);
+  return denseSlot(found);
 }
 
 export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number): void {
@@ -390,7 +508,8 @@ export function swapRemoveEcsEntity(s: EcsStore, entity: EntityId, slot: number)
   for (const entry of s.allColumns) clearSlot(entry.backing.data, clearTarget);
   s.slotByEntity.delete(entity);
   s.count -= 1;
-  s.queryEpoch = (s.queryEpoch + 1) >>> 0;
+  s.structureVersion += 1;
+  s.queryEpoch += 1;
 }
 
 export function requireColumnEntry(s: EcsStore, field: FieldHandle): ColumnEntry {

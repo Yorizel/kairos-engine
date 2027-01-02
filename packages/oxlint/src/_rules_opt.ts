@@ -86,48 +86,4 @@ export const dataIsDeclarative: LintRule = {
   },
 };
 
-const WORLD_UNIQUE_WRITES = new Set([
-  "addTag", "removeTag", "despawn", "setProfile", "applyEffects", "emitWindowContacts",
-  "setStatBase", "setModifiers", "addModifier", "removeModifiers", "setLayers",
-]);
-const WORLD_SHARED_WRITES = new Set(["write", "attach", "detach", "emit", "spawn", "spawnPrefab", "cue"]);
-const WORLD_RECEIVER_RE = /(?:^|_)world$|^w$/iu;
-
-function isWorldLikeReceiver(raw: AstNode | undefined): boolean {
-  const n = unwrapExpr(raw);
-  if (!n) return false;
-  if (n.type === "Identifier" && typeof n.name === "string") return WORLD_RECEIVER_RE.test(n.name);
-  if (n.type === "MemberExpression") {
-    const p = propName(n.property, n.computed);
-    return p !== undefined && (WORLD_RECEIVER_RE.test(p) || p === "commands" || p === "stats" || p === "tags" || p === "spatial");
-  }
-  return false;
-}
-
-/** Forbids direct World state mutation from client code (client reads World and sends Intents; sim/plugins own all mutations!). */
-export const noClientWorldWrite: LintRule = {
-  meta: { type: "problem", docs: { description: "Disallow mutating World state directly from client modules; send Intents instead." } },
-  create(context): RuleVisitor {
-    return {
-      CallExpression(node): void {
-        const callee = unwrapExpr(node.callee);
-        if (callee?.type !== "MemberExpression") return;
-        const method = propName(callee.property, callee.computed);
-        if (method === undefined) return;
-        const obj = unwrapExpr(callee.object);
-        // Any `*.commands.*(...)` call in client code is a direct World mutation!
-        if (obj?.type === "MemberExpression" && propName(obj.property, obj.computed) === "commands") {
-          context.report({ node, message: `Direct 'world.commands.${method}()' mutation is forbidden in client code. Send an Intent instead.` });
-          return;
-        }
-        if (WORLD_UNIQUE_WRITES.has(method)) {
-          context.report({ node, message: `Direct World mutation '.${method}()' is forbidden in client code. Send an Intent instead.` });
-          return;
-        }
-        if (WORLD_SHARED_WRITES.has(method) && isWorldLikeReceiver(obj)) {
-          context.report({ node, message: `Direct World mutation '.${method}()' is forbidden in client code. Send an Intent instead.` });
-        }
-      },
-    };
-  },
-};
+export { noClientWorldWrite } from "./_world_write.ts";

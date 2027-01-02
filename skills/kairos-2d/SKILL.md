@@ -1,21 +1,21 @@
 ---
 name: kairos-2d
-description: Build high-FPS 2D games in Kairos Engine over PixiJS v8 (`kairos/pixi`: `makeRenderer`, `makeStage` + `.cues`, `makeCamera` + `.cues`, `makeVfx` + `.cues`, `makeTilemap` 1-quad GPU tilemap, `makeRgbaTexture`) with full `makePresenter` parity and zero Three.js dependency.
+description: Build high-FPS 2D games in Kairos Engine over PixiJS v8 (`kairos/pixi`: `makeRenderer`, `makeStage` with declarative/lazy `SpriteSource`, GPU `warm()` & `.cues`, `makeCamera` + `.cues`, `makeVfx` + `.cues`, `makeTilemap` 1-quad GPU tilemap, `makeRgbaTexture`) with full `makePresenter` parity and zero Three.js dependency.
 ---
 
 # Kairos 2D — Official PixiJS v8 Backend (`kairos/pixi`)
 
 ## Entrypoint Map
-- `kairos/pixi`: `makeRenderer`, `makeStage`, `makeCamera`, `makeVfx`, `makeTilemap`, `makeRgbaTexture` — WebGPU/WebGL PixiJS v8 2D client (`0` bytes of Three.js).
+- `kairos/pixi`: `makeRenderer`, `makeStage`, `makeCamera`, `makeVfx`, `makeTilemap`, `makeRgbaTexture`, `type SpriteAsset`, `type SpriteSource` — WebGPU/WebGL PixiJS v8 2D client (`0` bytes of Three.js).
 - `kairos/client`: `makePresenter`, `makeInput`, `makeFixedLoop`, `makeFxClock` — shared backend-agnostic client primitives.
 - `kairos/testing/pixi`: `auditScene` — GPU-free 2D scene budget & transform audit.
 
 ## Performance & Parity Rules
-- **RenderGroups & flat particles:** `makeStage` creates `isRenderGroup: true` parallax & world layers, pooled `BitmapText` floaters, pooled flash overlays, and `Culler`. `makeVfx` batches particles in flat `ParticleContainer`s.
-- **1-quad GPU Tilemap:** `makeTilemap` renders an entire grid in 1 draw call (WGSL on WebGPU, GLSL on WebGL) with coalesced `flush()` dirty uploads.
-- **Identical Presenter UX:** plug `{ ...stage.cues, ...vfx.cues, ...camera.cues }` directly into `makePresenter` from `kairos/client`!
+- **Declarative & Lazy `SpriteAsset`:** `texture`, `frames`, and `flashTexture` accept `SpriteSource = Texture | string | (() => Texture)`. Entities carry only `Visual.fields.asset` (1-based index). `Texture` and URL strings (`Assets.load` / custom `options.load`) are borrowed; `() => Texture` builders transfer ownership of the returned `Texture` & `TextureSource` to Stage (use `Texture.from(canvas, true)` to skip Pixi's global cache).
+- **Zero-stutter `stage.warm(renderer?)` & clean `stage.dispose()`:** `await stage.warm(kr)` resolves all declarative assets and uploads unique `TextureSource`s via `renderer.renderer.texture.initSource(src)` (note: Pixi GC may evict textures unused for 60 s). `stage.dispose()` detaches sprites/filters before destroying Stage-owned textures and unloading borrowed URL sources with **zero `[BindGroup]` warnings**.
+- **RenderGroups, flat particles & 1-quad GPU Tilemap:** `makeStage` uses `isRenderGroup: true` layers, pooled `BitmapText` floaters, pooled flash overlays, and `Culler`. `makeTilemap` draws an entire grid in 1 draw call; `{ ...stage.cues, ...vfx.cues, ...camera.cues }` plugs directly into `makePresenter`.
 
-## Headless 2D Stage, Camera, VFX, Tilemap & Presenter Verification
+## Headless 2D Stage (Lazy Builder + `warm`), Camera, VFX, Tilemap & Presenter Verification
 ```ts
 import { Container, Texture } from "pixi.js";
 import { makePresenter } from "kairos/client";
@@ -31,12 +31,12 @@ export function verify2dHeadless(): void {
   if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 1);
 
   const root = new Container();
-  const tex = makeRgbaTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, { scaleMode: "nearest" });
+  const sparkTex = makeRgbaTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, { scaleMode: "nearest" });
   const stage = makeStage({
     root,
     plane: "xz",
     pixelsPerMeter: 32,
-    assets: [{ id: "hero", texture: tex }],
+    assets: [{ id: "hero", texture: () => makeRgbaTexture(new Uint8Array([255, 200, 120, 255]), 1, 1, { scaleMode: "nearest" }) }],
   });
   stage.bind(world);
   stage.project(1);
@@ -44,7 +44,7 @@ export function verify2dHeadless(): void {
   const cam = makeCamera({ deadzone: [40, 30], zoom: [0.5, 2] });
   stage.applyCamera(cam.step({ x: 0, y: 0 }, [1280, 720], 1 / 60), [1280, 720]);
 
-  const vfx = makeVfx({ parent: stage.worldLayer, textures: { spark: tex }, plane: "xz", pixelsPerMeter: 32 });
+  const vfx = makeVfx({ parent: stage.worldLayer, textures: { spark: sparkTex }, plane: "xz", pixelsPerMeter: 32 });
   const presenter = makePresenter({
     handlers: { ...stage.cues, ...vfx.cues, ...cam.cues },
     cues: {
@@ -67,6 +67,6 @@ export function verify2dHeadless(): void {
   map.dispose();
   vfx.dispose();
   stage.dispose();
-  tex.destroy(true);
+  sparkTex.destroy(true);
 }
 ```

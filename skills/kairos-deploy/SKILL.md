@@ -47,7 +47,7 @@ export async function verifyDeployReady(): Promise<void> {
   const RoomClass = makeDurableRoom({
     world: () => makeWorld({ seed: 1 }),
     session,
-    build: "v0.19",
+    build: "v0.20",
     onError: (err) => { throw err; },
     createPair: () => [makeInMemorySocket(), makeInMemorySocket()],
   });

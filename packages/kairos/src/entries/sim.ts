@@ -94,6 +94,8 @@ export {
   type PluginCueRule,
   type PluginDef,
   type PluginInputBindings,
+  type ProjectWorldView,
+  type ReadonlyCueQueue,
   type RestoreClockView,
   type RestoreWorldView,
   type TableEntry,

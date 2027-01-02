@@ -21,6 +21,10 @@ export interface KairosOxlintConfig {
 export interface KairosOxlintPresetOptions {
   readonly pluginSpecifier?: string;
   readonly strict?: boolean;
+  /** Additional client/screen glob patterns checked by `kairos/no-client-world-write` (additive to `src/client/**`, `src/client-2d/**`, `src/screen(s)/**`). */
+  readonly clientFiles?: ReadonlyArray<string>;
+  /** Opt-in thin-client enforcement: forbids importing `plugins/*` inside client/screen files. */
+  readonly restrictClientPlugins?: boolean;
 }
 
 const NON_SIM_KAIROS_ENTRIES = [
@@ -123,14 +127,23 @@ export function createKairosOxlintConfig(options: KairosOxlintPresetOptions = {}
         },
       },
       {
-        files: ["**/src/client/**/*.ts", "**/src/client-2d/**/*.ts"],
+        files: [
+          "**/src/client/**/*.{ts,tsx}",
+          "**/src/client-2d/**/*.{ts,tsx}",
+          "**/src/screen/**/*.{ts,tsx}",
+          "**/src/screens/**/*.{ts,tsx}",
+          ...(options.clientFiles ?? []),
+        ],
         rules: {
           "typescript/no-unsafe-class-instance-assignment": "off",
           "kairos/no-client-world-write": "error",
+          ...(options.restrictClientPlugins === true
+            ? { "no-restricted-imports": ["error", { patterns: ["**/plugins", "**/plugins/**"] }] }
+            : {}),
         },
       },
       {
-        files: ["**/*.test.ts"],
+        files: ["**/*.test.{ts,tsx}"],
         rules: {
           "max-lines": "off",
           "max-depth": "off",

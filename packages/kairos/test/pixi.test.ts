@@ -71,4 +71,118 @@ describe("kairos/pixi: Stage, Camera, VFX, Tilemap, RGBA Texture, Presenter .cue
     stage.dispose();
     tex.destroy(true);
   });
+
+  test("declarative lazy SpriteAsset (url + builder + frames), stage.warm(), asset switch mid-load & zero-warning dispose with makeTilemap", async () => {
+    const world = makeWorld({ seed: 2, plugins: [definePlugin({ id: "vis2", components: [Visual] })] });
+    const e1 = world.spawn();
+    world.attach(e1, Visual);
+    const slot = world.slotOf(e1);
+    if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 1);
+
+    const sharedUrlTex = makeRgbaTexture(new Uint8Array([20, 200, 100, 255]), 1, 1);
+    const builtTex = makeRgbaTexture(new Uint8Array([240, 80, 40, 255]), 1, 1);
+    let buildCalls = 0;
+    let resolveDelayed: ((t: Texture) => void) | undefined;
+    const delayedTex = makeRgbaTexture(new Uint8Array([50, 100, 240, 255]), 1, 1);
+
+    const rootA = new Container();
+    const stageA = makeStage({
+      root: rootA,
+      plane: "xz",
+      pixelsPerMeter: 32,
+      assets: [
+        { id: "delayed", texture: "delayed.png" },
+        { id: "built", texture: () => { buildCalls += 1; return builtTex; } },
+        { id: "shared", texture: "shared.png" },
+      ],
+      load: (url) => {
+        if (url === "shared.png") return Promise.resolve(sharedUrlTex);
+        return new Promise<Texture>((res) => { resolveDelayed = res; });
+      },
+    });
+    stageA.bind(world);
+    // Project while "delayed.png" is still pending -> placeholder Texture.EMPTY, no crash!
+    stageA.project(1);
+    expect(stageA.sprite(e1)?.texture).toBe(Texture.EMPTY);
+    // Switch entity to asset 2 ("built") BEFORE "delayed.png" resolves -> builder evaluated lazily once!
+    if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 2);
+    stageA.project(1);
+    expect(buildCalls).toBe(1);
+    expect(stageA.sprite(e1)?.texture).toBe(builtTex);
+    // Now "delayed.png" finishes -> pull-based stage NEVER clobbers e1's new "built" texture!
+    resolveDelayed?.(delayedTex);
+    await Promise.resolve();
+    stageA.project(1);
+    expect(stageA.sprite(e1)?.texture).toBe(builtTex);
+
+    // Stage-built texture also used as a tilemap atlas: stage.dispose() must keep third-party "change" listener alive & destroy cleanly!
+    let tilemapSourceChanged = 0;
+    builtTex.source.on("change", () => { tilemapSourceChanged += 1; });
+    const tilemap = makeTilemap({ cols: 2, rows: 2, tileSize: 16, atlas: builtTex.source, tiles: new Uint16Array(4).fill(1) });
+
+    // Second stage shares "shared.png" URL -> disposing stageA must NOT destroy sharedUrlTex!
+    const rootB = new Container();
+    const stageB = makeStage({
+      root: rootB,
+      plane: "xz",
+      pixelsPerMeter: 32,
+      assets: [{ id: "shared", texture: "shared.png" }],
+      load: () => Promise.resolve(sharedUrlTex),
+    });
+    await stageA.warm();
+    await stageB.warm();
+    stageA.dispose();
+    expect(tilemapSourceChanged).toBeGreaterThan(0);
+    expect(builtTex.destroyed).toBe(true);
+    expect(sharedUrlTex.destroyed).toBe(false);
+
+    // stageB still has intact borrowed URL texture!
+    stageB.bind(world);
+    if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 1);
+    stageB.project(1);
+    expect(stageB.sprite(e1)?.texture).toBe(sharedUrlTex);
+
+    tilemap.dispose();
+    stageB.dispose();
+    sharedUrlTex.destroy(true);
+    delayedTex.destroy(true);
+
+    // #6, #7, #8 regressions: disposed stage never runs warm/frames builders, throwing builder stays failed until warm(), sync-throwing loader rejects via AggregateError!
+    let framesRan = 0;
+    const stageDisposed = makeStage({
+      root: new Container(),
+      plane: "xz",
+      pixelsPerMeter: 32,
+      assets: [{ id: "f", texture: Texture.WHITE, frames: () => { framesRan += 1; return [Texture.WHITE]; } }],
+    });
+    const warmP = stageDisposed.warm();
+    stageDisposed.dispose();
+    await warmP;
+    await stageDisposed.warm();
+    expect(framesRan).toBe(0);
+
+    let badBuilds = 0;
+    const loadErrs: string[] = [];
+    const stageErr = makeStage({
+      root: new Container(),
+      plane: "xz",
+      pixelsPerMeter: 32,
+      assets: [
+        { id: "bad_build", texture: () => { badBuilds += 1; throw new Error("build_fail"); } },
+        { id: "sync_throw", texture: "sync://fail" },
+      ],
+      load: () => { throw new Error("sync_load_fail"); },
+      onLoadError: (u) => { loadErrs.push(u); },
+    });
+    stageErr.bind(world);
+    if (slot !== undefined) world.write(Visual.fields.asset).set(slot, 1);
+    stageErr.project(1);
+    stageErr.project(1);
+    expect(badBuilds).toBe(1); // stays failed until warm()!
+    expect(loadErrs).toContain("bad_build");
+    let caughtWarm: unknown;
+    try { await stageErr.warm(); } catch (e: unknown) { caughtWarm = e; }
+    expect(caughtWarm).toBeInstanceOf(AggregateError);
+    stageErr.dispose();
+  });
 });

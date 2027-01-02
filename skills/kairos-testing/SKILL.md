@@ -14,8 +14,8 @@ description: Write 100% headless deterministic tests with `kairos/testing` (`run
 1. **Bit-exact save/restore (`assertSaveRoundTrip`):** proves `run(N) === run(N/2) → JSON save/parse → restore() → run(N/2)`.
 2. **Schedule invariance (`shuffleSchedule` + `proveScheduleInvariance`):** permutes systems inside parallel `schedule` groups `[A, B]` and asserts identical `StateHash`.
 3. **Finite SoA columns (`assertFiniteWorld`):** scans every numeric and stat column across live slots for `NaN`/`Infinity`.
-4. **Per-system CPU profiler (`profileSystems`):** reports `p50Ms / p95Ms / maxMs / totalMs` sorted slowest-first.
-5. **Balance & seed sweeps (`runMatrix`):** executes N data cases headlessly and aggregates `passRate` + `min / p50 / p95 / max`.
+4. **Per-system CPU profiler (`profileSystems`):** reports `p50Ms / p95Ms / maxMs / totalMs` sorted slowest-first (ECS `query()` & `single()` use structural caching automatically).
+5. **Balance & seed sweeps (`runMatrix`):** executes N data cases headlessly and aggregates `passRate` + `min / p50 / p95 / max` (throws `RangeError` on `undefined` cases or non-finite metrics).
 
 ## Headless Simulation & Scene Audit Example
 ```ts

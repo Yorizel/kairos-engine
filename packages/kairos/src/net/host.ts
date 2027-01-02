@@ -1,12 +1,15 @@
-// kairos/net/host — Runtime-agnostic authoritative NetHost (strict FIFO global intent budget, ping/pong RTT, peerTimeoutTicks, DO hibernation `idle`, zero ghost entities!).
+// kairos/net/host — Runtime-agnostic authoritative NetHost (lockstep OR seat-filtered view projection, strict FIFO global intent budget, ping/pong RTT, peerTimeoutTicks, DO hibernation `idle`, zero ghost entities!).
 
 import { controllerId, seqNo, type ControllerId, type SimTick } from "../protocol/ids.ts";
 import type { Intent, IntentEnvelope } from "../protocol/intent.ts";
-import type { HostNetMessage } from "../protocol/net.ts";
+import type { ClientNetMessage, HostNetMessage, HostViewNetMessage } from "../protocol/net.ts";
 import type { WorldState } from "../protocol/state.ts";
+import { makeProjectWorldView } from "../sim/_world_internal.ts";
+import type { ProjectWorldView } from "../sim/plugin.ts";
 import type { World } from "../sim/world.ts";
 import { applyTickBundle, type NetSession } from "./_apply.ts";
 import { decodeClientMessage, encodeNetMessage } from "./_codec.ts";
+import { encodeBoundedHostMessage } from "./_view_codec.ts";
 
 export type { NetSession };
 
@@ -16,15 +19,29 @@ export interface NetPeer {
   close(code?: number, reason?: string): void;
 }
 
+/** Raised when `NetHostOptions.view.project` / `events` fails or exceeds wire size cap (kept distinct from sim errors so Durable Objects never wipe saved Worlds on a presentation bug!). */
+export class NetProjectionError extends Error {
+  override readonly name = "NetProjectionError";
+}
+
+export interface NetHostViewOptions {
+  /** Seat-filtered authoritative state projection (read-only World view; MUST return a defined JSON-serializable value). */
+  readonly project: (world: ProjectWorldView, seat: ControllerId) => unknown;
+  /** Optional per-tick seat-filtered event projection (omitted from wire frame when empty). */
+  readonly events?: (world: ProjectWorldView, seat: ControllerId) => ReadonlyArray<unknown>;
+}
+
 export interface NetHostOptions {
   readonly world: World;
   readonly session: NetSession;
   readonly build: string;
   readonly maxPeers?: number;
-  /** Broadcast authoritative post-step StateHash every N ticks for zero-desync verification (default 60; 0 disables). */
+  /** Broadcast authoritative post-step StateHash every N ticks in lockstep mode (default 60; 0 disables; never sent in `view` mode). */
   readonly hashEvery?: number;
   /** Disconnect silent/half-open peers after N ticks without any valid client message (default 0 = disabled). */
   readonly peerTimeoutTicks?: number;
+  /** Enables seat-filtered authoritative projection mode (NEVER sends `world.save()`, `hash`, or other seats' intents over the wire!). */
+  readonly view?: NetHostViewOptions;
 }
 
 export interface NetHost {
@@ -36,7 +53,7 @@ export interface NetHost {
   readonly controllers: ReadonlyArray<ControllerId>;
   receive(peer: NetPeer, data: string): void;
   disconnect(peer: NetPeer): void;
-  /** Advances the authoritative World by 1 deterministic tick and broadcasts the TickBundle to all connected peers. */
+  /** Advances the authoritative World by 1 deterministic tick and broadcasts TickBundles (lockstep) or seat-filtered Views (`view` mode). */
   step(): void;
   closeAll(code?: number, reason?: string): void;
 }
@@ -82,10 +99,49 @@ function drainPeerInboxFifo(seat: PeerSeat, tick: SimTick, limit: number, nextSe
   seat.inbox.splice(0, takeCount);
 }
 
+function isHelloCompatible(
+  msg: Extract<ClientNetMessage, { readonly t: "hello" }>,
+  options: NetHostOptions,
+): boolean {
+  if (msg.build !== options.build) return false;
+  if (options.view !== undefined) return msg.mode === "view";
+  if (msg.mode === "view") return false;
+  return msg.fingerprint === options.world.fingerprint && msg.fixedDt === options.world.clock.fixedDt;
+}
+
+function projectSeatFrames(
+  viewOpts: NetHostViewOptions,
+  roView: ProjectWorldView,
+  tick: SimTick,
+  seats: ReadonlyArray<PeerSeat>,
+): ReadonlyArray<{ readonly seat: PeerSeat; readonly payload: string }> {
+  const frames: Array<{ readonly seat: PeerSeat; readonly payload: string }> = [];
+  for (const seat of seats) {
+    if (!seat.joined || !seat.active) continue;
+    const projected = viewOpts.project(roView, seat.controller);
+    const serializedView: unknown = JSON.stringify(projected);
+    if (projected === undefined || typeof serializedView !== "string") {
+      throw new NetProjectionError("NetHost view.project() returned undefined or non-JSON-serializable value");
+    }
+    const evs = viewOpts.events?.(roView, seat.controller);
+    const msg: HostViewNetMessage = {
+      t: "view",
+      controller: seat.controller,
+      tick,
+      view: projected,
+      ...(evs !== undefined && evs.length > 0 ? { events: evs } : {}),
+    };
+    frames.push({ seat, payload: encodeBoundedHostMessage(msg) });
+  }
+  return frames;
+}
+
 export function makeHost(options: NetHostOptions): NetHost {
   const maxPeers = Math.max(1, Math.min(64, Math.floor(options.maxPeers ?? 8)));
   const hashEvery = Math.max(0, Math.floor(options.hashEvery ?? 60));
   const peerTimeoutTicks = Math.max(0, Math.floor(options.peerTimeoutTicks ?? 0));
+  const viewOpts = options.view;
+  const roView = viewOpts === undefined ? undefined : makeProjectWorldView(options.world);
   const seats = new Map<NetPeer, PeerSeat>();
   const pendingLeaves = new Set<ControllerId>();
 
@@ -128,15 +184,15 @@ export function makeHost(options: NetHostOptions): NetHost {
     seats.clear();
   }
 
-  function handleHello(peer: NetPeer, build: string, fingerprint: number, fixedDt: number): void {
+  function handleHello(peer: NetPeer, msg: Extract<ClientNetMessage, { readonly t: "hello" }>): void {
     const existing = seats.get(peer);
     if (existing !== undefined) {
       existing.lastHeardTick = options.world.clock.tick;
-      if (existing.joined) existing.resyncRequested = true;
+      if (existing.joined && viewOpts === undefined) existing.resyncRequested = true;
       return;
     }
-    if (build !== options.build || fingerprint !== options.world.fingerprint || fixedDt !== options.world.clock.fixedDt) {
-      peer.close(4001, "build_or_schema_mismatch");
+    if (!isHelloCompatible(msg, options)) {
+      peer.close(4001, viewOpts === undefined ? "build_or_schema_mismatch" : "build_or_mode_mismatch");
       return;
     }
     if (seats.size >= maxPeers) {
@@ -178,7 +234,7 @@ export function makeHost(options: NetHostOptions): NetHost {
     }
   }
 
-  function sendWelcomesAndResyncs(tick: SimTick): ReadonlyArray<PeerSeat> {
+  function sendLockstepWelcomesAndResyncs(tick: SimTick): ReadonlyArray<PeerSeat> {
     const joiners: PeerSeat[] = [];
     const resyncers: PeerSeat[] = [];
     for (const seat of seats.values()) {
@@ -196,6 +252,45 @@ export function makeHost(options: NetHostOptions): NetHost {
     return joiners.filter((s) => s.active);
   }
 
+  function acceptJoiners(tick: SimTick): ReadonlyArray<ControllerId> {
+    const accepted = viewOpts !== undefined
+      ? Array.from(seats.values()).filter((s) => !s.joined && s.active)
+      : (() => {
+          try { return sendLockstepWelcomesAndResyncs(tick); } catch (err: unknown) { closeAll(1011, "host_save_error"); throw err; }
+        })();
+    const joins: ControllerId[] = [];
+    for (const s of accepted) { s.joined = true; joins.push(s.controller); }
+    joins.sort((a, b) => a - b);
+    return joins;
+  }
+
+  function drainAllPeerIntents(tick: SimTick): ReadonlyArray<IntentEnvelope> {
+    const activeJoined = Array.from(seats.values()).filter((s) => s.joined && s.active);
+    const perPeerCap = Math.max(1, Math.min(MAX_INTENTS_PER_PEER_PER_TICK, Math.floor(MAX_GLOBAL_INTENTS_PER_TICK / Math.max(1, activeJoined.length))));
+    const intents: IntentEnvelope[] = [];
+    for (const seat of activeJoined) {
+      const roomLeft = MAX_GLOBAL_INTENTS_PER_TICK - intents.length;
+      if (roomLeft <= 0) break;
+      drainPeerInboxFifo(seat, tick, Math.min(perPeerCap, roomLeft), allocSeq, intents);
+    }
+    return intents;
+  }
+
+  function broadcastProjectedViews(): void {
+    if (viewOpts === undefined || roView === undefined) return;
+    const frames = (() => {
+      try {
+        return projectSeatFrames(viewOpts, roView, options.world.clock.tick, Array.from(seats.values()));
+      } catch (err: unknown) {
+        closeAll(1011, "host_project_error");
+        throw err instanceof NetProjectionError ? err : new NetProjectionError("NetHost view projection failed", { cause: err });
+      }
+    })();
+    for (const frame of frames) {
+      if (frame.seat.active) safeSend(frame.seat, frame.payload);
+    }
+  }
+
   return {
     get peerCount(): number { return seats.size; },
     get idle(): boolean { return seats.size === 0 && pendingLeaves.size === 0; },
@@ -209,12 +304,12 @@ export function makeHost(options: NetHostOptions): NetHost {
         try { return decodeClientMessage(data); } catch { peer.close(4000, "invalid_message"); dropPeer(peer); return undefined; }
       })();
       if (msg === undefined) return;
-      if (msg.t === "hello") { handleHello(peer, msg.build, msg.fingerprint, msg.fixedDt); return; }
+      if (msg.t === "hello") { handleHello(peer, msg); return; }
       const seat = seats.get(peer);
       if (seat === undefined) { peer.close(4003, "not_authenticated"); return; }
       seat.lastHeardTick = options.world.clock.tick;
       if (msg.t === "ping") { handlePing(seat, msg.ts); return; }
-      if (msg.t === "resync") { seat.resyncRequested = true; return; }
+      if (msg.t === "resync") { if (viewOpts === undefined) seat.resyncRequested = true; return; }
       if (seat.inbox.length >= MAX_PEER_INBOX) { peer.close(4004, "inbox_overflow"); dropPeer(peer); return; }
       seat.inbox.push({ intent: msg.intent, ...(msg.bufferTicks === undefined ? {} : { bufferTicks: msg.bufferTicks }) });
     },
@@ -224,23 +319,9 @@ export function makeHost(options: NetHostOptions): NetHost {
       pruneSilentPeers(tick);
       for (const seat of seats.values()) seat.pingsThisStep = 0;
 
-      const acceptedJoiners = (() => {
-        try { return sendWelcomesAndResyncs(tick); } catch (err: unknown) { closeAll(1011, "host_save_error"); throw err; }
-      })();
-      const joins: ControllerId[] = [];
-      for (const s of acceptedJoiners) { s.joined = true; joins.push(s.controller); }
-      joins.sort((a, b) => a - b);
-
+      const joins = acceptJoiners(tick);
       const leaves = Array.from(pendingLeaves).toSorted((a, b) => a - b);
-
-      const activeJoined = Array.from(seats.values()).filter((s) => s.joined && s.active);
-      const perPeerCap = Math.max(1, Math.min(MAX_INTENTS_PER_PEER_PER_TICK, Math.floor(MAX_GLOBAL_INTENTS_PER_TICK / Math.max(1, activeJoined.length))));
-      const intents: IntentEnvelope[] = [];
-      for (const seat of activeJoined) {
-        const roomLeft = MAX_GLOBAL_INTENTS_PER_TICK - intents.length;
-        if (roomLeft <= 0) break;
-        drainPeerInboxFifo(seat, tick, Math.min(perPeerCap, roomLeft), allocSeq, intents);
-      }
+      const intents = drainAllPeerIntents(tick);
 
       const bundleBase: Extract<HostNetMessage, { readonly t: "bundle" }> = {
         t: "bundle",
@@ -255,8 +336,13 @@ export function makeHost(options: NetHostOptions): NetHost {
         closeAll(1011, "host_step_error");
         throw err;
       }
+      // Clear pendingLeaves BEFORE sending so any send failure that drops a peer cleanly queues its leave for the next tick!
       pendingLeaves.clear();
 
+      if (viewOpts !== undefined) {
+        broadcastProjectedViews();
+        return;
+      }
       const includeHash = hashEvery > 0 && tick % hashEvery === 0;
       const wireBundle: HostNetMessage = includeHash
         ? { ...bundleBase, hash: options.world.snapshot().stateHash }

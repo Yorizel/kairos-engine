@@ -7,7 +7,8 @@ import type { WorldState } from "./state.ts";
 export const NET_PROTOCOL_VERSION = 2;
 
 export type ClientNetMessage =
-  | { readonly t: "hello"; readonly v: 2; readonly build: string; readonly fingerprint: number; readonly fixedDt: number }
+  | { readonly t: "hello"; readonly v: 2; readonly mode?: "lockstep"; readonly build: string; readonly fingerprint: number; readonly fixedDt: number }
+  | { readonly t: "hello"; readonly v: 2; readonly mode: "view"; readonly build: string }
   | { readonly t: "intent"; readonly intent: Intent; readonly bufferTicks?: number }
   | { readonly t: "resync" }
   | { readonly t: "ping"; readonly ts: number };
@@ -24,4 +25,14 @@ export type HostNetMessage =
     }
   | { readonly t: "pong"; readonly ts: number };
 
-export type NetMessage = ClientNetMessage | HostNetMessage;
+export type HostViewNetMessage =
+  | {
+      readonly t: "view";
+      readonly controller: ControllerId;
+      readonly tick: SimTick;
+      readonly view: unknown;
+      readonly events?: ReadonlyArray<unknown>;
+    }
+  | { readonly t: "pong"; readonly ts: number };
+
+export type NetMessage = ClientNetMessage | HostNetMessage | HostViewNetMessage;

@@ -1,4 +1,4 @@
-# Kairos Engine — Design & Invariantes (`v0.19.0`)
+# Kairos Engine — Design & Invariantes (`v0.20.0`)
 
 Engine Full-ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1`, Three.js WebGPU (`three` como `peerDependency` opcional) e PixiJS v8 (`pixi.js` como `peerDependency` opcional), **100% agnóstica de gênero e de fornecedor**. **Zero plugins padrão na engine** — todo domínio de jogo vive em plugins declarativos do jogo.
 
@@ -7,8 +7,8 @@ Engine Full-ECS data-oriented em TypeScript (`tsrs`), `effect@4.2.1`, Three.js W
 2. `kairos/client` — `makeInput` (com `repeat`), `makeFixedLoop`, `makeResolutionScaler`, `makeFxClock`, `makeHudSurface`, `makePresenter` extensível (`defineEventCue`), `SendIntent`/`sendIntentLayer` (`effect/ui`) — **0 Three, 0 Pixi**.
 3. `kairos/sound` — `makeSoundBank`, `makeSoundStage`, `makeSoundRecorder`, `renderSound`, `mixSoundTrack`, `inspectSound`, `encodeWav` — **0 Three, 0 Pixi**.
 4. `kairos/three` — `makeRenderer` (WebGPU + gancho genérico `passes` + `autoResize`), `makeStage` (`.glb`, `VisualAsset.instances`, `.cues`), `makeInstances` (multidões animadas em GPU com pose texture `RGBA32F` + `livePoses` + `InstancedInterleavedBuffer` único), `makeCamera`/`syncCamera`, `makeLightRig`, `makeVfx` (`groundAt`, 64+ instâncias/draw), `makeHeightfieldMesh` (`updateRegion`), `makeVolumeOverlay`, `instanceStatic`, `makeTwoBoneIk`, `makeInertializer` — **Three, 0 Pixi**.
-5. `kairos/pixi` — `makeRenderer`, `makeStage` (`.cues`), `makeCamera` (`.cues`), `makeVfx` (`.cues`), `makeTilemap` (1-quad GPU), `makeRgbaTexture` — **Pixi, 0 Three**.
-6. `kairos/net` — `makeHost`, `makeClient`, `serveRoom`, `makeDurableRoom`, `makeRoomDirectory` — **0 Three, 0 Pixi**.
+5. `kairos/pixi` — `makeRenderer`, `makeStage` (`SpriteSource` declarativo/preguiçoso, `warm()`, `.cues`, `dispose()` sem avisos `[BindGroup]`), `makeCamera` (`.cues`), `makeVfx` (`.cues`), `makeTilemap` (1-quad GPU), `makeRgbaTexture` — **Pixi, 0 Three**.
+6. `kairos/net` — `makeHost` (lockstep ou `view: { project, events? }` por assento com `ProjectWorldView`), `makeClient`, `makeViewClient`, `NetProjectionError`, `serveRoom`, `makeDurableRoom`, `makeRoomDirectory` — **0 Three, 0 Pixi**.
 7. `kairos/testing` — `runScenario`, `shuffleSchedule`, `proveScheduleInvariance`, `checkInvariants`, `assertFiniteWorld`, `assertSaveRoundTrip`, `profileSystems`, `makeTestWorld`, `runMatrix`, `makeBot`, `stepBots`, `measureCameraJerk`, `measurePoseJump` — **0 Three, 0 Pixi**.
 8. `kairos/testing/three` — `auditScene`, `measureClipJoints` — **Three, 0 Pixi**.
 9. `kairos/testing/pixi` — `auditScene` — **Pixi, 0 Three**.

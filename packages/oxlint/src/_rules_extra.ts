@@ -35,11 +35,41 @@ export interface AstNode {
   readonly properties?: ReadonlyArray<AstNode>;
   readonly expressions?: ReadonlyArray<AstNode>;
   readonly quasis?: ReadonlyArray<AstNode>;
+  readonly specifiers?: ReadonlyArray<AstNode>;
+  readonly imported?: AstNode;
+  readonly local?: AstNode;
+  readonly returnType?: AstNode;
+  readonly constraint?: AstNode;
+  readonly elements?: ReadonlyArray<AstNode | null>;
+  readonly consequent?: AstNode;
+  readonly alternate?: AstNode;
   readonly parent?: AstNode | null;
+}
+
+export interface ScopeDefinition {
+  readonly type: string;
+  readonly name: AstNode;
+  readonly node: AstNode;
+  readonly parent: AstNode | null;
+}
+
+export interface ScopeVariable {
+  readonly name: string;
+  readonly defs: ReadonlyArray<ScopeDefinition>;
+}
+
+export interface ScopeLike {
+  readonly upper: ScopeLike | null;
+  readonly set: ReadonlyMap<string, ScopeVariable>;
+}
+
+export interface RuleSourceCode {
+  getScope?(node: AstNode): ScopeLike | undefined;
 }
 
 export interface RuleContext {
   readonly filename: string;
+  readonly sourceCode?: RuleSourceCode;
   report(descriptor: { readonly node: AstNode; readonly message: string }): void;
 }
 

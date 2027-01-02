@@ -192,4 +192,127 @@ describe("Full-ECS: defineRoutine + uses + [Grants], declarative schedule, compo
     // Transform is always registered by default
     expect(w.isRegistered(Transform)).toBe(true);
   });
+
+  test("ECS query() & single() structural cache matches brute-force oracle under random spawn/attach/detach/despawn/restore & copy-on-write", () => {
+    const CompA = defineComponent("ca", { v: Col.i32 });
+    const CompB = defineComponent("cb", { v: Col.i32 });
+    const CompC = defineComponent("cc", { v: Col.i32 });
+    const Flag = defineComponent("fl", { v: Col.u8 });
+    const p = definePlugin({ id: "qcache", components: [CompA, CompB, CompC, Flag] });
+    const w = makeWorld({ seed: 7, plugins: [p] });
+
+    const alive: EntityId[] = [];
+    const hasA = new Set<EntityId>();
+    const hasB = new Set<EntityId>();
+    const hasC = new Set<EntityId>();
+    const hasF = new Set<EntityId>();
+    let rng = 0x1234_5678;
+    const nextU32 = (): number => { rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0; return rng; };
+
+    const checkMatchesOracle = (): void => {
+      const qAB = w.query({ all: [CompA, CompB], none: [CompC] });
+      const gotAB: EntityId[] = [];
+      for (let i = 0; i < qAB.count; i += 1) gotAB.push(qAB.entityAt(i));
+      const expAB = alive.filter((e) => hasA.has(e) && hasB.has(e) && !hasC.has(e));
+      expect(gotAB.toSorted((a, b) => a - b)).toEqual(expAB.toSorted((a, b) => a - b));
+
+      const qA = w.query({ all: [CompA] });
+      expect(qA.count).toBe(hasA.size);
+
+      if (hasF.size === 1) {
+        const only = Array.from(hasF)[0];
+        const s = w.single(Flag);
+        if (only !== undefined) expect(w.entityAt(s)).toBe(only);
+      } else {
+        expect(() => w.single(Flag)).toThrow(RangeError);
+      }
+    };
+
+    let savedSnap = w.save();
+    let savedSets = { alive: [...alive], a: new Set(hasA), b: new Set(hasB), c: new Set(hasC), f: new Set(hasF) };
+
+    for (let step = 0; step < 120; step += 1) {
+      const op = nextU32() % 6;
+      if (op === 0 || alive.length < 2) {
+        const e = w.spawn();
+        alive.push(e);
+        if ((nextU32() & 1) === 1) { w.attach(e, CompA); hasA.add(e); }
+        if ((nextU32() & 1) === 1) { w.attach(e, CompB); hasB.add(e); }
+        if ((nextU32() & 3) === 0) { w.attach(e, CompC); hasC.add(e); }
+      } else if (op === 1) {
+        const e = alive[nextU32() % alive.length];
+        if (e !== undefined) { w.attach(e, CompA); hasA.add(e); }
+      } else if (op === 2) {
+        const e = alive[nextU32() % alive.length];
+        if (e !== undefined) { w.detach(e, CompB); hasB.delete(e); }
+      } else if (op === 3) {
+        const idx = nextU32() % alive.length;
+        const e = alive[idx];
+        if (e !== undefined) {
+          w.despawn(e);
+          alive.splice(idx, 1);
+          hasA.delete(e); hasB.delete(e); hasC.delete(e); hasF.delete(e);
+        }
+      } else if (op === 4) {
+        const e = alive[nextU32() % alive.length];
+        if (e !== undefined) {
+          if (hasF.has(e)) { w.detach(e, Flag); hasF.delete(e); }
+          else { w.attach(e, Flag); hasF.add(e); }
+        }
+      } else {
+        w.step();
+      }
+      if (step === 40) {
+        savedSnap = w.save();
+        savedSets = { alive: [...alive], a: new Set(hasA), b: new Set(hasB), c: new Set(hasC), f: new Set(hasF) };
+      }
+      if (step === 80) {
+        w.restore(savedSnap);
+        alive.length = 0; alive.push(...savedSets.alive);
+        hasA.clear(); for (const x of savedSets.a) hasA.add(x);
+        hasB.clear(); for (const x of savedSets.b) hasB.add(x);
+        hasC.clear(); for (const x of savedSets.c) hasC.add(x);
+        hasF.clear(); for (const x of savedSets.f) hasF.add(x);
+      }
+      checkMatchesOracle();
+    }
+
+    // Copy-on-write safety: mutating structure while iterating an external query preserves the earlier view's slots,
+    // while world.step() / world.despawn() still invalidate stale views cleanly!
+    const e1 = w.spawn(); w.attach(e1, CompA);
+    const qBefore = w.query({ all: [CompA] });
+    const countBefore = qBefore.count;
+    const e2 = w.spawn(); w.attach(e2, CompA);
+    const qAfter = w.query({ all: [CompA] });
+    expect(qBefore.count).toBe(countBefore);
+    expect(qAfter.count).toBe(countBefore + 1);
+    w.step();
+    expect(() => qBefore.count).toThrow(/Stale EntityQueryView/u);
+
+    // #5 regression: query view held across a mid-tick structural flushCommands() throws Stale EntityQueryView instead of silently mutating!
+    const held: { view?: ReturnType<typeof w.query> } = {};
+    const sys1 = defineSystem({
+      id: "s1",
+      reads: [CompA.fields.v],
+      run(v): void {
+        held.view = v.query(lit({ all: [CompA] }));
+        if (held.view.count > 0) v.commands.detach(held.view.entityAt(0), CompA);
+      },
+    });
+    const sys2 = defineSystem({
+      id: "s2",
+      reads: [CompA.fields.v],
+      run(v): void {
+        void v.query(lit({ all: [CompA] }));
+      },
+    });
+    const wFlush = makeWorld({
+      plugins: [definePlugin({ id: "flp", components: [CompA], systems: [sys1, sys2] })],
+      schedule: [sys1, sys2],
+    });
+    const fe = wFlush.spawn();
+    wFlush.attach(fe, CompA);
+    wFlush.step();
+    expect(() => held.view?.count).toThrow(/Stale EntityQueryView/u);
+  });
 });

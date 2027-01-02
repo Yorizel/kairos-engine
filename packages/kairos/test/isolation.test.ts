@@ -65,10 +65,29 @@ function collectAllSrcFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+function walkReachableFiles(entryAbs: string): ReadonlySet<string> {
+  const visitedFiles = new Set<string>();
+  const stack: string[] = [entryAbs];
+  while (stack.length > 0) {
+    const file = stack.pop();
+    if (file === undefined || visitedFiles.has(file) || !existsSync(file)) continue;
+    visitedFiles.add(file);
+    const code = readFileSync(file, "utf8");
+    for (const m of code.matchAll(IMPORT_SPEC_RE)) {
+      const spec = m[1] ?? m[2];
+      if (spec === undefined || !spec.startsWith(".")) continue;
+      const next = resolve(dirname(file), spec);
+      if (existsSync(next)) stack.push(next);
+      else if (existsSync(`${next}.ts`)) stack.push(`${next}.ts`);
+    }
+  }
+  return visitedFiles;
+}
+
 const isThreeSpec = (s: string): boolean => s === "three" || s.startsWith("three/");
 const isPixiSpec = (s: string): boolean => s === "pixi.js" || s.startsWith("pixi.js/");
 
-describe("Mechanical v0.19.0 Entrypoint Isolation & Zero-Vendor Guard", () => {
+describe("Mechanical v0.20.0 Entrypoint Isolation & Zero-Vendor Guard", () => {
   const pkg = decodePkg(JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8")));
 
   test("package.json exposes exactly the 10 crystal-clear entrypoints with sideEffects: false and zero export *", () => {
@@ -113,5 +132,11 @@ describe("Mechanical v0.19.0 Entrypoint Isolation & Zero-Vendor Guard", () => {
       if (m !== null) violations.push(`${file}: matched "${m[0]}"`);
     }
     expect(violations).toEqual([]);
+  });
+
+  test("thin-client makeViewClient never reaches WorldStateSchema (_codec.ts) or sim/world.ts", () => {
+    const files = walkReachableFiles(join(SRC_DIR, "net/view_client.ts"));
+    expect(files.has(join(SRC_DIR, "net/_codec.ts"))).toBe(false);
+    expect(files.has(join(SRC_DIR, "sim/world.ts"))).toBe(false);
   });
 });

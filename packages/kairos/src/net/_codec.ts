@@ -53,8 +53,25 @@ const EnvelopeSchema = Schema.Struct({
   bufferTicks: Schema.optional(BufferNum),
 });
 
+const HelloLockstepSchema = Schema.Struct({
+  t: Schema.Literal("hello"),
+  v: Schema.Literal(NET_PROTOCOL_VERSION),
+  mode: Schema.optional(Schema.Literal("lockstep")),
+  build: BoundedStr,
+  fingerprint: U32,
+  fixedDt: PosFinite,
+});
+
+const HelloViewSchema = Schema.Struct({
+  t: Schema.Literal("hello"),
+  v: Schema.Literal(NET_PROTOCOL_VERSION),
+  mode: Schema.Literal("view"),
+  build: BoundedStr,
+});
+
 const ClientMsgSchema = Schema.Union([
-  Schema.Struct({ t: Schema.Literal("hello"), v: Schema.Literal(NET_PROTOCOL_VERSION), build: BoundedStr, fingerprint: U32, fixedDt: PosFinite }),
+  HelloLockstepSchema,
+  HelloViewSchema,
   Schema.Struct({ t: Schema.Literal("intent"), intent: IntentSchema, bufferTicks: Schema.optional(BufferNum) }),
   Schema.Struct({ t: Schema.Literal("resync") }),
   Schema.Struct({ t: Schema.Literal("ping"), ts: NonNegFinite }),
@@ -217,7 +234,18 @@ export function decodeWorldState(raw: unknown): WorldState {
 export function decodeClientMessage(raw: string): ClientNetMessage {
   assertWireSize(raw, MAX_CLIENT_MSG_BYTES);
   const dec = decodeClientJson(raw);
-  if (dec.t === "hello" || dec.t === "resync") return dec;
+  if (dec.t === "resync") return dec;
+  if (dec.t === "hello") {
+    if (dec.mode === "view") return dec;
+    return {
+      t: "hello",
+      v: dec.v,
+      ...(dec.mode === undefined ? {} : { mode: dec.mode }),
+      build: dec.build,
+      fingerprint: dec.fingerprint,
+      fixedDt: dec.fixedDt,
+    };
+  }
   if (dec.t === "ping") return { t: "ping", ts: norm0(dec.ts) };
   return {
     t: "intent",

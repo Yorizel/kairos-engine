@@ -3,7 +3,7 @@
 import type { World } from "../sim/world.ts";
 import { decodeWorldState } from "./_codec.ts";
 import { makeTickPump } from "./_pump.ts";
-import { makeHost, type NetHost, type NetPeer, type NetSession } from "./host.ts";
+import { makeHost, NetProjectionError, type NetHost, type NetHostViewOptions, type NetPeer, type NetSession } from "./host.ts";
 
 export interface DurableRoomSocket extends NetPeer {
   readonly readyState: number;
@@ -28,6 +28,8 @@ export interface DurableRoomOptions<Env> {
   readonly session: NetSession;
   readonly build: string;
   readonly maxPeers?: number;
+  /** Optional seat-filtered authoritative projection mode (NEVER sends `world.save()` over WebSocket; DO storage still checkpoints `world.save()`). */
+  readonly view?: NetHostViewOptions;
   /** Interval in seconds between unconfirmed WorldState storage checkpoints + lobby heartbeats (default 30s). */
   readonly checkpointSec?: number;
   /** How long a saved world stays in storage after the last checkpoint/idle before `alarm()` deletes it (default 30 min). */
@@ -128,6 +130,7 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
           build: options.build,
           maxPeers,
           peerTimeoutTicks,
+          ...(options.view === undefined ? {} : { view: options.view }),
         });
         const live: LiveRoom = { host, world, bootTick: host.tick, timer: undefined, savedTick: host.tick, peers: 0 };
         this.#live = live;
@@ -201,8 +204,13 @@ export function makeDurableRoom<Env>(options: DurableRoomOptions<Env>): new (sta
         this.#live = undefined;
         options.onError(error);
         live.host.closeAll(1011, "room_error");
-        // Failed before one good checkpoint since boot -> drop corrupt saved World so the DO cannot crash-loop!
-        if (live.savedTick === live.bootTick) this.#track(this.#state.storage.delete(WORLD_KEY));
+        // On NetProjectionError, the authoritative World is healthy -> persist progress before tearing down so zero ticks are lost!
+        if (error instanceof NetProjectionError) {
+          try { this.#save(live); } catch (saveErr: unknown) { options.onError(saveErr); }
+        } else if (live.savedTick === live.bootTick) {
+          // Failed before one good checkpoint since boot -> drop corrupt saved World so the DO cannot crash-loop!
+          this.#track(this.#state.storage.delete(WORLD_KEY));
+        }
         if (live.peers !== 0) this.#reportPeers(0);
       }
     }

@@ -6,6 +6,10 @@ import type { CueContext } from "../client/cues.ts";
 import { entityId, type EntityId } from "../protocol/ids.ts";
 import { Transform, Visual } from "../sim/columns.ts";
 import type { World } from "../sim/world.ts";
+import { createStageAssetRegistry, type SpriteSource } from "./_stage_assets.ts";
+import type { PixiRenderer } from "./renderer.ts";
+
+export type { SpriteSource };
 
 /** Creates a PixiJS v8 Texture from raw straight-alpha RGBA8 bytes (CPU-premultiplied by default so WebGPU Dawn & WebGL match 1:1!). */
 export function makeRgbaTexture(
@@ -221,9 +225,11 @@ export function makeCamera(options: CameraOptions = {}): Camera2d {
 
 export interface SpriteAsset {
   readonly id: string;
-  readonly texture: Texture;
-  readonly frames?: ReadonlyArray<Texture>;
-  readonly flashTexture?: Texture;
+  /** Texture (borrowed), URL loaded via `Assets.load` / `options.load` (borrowed), or lazy builder `() => Texture` (transfers ownership of Texture & TextureSource to Stage for clean disposal!). */
+  readonly texture: SpriteSource;
+  /** Optional animation frames (array of `SpriteSource` or lazy builder transferring ownership to Stage). */
+  readonly frames?: ReadonlyArray<SpriteSource> | (() => ReadonlyArray<Texture>);
+  readonly flashTexture?: SpriteSource;
   readonly anchor?: readonly [x: number, y: number];
   readonly scale?: number;
   readonly layer?: string;
@@ -270,12 +276,17 @@ export interface Stage2dOptions {
   /** Optional pooled BitmapText floaters (preinstalled BitmapFont name — zero per-frame canvas allocations). */
   readonly floaters?: { readonly font: string; readonly capacity?: number; readonly fontSize?: number };
   readonly frameOf?: (world: World, entity: EntityId) => number | undefined;
+  /** Optional custom async URL loader (defaults to PixiJS `Assets.load<Texture>`). */
+  readonly load?: (url: string) => Promise<Texture>;
+  readonly onLoadError?: (url: string, error: unknown) => void;
 }
 
 export interface Stage2d {
   readonly worldLayer: Container;
   readonly cues: Stage2dCues;
   bind(world: World): void;
+  /** Resolves all declarative SpriteAssets and (when `renderer` is passed) uploads their TextureSources to the GPU via `texture.initSource` (note: Pixi GC may evict textures unused for 60s). */
+  warm(renderer?: PixiRenderer): Promise<void>;
   capture(): void;
   project(alpha: number): void;
   applyCamera(pose: CameraPose2d, viewport: readonly [w: number, h: number]): void;
@@ -350,6 +361,10 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     throw new RangeError(`Invalid pixelsPerMeter: ${String(options.pixelsPerMeter)}`);
   }
   const ppm = options.pixelsPerMeter;
+  const registry = createStageAssetRegistry(options.assets, {
+    ...(options.load === undefined ? {} : { load: options.load }),
+    ...(options.onLoadError === undefined ? {} : { onLoadError: options.onLoadError }),
+  });
   const { map: layers, worldLayer } = makeLayerGroups(options.root, options.layers);
   const floaters = makeFloaterPool(worldLayer, options.floaters);
   let floaterCursor = 0;
@@ -363,6 +378,8 @@ export function makeStage(options: Stage2dOptions): Stage2d {
   function recycleOverlay(entry: Stage2dEntry): void {
     if (entry.flashOverlay === undefined) return;
     entry.flashOverlay.visible = false;
+    entry.flashOverlay.filters = null;
+    entry.flashOverlay.texture = Texture.EMPTY;
     entry.flashOverlay.removeFromParent();
     overlayPool.push(entry.flashOverlay);
     entry.flashOverlay = undefined;
@@ -370,6 +387,8 @@ export function makeStage(options: Stage2dOptions): Stage2d {
 
   function removeEntry(id: EntityId, entry: Stage2dEntry): void {
     recycleOverlay(entry);
+    entry.sprite.filters = null;
+    entry.sprite.texture = Texture.EMPTY;
     entry.sprite.removeFromParent();
     entry.sprite.destroy();
     entries.delete(id);
@@ -378,7 +397,8 @@ export function makeStage(options: Stage2dOptions): Stage2d {
   function spawnEntry(id: EntityId, assetIdx: number): Stage2dEntry | undefined {
     const asset = options.assets[assetIdx - 1];
     if (asset === undefined) return undefined;
-    const sprite = new Sprite(asset.texture);
+    const tex = registry.resolveMain(assetIdx) ?? Texture.EMPTY;
+    const sprite = new Sprite(tex);
     sprite.anchor.set(asset.anchor?.[0] ?? 0.5, asset.anchor?.[1] ?? 0.5);
     const parent = (asset.layer !== undefined ? layers.get(asset.layer)?.container : undefined) ?? worldLayer;
     parent.addChild(sprite);
@@ -401,6 +421,19 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     ov.visible = entry.sprite.visible;
   }
 
+  function syncSpriteTexture(w: World, id: EntityId, entry: Stage2dEntry): void {
+    if (options.frameOf !== undefined && entry.asset.frames !== undefined) {
+      const fIdx = options.frameOf(w, id);
+      const frameTex = fIdx !== undefined ? registry.resolveFrame(entry.assetIndex, fIdx) : undefined;
+      if (frameTex !== undefined) {
+        if (entry.sprite.texture !== frameTex) entry.sprite.texture = frameTex;
+        return;
+      }
+    }
+    const mainTex = registry.resolveMain(entry.assetIndex);
+    if (mainTex !== undefined && entry.sprite.texture !== mainTex) entry.sprite.texture = mainTex;
+  }
+
   function syncSpritePose(w: World, id: EntityId, entry: Stage2dEntry, pose: { readonly x: number; readonly y: number; readonly yaw: number; readonly isNew: boolean; readonly alpha: number }): void {
     const sc = entry.asset.scale ?? 1;
     if (pose.isNew) {
@@ -413,11 +446,7 @@ export function makeStage(options: Stage2dOptions): Stage2d {
       entry.sprite.rotation = lerpAngle(entry.prev.rot, pose.yaw, pose.alpha);
       entry.sprite.scale.set(entry.prev.sx + (sc - entry.prev.sx) * pose.alpha);
     }
-    if (options.frameOf !== undefined && entry.asset.frames !== undefined) {
-      const fIdx = options.frameOf(w, id);
-      const tex = fIdx !== undefined ? entry.asset.frames[fIdx] : undefined;
-      if (tex !== undefined && entry.sprite.texture !== tex) entry.sprite.texture = tex;
-    }
+    syncSpriteTexture(w, id, entry);
     syncOverlayTransform(entry);
   }
 
@@ -428,9 +457,10 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     entry.flashRem = entry.flashDur;
     entry.flashAlpha = Math.max(0, Math.min(1, opts?.alpha ?? 0.95));
     const col = opts?.color ?? 0xffffff;
-    if (entry.asset.flashTexture !== undefined && entry.sprite.parent !== null) {
-      const ov = entry.flashOverlay ?? overlayPool.pop() ?? new Sprite(entry.asset.flashTexture);
-      ov.texture = entry.asset.flashTexture;
+    const flashTex = registry.resolveFlash(entry.assetIndex);
+    if (flashTex !== undefined && entry.sprite.parent !== null) {
+      const ov = entry.flashOverlay ?? overlayPool.pop() ?? new Sprite(flashTex);
+      ov.texture = flashTex;
       ov.tint = col;
       ov.alpha = entry.flashAlpha;
       entry.flashOverlay = ov;
@@ -469,6 +499,7 @@ export function makeStage(options: Stage2dOptions): Stage2d {
       },
     },
     bind(world: World): void { worldRef = world; },
+    warm(renderer?: PixiRenderer): Promise<void> { return registry.warm(renderer); },
     capture(): void {
       const w = worldRef;
       if (w === undefined) return;
@@ -547,10 +578,20 @@ export function makeStage(options: Stage2dOptions): Stage2d {
     },
     dispose(): void {
       for (const [id, entry] of Array.from(entries)) removeEntry(id, entry);
-      for (const ov of overlayPool) ov.destroy();
+      for (const ov of overlayPool) {
+        ov.filters = null;
+        ov.texture = Texture.EMPTY;
+        ov.removeFromParent();
+        ov.destroy();
+      }
       overlayPool.length = 0;
-      for (const { container } of layers.values()) container.destroy({ children: true });
+      for (const { container } of layers.values()) {
+        container.filters = null;
+        container.removeFromParent();
+        container.destroy({ children: true });
+      }
       layers.clear();
+      registry.dispose();
     },
   };
 }

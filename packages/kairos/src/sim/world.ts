@@ -502,7 +502,9 @@ function executeCommand(w: WorldInternals, cmd: WorldCommand): void {
 
 function flushCommands(w: WorldInternals): void {
   if (w.commands.count === 0) return;
+  const verBefore = w.store.structureVersion;
   w.commands.drain(w.runCommand);
+  if (w.store.structureVersion !== verBefore) w.store.queryEpoch += 1;
 }
 
 function makeScopedViewHost(w: WorldInternals): ScopedViewHost {
@@ -711,6 +713,7 @@ function assembleWorld(w: WorldInternals): World {
         w.store.poisoned = true;
         throw err;
       } finally {
+        w.store.queryEpoch += 1;
         w.store.stepping = false;
       }
     },

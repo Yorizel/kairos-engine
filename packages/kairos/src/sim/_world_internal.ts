@@ -22,7 +22,7 @@ import {
 import type { EffectOp } from "./effects.ts";
 import type { EventDef, EventStore, EventView } from "./events.ts";
 import type { IntentScheduler } from "./intents.ts";
-import type { AxisInputRule, HoldInputRule, RestoreWorldView } from "./plugin.ts";
+import type { AxisInputRule, HoldInputRule, ProjectWorldView, ReadonlyCueQueue, RestoreWorldView } from "./plugin.ts";
 import type { CommandQueue } from "./prefab.ts";
 import type { ContactFilter, ContactView, SpatialIndex } from "./spatial.ts";
 import type { StatStore } from "./stats.ts";
@@ -328,9 +328,21 @@ export function requireTransformRead(sysId: string, readsSet: ReadonlySet<string
 
 export function makeRestoreWorldView(w: RestoreWorldView): RestoreWorldView {
   return {
-    clock: { tick: w.clock.tick, fixedDt: w.clock.fixedDt, seed: w.clock.seed },
-    tags: w.tags,
-    stats: w.stats,
+    clock: {
+      get tick(): SimTick { return w.clock.tick; },
+      get fixedDt(): number { return w.clock.fixedDt; },
+      get seed(): number { return w.clock.seed; },
+    },
+    tags: {
+      has: (e, tag) => w.tags.has(e, tag),
+      ticksLeft: (e, tag) => w.tags.ticksLeft(e, tag),
+      matches: (e, q) => w.tags.matches(e, q),
+      count: (e, tag) => w.tags.count(e, tag),
+    },
+    stats: {
+      get: (e, stat) => w.stats.get(e, stat),
+      base: (e, stat) => w.stats.base(e, stat),
+    },
     get entityCount(): number { return w.entityCount; },
     query: (spec) => w.query(spec),
     read: (field) => w.read(field),
@@ -343,6 +355,38 @@ export function makeRestoreWorldView(w: RestoreWorldView): RestoreWorldView {
     entityAt: (slot) => w.entityAt(slot),
     isAlive: (entity) => w.isAlive(entity),
     has: (entity, comp) => w.has(entity, comp),
+  };
+}
+
+export interface ProjectWorldSource extends RestoreWorldView {
+  readonly cues: CueQueue;
+  readonly intents: { readonly possession: { entityOf(controller: ControllerId): EntityId | 0; controllerOf(entity: EntityId): ControllerId | 0 } };
+  events<Name extends string, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
+}
+
+export function makeProjectWorldView(w: ProjectWorldSource): ProjectWorldView {
+  const cues: ReadonlyCueQueue = {
+    get count(): number { return w.cues.count; },
+    cueIdAt: (i) => w.cues.cueIdAt(i),
+    keyAt: (i) => w.cues.keyAt(i),
+    sourceAt: (i) => w.cues.sourceAt(i),
+    targetAt: (i) => w.cues.targetAt(i),
+    tickAt: (i) => w.cues.tickAt(i),
+    pointXAt: (i) => w.cues.pointXAt(i),
+    pointYAt: (i) => w.cues.pointYAt(i),
+    pointZAt: (i) => w.cues.pointZAt(i),
+    normalXAt: (i) => w.cues.normalXAt(i),
+    normalYAt: (i) => w.cues.normalYAt(i),
+    normalZAt: (i) => w.cues.normalZAt(i),
+    read: (i) => w.cues.read(i),
+  };
+  return {
+    ...makeRestoreWorldView(w),
+    get entityCount(): number { return w.entityCount; },
+    cues,
+    events: (ev) => w.events(ev),
+    entityOf: (ctrl) => w.intents.possession.entityOf(ctrl),
+    controllerOf: (ent) => w.intents.possession.controllerOf(ent),
   };
 }
 

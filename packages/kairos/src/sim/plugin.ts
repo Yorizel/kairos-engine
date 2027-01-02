@@ -1,14 +1,15 @@
 // kairos/sim/plugin — Composable Full-ECS Data-Driven PluginDef (`requires`, composite `plugins`, mergeable `defineCatalog`/`bindCatalog`, `defineTable`/`bindTable`, `onRestore`).
 
+import type { CueQueue } from "./_cues.ts";
 import type { ActionDef, CompiledProfile } from "./actions.ts";
-import type { AnyComponentDef, CatalogKey, FieldHandle, ReadonlyNumericColumn, TableKey } from "./columns.ts";
-import type { AnyEventDef } from "./events.ts";
+import type { AnyComponentDef, CatalogKey, ComponentShape, FieldHandle, ReadonlyNumericColumn, TableKey } from "./columns.ts";
+import type { AnyEventDef, EventDef, EventView } from "./events.ts";
 import type { StateMachineDef } from "./fsm.ts";
 import type { PrefabDef } from "./prefab.ts";
 import type { Conversion, StatDef, StatEdge } from "./stats.ts";
 import type { EntityQuerySpec, EntityQueryView, SystemDef, SystemStatsView, SystemTagsView } from "./system.ts";
 import type { InteractionRule } from "./tags.ts";
-import type { EntityId, SimTick } from "../protocol/ids.ts";
+import type { ControllerId, EntityId, SimTick } from "../protocol/ids.ts";
 import type { DenseSlot } from "./columns.ts";
 
 export interface RestoreClockView {
@@ -16,6 +17,8 @@ export interface RestoreClockView {
   readonly fixedDt: number;
   readonly seed: number;
 }
+
+export type ReadonlyCueQueue = Omit<CueQueue, "emit" | "emitContactAt" | "clear">;
 
 /** Read-only World view passed to `PluginDef.onRestore` for rebuilding derived caches after `world.restore()` (no RNG stream mutation!). */
 export interface RestoreWorldView {
@@ -34,6 +37,14 @@ export interface RestoreWorldView {
   entityAt(slot: DenseSlot): EntityId;
   isAlive(entity: EntityId): boolean;
   has(entity: EntityId, component: AnyComponentDef): boolean;
+}
+
+/** Read-only World view for authoritative seat-filtered network projections (`makeHost({ view })`) and thin-client read models. */
+export interface ProjectWorldView extends RestoreWorldView {
+  readonly cues: ReadonlyCueQueue;
+  events<Name extends string, Shape extends ComponentShape>(event: EventDef<Name, Shape>): EventView<Shape>;
+  entityOf(controller: ControllerId): EntityId | 0;
+  controllerOf(entity: EntityId): ControllerId | 0;
 }
 
 export type { CatalogKey, TableKey };

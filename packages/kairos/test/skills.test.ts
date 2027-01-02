@@ -100,7 +100,7 @@ function parseFrontmatter(markdown: string): { readonly name?: string; readonly 
   };
 }
 
-describe("Official Kairos v0.19.0 Skills anti-drift verification (10 skills + 10 entrypoints + rules + tsrs + oxlint + runtime)", () => {
+describe("Official Kairos v0.20.0 Skills anti-drift verification (10 skills + 10 entrypoints + rules + tsrs + oxlint + runtime)", () => {
   test(
     "all 10 skills pass export/symbol/rule checks, tsrs, strict oxlint, and headless runtime execution",
     async () => {
